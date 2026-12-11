@@ -3511,9 +3511,37 @@
                 
                 // 其余为队员
                 const members = record.riders && record.riders.length > 1 ? record.riders.slice(1) : [];
+
+                const formatCrashParticipant = uid => {
+                    const riders = record.riders || [];
+                    const index = riders.findIndex(rider => String(rider.uid) === String(uid));
+                    if (index === -1) return `未知席位 (UID: ${uid})`;
+                    const rider = riders[index];
+                    return `${rider.username || rider.accountId || '未知'} (UID: ${uid}, 位置: ${index + 1})`;
+                };
+
+                const verdict = record.crashVerdict;
+                let verdictHTML = '';
+                if (verdict?.status === 'attributed' && Array.isArray(verdict.atFaultUids) && verdict.atFaultUids.length > 0) {
+                    const reasonMap = {
+                        'verified-missing': '房主确认的缺席席位',
+                        'all-guests-failed': '全部队员均报告入场失败',
+                        'reported-failures': '队员报告入场失败'
+                    };
+                    const reason = Object.hasOwn(reasonMap, verdict.reason) ? reasonMap[verdict.reason] : '';
+                    verdictHTML = `<p><strong>最终过错方:</strong> ${escapeHtml(verdict.atFaultUids.map(formatCrashParticipant).join(', '))}</p>
+                        ${reason ? `<p><strong>归责依据:</strong> ${escapeHtml(reason)}</p>` : ''}`;
+                } else if (verdict?.status === 'unresolved') {
+                    verdictHTML = '<p><strong>归责结果:</strong> 证据不足，无法确定过错方</p>';
+                } else if (record.status === 'crashed') {
+                    verdictHTML = '<p><strong>归责结果:</strong> 历史记录未保存归责结论</p>';
+                } else if (record.pendingCrashReports?.length > 0) {
+                    verdictHTML = '<p><strong>归责结果:</strong> 正在收集炸车报告，等待服务端归责</p>';
+                }
                 
                 // 处理炸车报告
-                const hasCrashReports = record.crashReports && record.crashReports.length > 0;
+                const crashReports = record.crashReports?.length > 0 ? record.crashReports : (record.pendingCrashReports || []);
+                const hasCrashReports = crashReports.length > 0;
                 let crashReportHTML = '';
                 
                 if (hasCrashReports) {
@@ -3529,21 +3557,27 @@
                         'unknown': '未知原因'
                     };
                     
-                    const crashReportSummary = record.crashReports.map((cr, idx) => {
+                    const crashReportSummary = crashReports.map((cr, idx) => {
                         const crashType = cr.crashType || 'unknown';
                         const crashTypeCn = crashTypeMap[crashType] || crashType;
                         
                         // 构建详细信息
                         let details = [];
-                        if (cr.reporter) {
-                            const reporterInfo = `${cr.reporter.username} (UID: ${cr.reporter.uid}, 位置: ${cr.reporter.position})`;
+                        if (cr.uid != null) {
+                            details.push(`<span style="color: #2196F3; font-weight: bold;">报告人: ${escapeHtml(formatCrashParticipant(cr.uid))}</span>`);
+                        } else if (cr.reporter) {
+                            const reporterInfo = `${cr.reporter.username || '未知'} (UID: ${cr.reporter.uid ?? '未知'}, 位置: ${cr.reporter.position ?? cr.myPosition ?? '未知'})`;
                             details.push(`<span style="color: #2196F3; font-weight: bold;">报告人: ${escapeHtml(reporterInfo)}</span>`);
                         }
                         if (cr.myPosition) details.push(`<span style="color: #666;">位置: ${escapeHtml(cr.myPosition)}</span>`);
-                        if (cr.enteredPlayers && cr.enteredPlayers.length > 0) {
-                        details.push(`<span style="color: #3b82f6;">已进入: ${escapeHtml(cr.enteredPlayers.join(', '))}</span>`);
+                        if (Array.isArray(cr.enteredUids)) {
+                            details.push(`<span style="color: #3b82f6;">已进入: ${escapeHtml(cr.enteredUids.map(formatCrashParticipant).join(', ') || '无')}</span>`);
+                        } else if (cr.enteredPlayers && cr.enteredPlayers.length > 0) {
+                            details.push(`<span style="color: #3b82f6;">已进入: ${escapeHtml(cr.enteredPlayers.join(', '))}</span>`);
                         }
-                        if (cr.notEnteredPlayers && cr.notEnteredPlayers.length > 0) {
+                        if (Array.isArray(cr.missingUids)) {
+                            details.push(`<span style="color: #f44336;">未进入: ${escapeHtml(cr.missingUids.map(formatCrashParticipant).join(', ') || '无')}</span>`);
+                        } else if (cr.notEnteredPlayers && cr.notEnteredPlayers.length > 0) {
                             details.push(`<span style="color: #f44336;">未进入: ${escapeHtml(cr.notEnteredPlayers.join(', '))}</span>`);
                         }
                         if (cr.expectedPlayerCount) {
@@ -3569,7 +3603,7 @@
                             <div style="color: #f44336; font-weight: bold; cursor: pointer; display: flex; align-items: center; gap: 5px;" 
                                  onclick="toggleCrashReport('${reportId}')">
                                 <span id="${reportId}-icon">▶</span>
-                                <span>炸车报告 (${record.crashReports.length}条)</span>
+                                <span>炸车报告 (${crashReports.length}条)</span>
                             </div>
                             <div id="${reportId}" style="margin-top: 8px; display: none;">
                                 ${crashReportSummary}
@@ -3586,6 +3620,7 @@
                     <p><strong>房主:</strong> ${host ? `${escapeHtml(host.accountId || '未知')}-${escapeHtml(host.username)} (UID: ${escapeHtml(host.uid)})` : '无'}</p>
                     <p><strong>队员:</strong> ${members.length > 0 ? members.map(m => `${escapeHtml(m.accountId || '未知')}-${escapeHtml(m.username)} (UID: ${escapeHtml(m.uid)})`).join(', ') : '无'}</p>
                     <p><strong>状态:</strong> ${escapeHtml(record.status)}</p>
+                    ${verdictHTML}
                     ${crashReportHTML}
                 `;
                 container.appendChild(recordDiv);

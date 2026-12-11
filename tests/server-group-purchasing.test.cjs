@@ -221,6 +221,123 @@ test('BC 失败判 BC，全队 BCD 失败判 A，未确证的房主报告不覆�
   }
 });
 
+test('实际双层报告的归责结论随车次持久化，重启后保留原结论', async t => {
+  const cases = [
+    { name: '房主确认 C 缺席', reports: [['A', {
+      evidenceVersion: 2, enteredUids: ['B', 'D'], missingUids: ['C']
+    }]], expected: ['C'], reason: 'verified-missing' },
+    { name: 'B/C 自报失败', reports: [['B'], ['C']], expected: ['B', 'C'], reason: 'reported-failures' },
+    { name: '全部队员自报失败', reports: [['B'], ['C'], ['D']], expected: ['A'], reason: 'all-guests-failed' },
+    { name: '只有房主超时报告', reports: [['A']], expected: [], reason: 'insufficient-evidence' },
+    { name: '已入场证据排除失败自报', reports: [
+      ['A', { evidenceVersion: 2, enteredUids: ['B', 'C', 'D'], missingUids: [] }], ['B']
+    ], expected: [], reason: 'insufficient-evidence' },
+    { name: '旧昵称证据不足以归责', reports: [['A', {
+      enteredPlayers: ['B', 'D'], notEnteredPlayers: ['C']
+    }]], expected: [], reason: 'insufficient-evidence' }
+  ];
+  for (const { name, reports, expected, reason } of cases) {
+    await t.test(name, async t => {
+      const dir = temporaryData(t);
+      const app = await boot(dir);
+      const id = await app.openRide();
+      await prepare(app, id, []);
+      for (const [uid, evidence] of reports) {
+        // 桌面客户端把文件 params 包到 crashInfo，内部仍有脚本生成的 crashInfo。
+        await app.send(uid, {
+          type: 'report-crash', reportId: id + '-' + uid, rideIdentifier: id,
+          crashInfo: { rideIdentifier: id, crashInfo: {
+            reporter: { uid }, crashType: uid === 'A' ? 'waitForExpectedPlayers' : 'playerTimeoutEnterWorld',
+            ...evidence
+          } }
+        });
+        assert.equal(app.messages.at(-1).data.success, true);
+      }
+      app.get('processCrashReports')(id);
+      const verdict = {
+        status: expected.length ? 'attributed' : 'unresolved', atFaultUids: expected,
+        reason, decidedAt: app.clock.now
+      };
+      const dayPath = path.join(dir, 'rideRecords', id.slice(0, 10) + '.json');
+      const saved = JSON.parse(fs.readFileSync(dayPath, 'utf8')).find(ride => ride.rideId === id);
+      assert.equal(saved.status, 'crashed');
+      assert.deepEqual(saved.crashVerdict, verdict);
+      assert.equal(saved.crashReports.length, reports.length);
+      const next = await boot(dir, { now: app.clock.now + 1000 });
+      const restored = next.get('rideRecords').find(ride => ride.rideId === id);
+      assert.deepEqual(JSON.parse(JSON.stringify(restored.crashVerdict)), verdict);
+      next.report('D', id);
+      assert(!next.get('pendingCrashRides').has(id));
+      assert.deepEqual(JSON.parse(JSON.stringify(restored.crashVerdict)), verdict);
+    });
+  }
+});
+
+test('判责账户写盘失败不发布结论，重试仅提交一次积分与结论', async t => {
+  const dir = temporaryData(t);
+  const app = await boot(dir);
+  const id = await app.openRide();
+  await prepare(app, id, []);
+  app.report('A', id, { evidenceVersion: 2, enteredUids: ['B', 'D'], missingUids: ['C'] });
+  const accounts = app.get('userAccounts');
+  const before = accounts.B.points;
+  const dayPath = path.join(dir, 'rideRecords', id.slice(0, 10) + '.json');
+  const savedRide = () => JSON.parse(fs.readFileSync(dayPath, 'utf8')).find(ride => ride.rideId === id);
+  const rename = app.disk.renameSync;
+  app.disk.renameSync = (from, to) => {
+    if (to === app.get('USER_ACCOUNTS_FILE')) throw new Error('模拟判责账户写入失败');
+    rename(from, to);
+  };
+  app.get('processCrashReports')(id);
+  assert.equal(accounts.B.points, before);
+  assert.equal(savedRide().status, 'completed');
+  assert.equal(savedRide().crashVerdict, undefined);
+  assert.equal(app.get('pendingCrashRides').get(id).ride.crashVerdict, undefined);
+  assert.equal(app.get('crashFreezeState').get(accounts.B), undefined);
+
+  app.disk.renameSync = rename;
+  app.clock.now += 120000;
+  app.get('processCrashReports')(id);
+  const saved = savedRide();
+  assert.equal(saved.status, 'crashed');
+  assert.deepEqual(saved.crashVerdict, {
+    status: 'attributed', atFaultUids: ['C'], reason: 'verified-missing', decidedAt: app.clock.now
+  });
+  assert.equal(accounts.B.points, before - 8);
+  assert.equal(app.get('crashFreezeState').get(accounts.B).count, 1);
+  app.get('processCrashReports')(id);
+  assert.equal(accounts.B.points, before - 8);
+  assert.deepEqual(savedRide().crashVerdict, saved.crashVerdict);
+});
+
+test('归责账户已提交但车次写盘失败，重启补写相同结论且不重复扣分', async t => {
+  const dir = temporaryData(t);
+  const app = await boot(dir);
+  const id = await app.openRide();
+  await prepare(app, id, []);
+  app.report('B', id);
+  const before = app.get('userAccounts').B.points;
+  const rename = app.disk.renameSync;
+  app.disk.renameSync = (from, to) => {
+    if (path.dirname(to) === path.join(dir, 'rideRecords')) throw new Error('模拟判责记录写入失败');
+    rename(from, to);
+  };
+  app.get('processCrashReports')(id);
+  const verdict = {
+    status: 'attributed', atFaultUids: ['B'], reason: 'reported-failures', decidedAt: app.clock.now
+  };
+  assert.equal(app.get('userAccounts').B.points, before - 8);
+  const journal = app.get('userAccounts').A.pendingRideWrites[id];
+  assert.deepEqual(JSON.parse(JSON.stringify(journal.patch.crashVerdict)), verdict);
+  const next = await boot(dir, { now: app.clock.now + 1000 });
+  const restored = next.get('rideRecords').find(ride => ride.rideId === id);
+  assert.equal(restored.status, 'crashed');
+  assert.deepEqual(JSON.parse(JSON.stringify(restored.crashVerdict)), verdict);
+  assert.equal(next.get('userAccounts').B.points, before - 8);
+  next.report('B', id);
+  assert.equal(next.get('userAccounts').B.points, before - 8);
+});
+
 test('收益回执丢失后跨重启、跨四点重试保留真零且只落盘一次', async t => {
   const dir = temporaryData(t);
   const app = await boot(dir);
