@@ -5161,6 +5161,19 @@ function processCrashReports(rideKey) {
   const { ride, reports: rideReports, firstReportSequence } = pending;
   try {
     const atFaultUids = determineFaultUids(ride, rideReports);
+    const crashVerdict = {
+      status: atFaultUids.size ? 'attributed' : 'unresolved',
+      atFaultUids: Array.from(atFaultUids),
+      reason: 'insufficient-evidence',
+      decidedAt: Date.now()
+    };
+    if (atFaultUids.size) {
+      const host = ride.riders[0];
+      const hostReport = rideReports.find(report => report.uid === host.uid);
+      if (Array.isArray(hostReport?.missingUids)) crashVerdict.reason = 'verified-missing';
+      else if (atFaultUids.has(host.uid)) crashVerdict.reason = 'all-guests-failed';
+      else crashVerdict.reason = 'reported-failures';
+    }
 
     // 记录炸车信息日志
     const atFaultUsers = Array.from(atFaultUids).map(uid => {
@@ -5168,7 +5181,7 @@ function processCrashReports(rideKey) {
       return rider ? `${rider.username} (${uid})` : uid;
     });
 
-    log(`炸车处理结果: 发车ID ${ride.rideId}, 过错方: ${atFaultUsers.length > 0 ? atFaultUsers.join(', ') : '无'}`, LOG_TYPES.RIDE, { rideId: ride.rideId, atFault: atFaultUsers });
+    log(`炸车处理结果: 发车ID ${ride.rideId}, 过错方: ${atFaultUsers.length > 0 ? atFaultUsers.join(', ') : '证据不足，无法确定'}`, LOG_TYPES.RIDE, { rideId: ride.rideId, atFault: atFaultUsers });
 
     // 回退发车时的积分变动并执行补偿
     const updatedAccounts = Object.create(null);
@@ -5225,9 +5238,10 @@ function processCrashReports(rideKey) {
       }
     }
 
-    // 积分和自动冻结一起落盘。写入失败时保留待判车次，重试不会重复计数或扣分。
+    // 判责结论、积分和自动冻结一起落盘。写入失败时保留待判车次，重试不会重复计数或扣分。
     try {
-      commitRidePoints(ride, { status: 'crashed', crashReports: rideReports, pendingCrashReports: [], crashDeadline: null }, updatedAccounts);
+      commitRidePoints(ride, { status: 'crashed', crashReports: rideReports, crashVerdict,
+        pendingCrashReports: [], crashDeadline: null }, updatedAccounts);
     } catch (error) {
       pending.timeoutId = timerManager.setTimeout(() => processCrashReports(rideKey), 2 * 60 * 1000);
       throw error;

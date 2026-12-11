@@ -571,3 +571,113 @@ test('总控断线回收等待请求和旧确认，重新认证后按新状态�
     assert.equal(browser.element('restart-server-btn').disabled, false);
     assert.equal(browser.element('server-control-notice').textContent, '');
 });
+
+function crashRideRecord(overrides = {}) {
+    return {
+        rideId: '测试炸车', createdAt: 1, roomName: '测试房间', status: 'crashed',
+        riders: ['房主', '乙', '丙', '丁'].map((username, index) => ({
+            username, uid: String(100000001 + index), accountId: '账号' + (index + 1)
+        })),
+        crashReports: [{
+            accountId: '账号1', uid: '100000001', crashType: 'waitForExpectedPlayers',
+            enteredUids: ['100000002', '100000004'], missingUids: ['100000003']
+        }],
+        ...overrides
+    };
+}
+
+function renderCrashRide(record) {
+    const browser = adminBrowser();
+    const socket = startAdminSession(browser);
+    browser.element('ride-filter-room').value = 'all';
+    browser.element('ride-filter-status').value = 'all';
+    socket.receiveMessage({ type: 'ride-records', data: [record] });
+    const records = browser.element('ride-records-container').children;
+    assert.equal(records.length, 1);
+    return records[0].innerHTML;
+}
+
+test('管理端按本车 UID 还原炸车人员，直接显示服务端保存的过错方及依据', () => {
+    const record = crashRideRecord({
+        crashVerdict: { status: 'attributed', atFaultUids: ['100000003'], reason: 'verified-missing', decidedAt: 2 }
+    });
+    record.crashReports[0].enteredUids[0] = 100000002;
+    record.crashReports[0].reporter = { username: '过时报告人' };
+    record.crashReports[0].notEnteredPlayers = ['过时缺席人'];
+    const html = renderCrashRide(record);
+    assert.match(html, /报告人: 房主 \(UID: 100000001, 位置: 1\)/);
+    assert.match(html, /已进入: 乙 \(UID: 100000002, 位置: 2\), 丁 \(UID: 100000004, 位置: 4\)/);
+    assert.match(html, /未进入: 丙 \(UID: 100000003, 位置: 3\)/);
+    assert.match(html, /最终过错方:<\/strong> 丙 \(UID: 100000003, 位置: 3\)/);
+    assert.match(html, /归责依据:<\/strong> 房主确认的缺席席位/);
+    assert.doesNotMatch(html, /过时报告人|过时缺席人|历史记录未保存/);
+});
+
+test('历史报告保留旧字段详情，缺少最终归责记录时不会按旧名单推断过错方', () => {
+    const html = renderCrashRide(crashRideRecord({
+        crashReports: [{
+            crashType: 'waitForExpectedPlayers', myPosition: '1',
+            reporter: { username: '原房主', uid: '100000001', position: '1' },
+            enteredPlayers: ['乙', '丁'], notEnteredPlayers: ['丙'],
+            expectedPlayerCount: 4, actualPlayerCount: 3, description: '历史详情'
+        }]
+    }));
+    assert.match(html, /报告人: 原房主 \(UID: 100000001, 位置: 1\)/);
+    assert.match(html, /已进入: 乙, 丁/);
+    assert.match(html, /未进入: 丙/);
+    assert.match(html, /预期人数: 4/);
+    assert.match(html, /实际人数: 3/);
+    assert.match(html, /描述: 历史详情/);
+    assert.match(html, /历史记录未保存归责结论/);
+    assert.doesNotMatch(html, /最终过错方:/);
+
+    const normalizedHistory = renderCrashRide(crashRideRecord());
+    assert.match(normalizedHistory, /报告人: 房主/);
+    assert.match(normalizedHistory, /历史记录未保存归责结论/);
+    assert.doesNotMatch(normalizedHistory, /最终过错方:/);
+});
+
+test('证据不足与仍在收证分别显示状态，已收到的报告仍可查看', () => {
+    const unresolved = renderCrashRide(crashRideRecord({
+        crashVerdict: { status: 'unresolved', atFaultUids: [], reason: 'insufficient-evidence', decidedAt: 2 }
+    }));
+    assert.match(unresolved, /证据不足，无法确定过错方/);
+    assert.match(unresolved, /炸车报告 \(1条\)/);
+    assert.doesNotMatch(unresolved, /最终过错方:|历史记录未保存/);
+
+    const record = crashRideRecord();
+    record.status = 'completed';
+    record.pendingCrashReports = record.crashReports;
+    record.crashReports = [];
+    const pending = renderCrashRide(record);
+    assert.match(pending, /正在收集炸车报告，等待服务端归责/);
+    assert.match(pending, /报告人: 房主/);
+    assert.doesNotMatch(pending, /最终过错方:|历史记录未保存/);
+});
+
+test('归责结论、UID 人员详情和旧报告内容均转义，未知 UID 保留显示', () => {
+    const malicious = '<img src=x onerror="alert(1)">';
+    const record = crashRideRecord({
+        crashVerdict: { status: 'attributed', atFaultUids: ['100000003', malicious], reason: 'reported-failures', decidedAt: 2 }
+    });
+    record.riders[2].username = malicious;
+    record.crashReports[0].uid = malicious;
+    record.crashReports[0].missingUids.push(malicious);
+    const html = renderCrashRide(record);
+    assert.match(html, /报告人: 未知席位 \(UID: &lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;\)/);
+    assert.match(html, /最终过错方:<\/strong> &lt;img src=x/);
+    assert.match(html, /未进入: &lt;img src=x/);
+    assert.match(html, /归责依据:<\/strong> 队员报告入场失败/);
+    assert.doesNotMatch(html, /<img/);
+
+    const legacy = renderCrashRide(crashRideRecord({
+        crashReports: [{
+            crashType: malicious, reporter: { username: malicious, uid: '1', position: '1' },
+            enteredPlayers: [malicious], notEnteredPlayers: [malicious], description: malicious
+        }]
+    }));
+    assert.match(legacy, /报告人: &lt;img/);
+    assert.match(legacy, /已进入: &lt;img/);
+    assert.match(legacy, /未进入: &lt;img/);
+    assert.doesNotMatch(legacy, /<img/);
+});
