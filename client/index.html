@@ -2187,6 +2187,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             
             // 完全抛弃旧的socket连接
             if (socket) {
+                cancelStartupUpdate();
                 try {
                     socket.off();
                     socket.disconnect();
@@ -2258,6 +2259,8 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             });
             
             loginSocket.on('disconnect', function(reason) {
+                if (socket !== loginSocket) return;
+                cancelStartupUpdate();
                 addLog(`socket断开连接: ${reason}`, 'warning');
                 rejectRemoteChunkAcks('服务端连接已断开');
                 if (launchRecovery?.socket === loginSocket) {
@@ -3120,6 +3123,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
         }
 
         function stopAccountTasks() {
+            cancelStartupUpdate();
             stopPlaceholder(placeholderTask);
             loginGeneration++;
             pendingDragonTask = null;
@@ -5682,7 +5686,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             try { savePlaceholder(task); } catch { addLog('房主占位状态保存失败', 'warning'); }
         }
 
-        // 踢人通知可与收益、联机后等指令共用一份快照。先记住进度，其他指令仍由原调度消费。
+        // 清场通知可与收益、联机后等指令共用一份快照。先记住进度，其他指令仍由原调度消费。
         function rememberHostRelease(file, id, params) {
             const task = placeholderTask;
             if (!task?.host || task.stage !== 'host' || !placeholderCurrent(task) || task.releaseId === id ||
@@ -6925,8 +6929,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
         }
         
         // 全局变量：用于自动更新流程
-        let autoUpdateCallback = null;
-        let autoUpdateTimeoutId = null;
+        let startupUpdateCheck = null;
         
         // 进入主界面流程
         async function enterMainApp() {
@@ -6965,53 +6968,54 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             // 显示更新界面
             showUpdateUI();
             
-            // 准备接收版本信息
             setupAutoUpdateListener();
-            
-            // 发送版本检查请求
             sendMessageToServer({ type: 'check-version' });
-            
-            // 设置超时保护
-            autoUpdateTimeoutId = setTimeout(() => {
-                addLog('获取版本信息超时，跳过启动自动更新', 'warning');
+        }
+
+        // 版本响应只能交给发起检查的登录连接。断线、换号时清理旧连接的更新资源。
+        function setupAutoUpdateListener() {
+            cleanupAutoUpdate();
+            const check = { source: socket, generation: loginGeneration };
+            startupUpdateCheck = check;
+            check.callback = data => {
+                if (data.type !== 'version-check-result' || startupUpdateCheck !== check) return;
                 cleanupAutoUpdate();
+                if (check.source === socket && check.generation === loginGeneration) return handleVersionInfo(data);
+            };
+            check.source.on('message', check.callback);
+            check.timer = setTimeout(() => {
+                if (startupUpdateCheck !== check) return;
+                cleanupAutoUpdate();
+                if (check.source !== socket || check.generation !== loginGeneration || !isLoggedIn) return;
+                addLog('获取版本信息超时，跳过启动自动更新', 'warning');
                 hideUpdateUI();
                 showMainApp();
-            }, 10000); // 10秒超时，更短一点
+            }, 10000);
         }
-        
-        // 设置自动更新监听器
-        function setupAutoUpdateListener() {
-            if (autoUpdateCallback) {
-                socket.off('message', autoUpdateCallback);
-            }
-            
-            autoUpdateCallback = function(data) {
-                if (data.type === 'version-check-result') {
-                    // 清理
-                    cleanupAutoUpdate();
-                    
-                    handleVersionInfo(data);
-                }
-            };
-            
-            socket.on('message', autoUpdateCallback);
-        }
-        
-        // 清理自动更新的资源
+
         function cleanupAutoUpdate() {
-            if (autoUpdateTimeoutId) {
-                clearTimeout(autoUpdateTimeoutId);
-                autoUpdateTimeoutId = null;
-            }
-            if (autoUpdateCallback) {
-                socket.off('message', autoUpdateCallback);
-                autoUpdateCallback = null;
+            const check = startupUpdateCheck;
+            if (!check) return;
+            startupUpdateCheck = null;
+            clearTimeout(check.timer);
+            check.source.off('message', check.callback);
+        }
+
+        function cancelStartupUpdate() {
+            cleanupAutoUpdate();
+            hideUpdateUI();
+            const controller = currentDownloadController;
+            if (controller?.startup && !controller.cancelled) {
+                // 已交给更新器安装的任务由主进程完成，尚未提交的下载或预解压才响应取消。
+                Promise.resolve(controller.abort()).catch(error => addLog('取消更新失败：' + error.message, 'warning'));
             }
         }
-        
+
         // 处理版本信息
         async function handleVersionInfo(data) {
+            const source = socket, generation = loginGeneration;
+            const current = () => isLoggedIn && source?.connected && source === socket && loginGeneration === generation;
+            if (!current()) return;
             try {
                 const versionData = data?.data;
                 if (!versionData) {
@@ -7046,7 +7050,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                     } catch (error) {
                         addLog(`启动自动更新用户端失败: ${error.message}`, 'error');
                     }
-                    if (startupClientUpdateTriggered) return;
+                    if (!current() || startupClientUpdateTriggered) return;
                 } else if (skipFailedClientAutoUpdate) {
                     updateUpdateStatus(`上次更新未完成，已跳过自动重试（当前 v${VERSION}）`);
                 }
@@ -7062,6 +7066,8 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                     }
                 }
                 
+                if (!current()) return;
+
                 // 检查版本检查窗口是否打开
                 const versionCheckModal = document.getElementById('version-check-modal');
                 const isModalOpen = versionCheckModal && versionCheckModal.style.display === 'flex';
@@ -7175,26 +7181,24 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                         
                         // 设置团购更新URL
                         window.groupUpdateUrl = `${SERVER_URL}/JsScript/ArtifactsGroupPurchasing.zip`;
-                        const result = await downloadGroupUpdate(groupTarget);
+                        const result = await downloadGroupUpdate(groupTarget, true);
+                        if (!current()) return;
                         if (result.success) addLog(`自动更新完成，reconnectDisabled=${reconnectDisabled}`, 'info');
                     }
                 }
                 
-                // 无论更新成功或失败，都进入主界面
-                setTimeout(() => {
-                    hideUpdateUI();
-                    showMainApp();
-                }, 1000);
-                
             } catch (error) {
+                if (!current()) return;
                 addLog(`自动更新团购检查失败: ${error.message}`, 'error');
-                setTimeout(() => {
-                    hideUpdateUI();
-                    showMainApp();
-                }, 1000);
             }
+            // 无论更新成功或失败，都只为发起更新的这一轮登录进入主界面。
+            setTimeout(() => {
+                if (!current()) return;
+                hideUpdateUI();
+                showMainApp();
+            }, 1000);
         }
-        
+
         // 显示更新界面
         function showUpdateUI() {
             document.getElementById('login-update-progress').style.display = 'block';
@@ -7246,8 +7250,8 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             return version;
         }
 
-        async function downloadGroupUpdate(groupTarget) {
-            return installUpdate('groupPurchasing', { groupTarget, startup: document.getElementById('main-container').classList.contains('hidden') });
+        async function downloadGroupUpdate(groupTarget, startup = document.getElementById('main-container').classList.contains('hidden')) {
+            return installUpdate('groupPurchasing', { groupTarget, startup });
         }
 
         async function downloadUpdate(_url, options = {}) {
@@ -7274,7 +7278,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             }
             status.textContent = '准备下载更新包…';
             const api = window.electronAPI;
-            const controller = { cancelled: false, abort() { this.cancelled = true; return api.cancelUpdate(id); } };
+            const controller = { startup, cancelled: false, abort() { this.cancelled = true; return api.cancelUpdate(id); } };
             currentDownloadController = controller;
             const unsubscribe = api.onUpdateProgress(event => {
                 if (event.id !== id) return;

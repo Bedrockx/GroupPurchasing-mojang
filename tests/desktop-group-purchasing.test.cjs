@@ -158,6 +158,7 @@ test('两条控制指令之间断线，恢复时只补发剩下的一条', async
 test('启动团购更新失败仍进入主界面，并保留失败结果', async () => {
     const d = desktop();
     d.run(`
+        isLoggedIn = socket.connected = true;
         startupGroupUpdateAllowed = true;
         checkLocalGroupVersion = async () => '2.7.0';
         groupFolders = () => ['测试目录'];
@@ -1934,4 +1935,84 @@ test('第35分钟到位的队员与房主，重启后仍保留最后五分钟的
         if (!host) assert.equal(again.sent.at(-1).remainingMs,5*60000);
         assert.equal(again.run('placeholderBusy()'),true);
     }
+});
+
+function startupDesktop() {
+    const d = desktopConnection();
+    d.run(`
+        const updateTimers = new Map(), versionListeners = new Set();
+        setTimeout = (fn, ms) => { const id=Symbol(); updateTimers.set(id,{fn,ms}); return id; };
+        clearTimeout = id => updateTimers.delete(id);
+        socket.on = (_name,fn) => versionListeners.add(fn);
+        socket.off = (_name,fn) => versionListeners.delete(fn);
+        const replyVersion = {type:'version-check-result',data:{version:VERSION,groupPurchasingVersion:'2.9.0'}};
+        startupGroupUpdateAllowed = true;
+        groupFolders = () => ['本机目录'];
+        showMainApp = () => logs.push({msg:'进入主界面'});
+        showUpdateUI();
+        setupAutoUpdateListener();
+        const versionHandler = startupUpdateCheck.callback;
+        const expireCheck = updateTimers.get(startupUpdateCheck.timer).fn;
+    `);
+    return d;
+}
+
+for (const change of ['注销','切号','断线']) {
+    test('等待版本期间' + change + '，移除原连接监听，忽略延迟版本和超时', async () => {
+        const d=startupDesktop();
+        if (change==='断线') d.run('disconnect()');
+        else changeDesktopOwner(d, change);
+        assert.equal(d.run('startupUpdateCheck'),null);
+        assert.equal(d.run('versionListeners.size'),0);
+        assert.equal(d.run('[...updateTimers.values()].some(item=>item.ms===10000)'),false);
+        assert.equal(d.run("document.getElementById('login-update-progress').style.display"),'none');
+        d.run('expireCheck()');
+        await d.run('versionHandler(replyVersion)');
+        assert.equal(d.logs.some(row=>row.msg==='进入主界面'),false);
+    });
+
+    test('读取本地清单期间' + change + '，旧请求不安装、不累计次数、不进入新账号主页', async () => {
+        const d=startupDesktop(), manifest=deferred(), installed=[];
+        d.api.getFileContent=()=>manifest.promise;
+        d.api.installUpdate=async options=>installed.push(options.folder);
+        const checking=d.run('versionHandler(replyVersion)');
+        assert.equal(d.run('versionListeners.size'),0);
+        if (change==='断线') d.run('disconnect();socket={connected:true};isLoggedIn=true');
+        else changeDesktopOwner(d, change);
+        manifest.resolve(JSON.stringify({version:'2.7.0'}));
+        await checking;
+        assert.deepEqual(installed,[]);
+        assert.equal(d.run('autoUpdateGroupCount'),0);
+        assert.equal(d.run('[...updateTimers.values()].some(item=>item.ms===1000)'),false);
+    });
+}
+
+test('启动自动下载期间断开只取消本次任务，不让旧回调再次进入主页', async () => {
+    const d=startupDesktop(), download=deferred(), cancelled=[];
+    let target;
+    d.api.getFileContent=async()=>JSON.stringify({version:'2.7.0'});
+    d.api.installUpdate=options=>{target=options;return download.promise;};
+    d.api.cancelUpdate=async id=>{cancelled.push(id);download.reject(Error('已取消更新'));};
+    const checking=d.run('versionHandler(replyVersion)');
+    await new Promise(setImmediate);
+    assert.equal(target.folder,'本机目录');
+    d.run('disconnect();cancelStartupUpdate()');
+    await checking;
+    assert.deepEqual(cancelled,[target.id]);
+    assert.equal(d.run('currentDownloadController'),null);
+    assert.equal(d.run('[...updateTimers.values()].some(item=>item.ms===1000)'),false);
+});
+
+test('正常版本回执和超时只完成一次，切换账号后旧延时不会打开新账号主页', async () => {
+    const d=startupDesktop();
+    d.api.getFileContent=async()=>JSON.stringify({version:'2.9.0'});
+    await d.run('versionHandler(replyVersion)');
+    d.run('expireCheck()');
+    changeDesktopOwner(d,'切号');
+    d.run('for (const t of updateTimers.values()) if(t.ms === 1000) t.fn();');
+    assert.equal(d.logs.some(row=>row.msg==='进入主界面'),false);
+    const fresh=startupDesktop();
+    fresh.run('expireCheck();expireCheck()');
+    await fresh.run('versionHandler(replyVersion)');
+    assert.equal(fresh.logs.filter(row=>row.msg==='进入主界面').length,1);
 });
