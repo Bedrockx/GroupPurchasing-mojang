@@ -10,6 +10,7 @@ const group = 'js/ArtifactsGroupPurchasing';
 const output = path.join(__dirname, 'out');
 const release = path.join(output, 'upload');
 const fullRelease = path.join(output, 'full');
+// 旧版输出还含独立的 app.asar，首次覆盖旧批次时也允许它存在。
 const names = ['mojang.zip', 'ArtifactsGroupPurchasing.zip', 'app.asar'];
 
 function trackedFiles(...paths) {
@@ -41,17 +42,17 @@ function buildPackages(work, ready, fullZip) {
     const desktopUpdate = path.join(work, 'desktop-update');
     const asar = path.join(desktopFull, 'resources', 'app.asar');
     copy(asar, path.join(desktopUpdate, 'resources', 'app.asar'));
-    copy(asar, path.join(ready, 'app.asar'));
-    for (const file of trackedFiles('client/updater.ps1', 'client/modelUser', 'client/modelUserLcb')) {
+    for (const file of trackedFiles('client/updater.ps1', 'client/modelUser')) {
         const relative = file.slice('client/'.length);
         copy(path.join(repo, file), path.join(desktopUpdate, relative));
         copy(path.join(repo, file), path.join(desktopFull, relative));
     }
-    for (const required of ['updater.ps1', 'modelUser', 'modelUserLcb']) {
+    for (const required of ['updater.ps1', 'modelUser']) {
         fs.accessSync(path.join(desktopUpdate, required));
     }
     fs.accessSync(path.join(desktopFull, 'mojang.exe'));
     fs.mkdirSync(path.join(desktopFull, 'namePng'), { recursive: true });
+    fs.mkdirSync(ready, { recursive: true });
     makeZip(zip, desktopUpdate, path.join(ready, 'mojang.zip'));
     makeZip(zip, desktopFull, fullZip);
 

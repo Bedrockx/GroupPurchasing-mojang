@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 > nul
 echo Starting UPDATE packaging process...
-echo This will create a minimal package with only app.asar and updater.ps1
+echo This will create a minimal package with app.asar, updater.ps1 and modelUser
 echo.
 echo Step 1: Clearing mojang directory...
 if exist mojang (
@@ -22,7 +22,6 @@ mkdir mojang
 mkdir mojang\locales
 mkdir mojang\resources
 mkdir mojang\modelUser
-mkdir mojang\modelUserLcb
 echo Directory structure created successfully
 echo.
 echo Step 3: Copying updater.ps1...
@@ -69,23 +68,10 @@ if exist "modelUser" (
     echo modelUser folder not found, skipping
 )
 echo.
-echo Step 6: Copying modelUserLcb folder...
-if exist "modelUserLcb" (
-    xcopy /s /e /i /y "modelUserLcb" "mojang\modelUserLcb\"
-    if errorlevel 1 (
-        echo Failed to copy modelUserLcb folder
-        pause
-        exit /b 1
-    )
-    echo modelUserLcb folder copied successfully
-) else (
-    echo modelUserLcb folder not found, skipping
-)
-echo.
 echo ====================================
 echo UPDATE Packaging process completed successfully
 echo Package location: mojang directory
-echo Package contents: app.asar + updater.ps1 + User folders
+echo Package contents: app.asar + updater.ps1 + modelUser
 echo This minimal package is for version updates only
 echo ====================================
 echo.

@@ -25,6 +25,7 @@ async function boot(dir, { now = Date.parse('2024-03-01T04:30:00+08:00'), execFi
     static now() { return clock.now; }
   }
   const messages = [];
+  const logs = [];
   const sockets = new Map(seats.map(({ uid }) => [uid, {
     id: uid, connected: true,
     emit(_event, data) { messages.push({ uid, data }); }
@@ -36,6 +37,7 @@ async function boot(dir, { now = Date.parse('2024-03-01T04:30:00+08:00'), execFi
   const disk = Object.create(fs);
   disk.appendFile = (_file, _data, callback) => callback(null);
   const modules = {
+    util: require('node:util'), zlib: require('node:zlib'),
     express, fs: disk, path, crypto: require('node:crypto'),
     ...(execFile ? { child_process: { execFile } } : {}),
     http: { createServer: () => ({ listen: started }) },
@@ -47,7 +49,7 @@ async function boot(dir, { now = Date.parse('2024-03-01T04:30:00+08:00'), execFi
   const ctx = vm.createContext({
     __dirname: dir, Date: ClockDate, Buffer,
     require(name) { assert(Object.hasOwn(modules, name), name); return modules[name]; },
-    console: { log: noop, error: noop, warn: noop },
+    console: { log: message => logs.push(message), error: noop, warn: noop },
     process: { pid: process.pid, on: noop, exit: code => failed(new Error('初始化退出 ' + code)) },
     setTimeout(callback, delay) {
       onTimeout?.(callback, delay);
@@ -69,7 +71,7 @@ async function boot(dir, { now = Date.parse('2024-03-01T04:30:00+08:00'), execFi
     connections.get(seat.accountId).connections.push({ ...seat });
   }
   return {
-    clock, disk, get, messages,
+    clock, disk, get, messages, logs,
     connect(id) {
       const handlers = new Map();
       const socket = {
@@ -88,6 +90,9 @@ async function boot(dir, { now = Date.parse('2024-03-01T04:30:00+08:00'), execFi
     },
     async send(uid, message) { await get('handleReceivedMessage')(sockets.get(uid), message); },
     async openRide() {
+      // 此助手直接创建下一车的合格队列，模拟上一车保护期已经结束。
+      const manager = get('RideManager');
+      for (const seat of seats) manager.clearProtection(seat.socketId);
       const room = { name: '测试房间', mode: 'random', count: 4, users: [...seats] };
       if (!get('rooms').some(r => r.name === room.name)) get('rooms').push(room);
       get('roomUsers').set(room.name, room);
@@ -293,6 +298,7 @@ test('判责账户写盘失败不发布结论，重试仅提交一次积分与�
   assert.equal(savedRide().status, 'completed');
   assert.equal(savedRide().crashVerdict, undefined);
   assert.equal(app.get('pendingCrashRides').get(id).ride.crashVerdict, undefined);
+  assert.equal(app.logs.filter(line => line.includes('炸车处理结果')).length, 0);
   assert.equal(app.get('crashFreezeState').get(accounts.B), undefined);
 
   app.disk.renameSync = rename;
@@ -444,7 +450,7 @@ test('管理请求按连接鉴权，账户列表脱敏且房权落盘后回执',
   const offline = app.messages.findLast(reply => reply.uid === socketId && reply.data.type === 'user-offline-success');
   assert.deepEqual({ ...offline.data.data }, { uid: 'B', room });
 
-  for (const requestType of ['upload-client-package', 'upload-group-purchasing-package', 'upload-asar']) {
+  for (const requestType of ['upload-client-package', 'upload-group-purchasing-package']) {
     await app.send(socketId, { type: requestType, fileName: 'wrong-name' });
     assert.equal(latest().type, 'error');
     assert.equal(latest().requestType, requestType);
@@ -673,3 +679,581 @@ test('北京时间 03:50 和手动重启合并等待，停服失败恢复撮合�
   assert.equal(scripts.length, 2);
   scripts[1].callback(null, '', '');
 });
+
+test('发车时每账户一条积分流水，炸车退分与补偿可逐笔对账，重复报告不重复写入', async t => {
+  const app = await boot(temporaryData(t));
+  const id = await app.openRide();
+  await prepare(app, id, ['B']);
+  const events = () => app.logs.filter(line => line.includes('积分变动') && line.includes('ride=' + id));
+  assert.equal(events().length, 0);
+  await app.send('B', { type: 'ride-started', rideId: id, uid: 'B', success: true });
+  assert.equal(events().length, 3);
+  assert.match(events().find(s => s.includes('account=A')), /房主.*基础=-3.*首程=0.*变动前=20.*变动=-3.*变动后=17/);
+  assert.match(events().find(s => s.includes('account=B')), /队员.*基础=2.*首程=1.*变动前=20.*变动=3.*变动后=23/);
+  app.report('B', id);
+  app.get('processCrashReports')(id);
+  app.report('C', id);
+  const b = events().filter(s => s.includes('account=B'));
+  assert.equal(b.length, 3);
+  assert.match(b[1], /退还.*变动前=23.*变动=-2.*变动后=21/);
+  assert.match(b[2], /过错方.*变动前=21.*变动=-6.*变动后=15/);
+  assert.equal(app.get('crashFreezeState').get(app.get('userAccounts').B).count, 1);
+  assert.equal(app.messages.filter(m => m.uid === 'C' && m.data.type === 'account-state' && m.data.data.points === 15).length, 1);
+});
+
+test('首次占位奖励同一轮只发一次，同日重启后可再次领取', async t => {
+  const dir = temporaryData(t);
+  const app = await boot(dir);
+  await prepare(app, await app.openRide(), []);
+  assert.equal(app.get('userAccounts').D.points, 22);
+  await prepare(app, await app.openRide(), []);
+  assert.equal(app.get('userAccounts').D.points, 23);
+  const next = await boot(dir, { now: app.clock.now + 60000 });
+  await prepare(next, await next.openRide(), []);
+  assert.equal(next.get('userAccounts').D.points, 25);
+});
+
+test('历史车判责到账后日文件断写，补写前重新上报不能开启第二轮收证', async t => {
+  const dir = temporaryData(t);
+  const app = await boot(dir);
+  const id = await app.openRide();
+  await prepare(app, id, []);
+  app.get('rideRecords').length = 0;
+  app.report('B', id);
+  const rename = app.disk.renameSync;
+  app.disk.renameSync = (from, to) => {
+    if (path.dirname(to) === path.join(dir, 'rideRecords')) throw new Error('模拟日文件失败');
+    rename(from, to);
+  };
+  app.get('processCrashReports')(id);
+  app.disk.renameSync = rename;
+  app.report('B', id);
+  assert.equal(app.get('pendingCrashRides').has(id), false);
+  app.get('processCrashReports')(id);
+  assert.equal(app.get('userAccounts').B.points, 15);
+  assert.equal(app.get('userAccounts').B.isFrozen, undefined);
+});
+
+test('等待最后一席启动回执时房主或队员已不存在，不得提交空账或单边扣分', async t => {
+  for (const missing of ['A', 'D']) {
+    const app = await boot(temporaryData(t));
+    const id = await app.openRide();
+    await prepare(app, id, ['B']);
+    delete app.get('userAccounts')[missing];
+    await app.send('B', { type: 'ride-started', rideId: id, uid: 'B', success: true });
+    const record = app.get('rideRecords')[0];
+    assert.equal(record.status, 'cancelled');
+    assert.equal(record.charged, false);
+    assert.equal(app.get('userAccounts').B.points, 20);
+    assert.equal(app.logs.some(s => s.includes('发车积分已提交')), false);
+  }
+});
+
+test('个人流水、单车明细与管理员调分使用同一余额顺序，重启和重试不重复', async t => {
+  const dir = temporaryData(t);
+  let app = await boot(dir);
+  const id = await app.openRide();
+  await prepare(app, id, []);
+  app.get('adminConnections').set('管理', { adminInfo: { username: '管理' }, connections: [{ socketId: 'admin' }] });
+  app.connect('admin');
+  const op = { type: 'edit-user-points', accountId: 'B', operationId: 'adjust_123456789', pointsChange: 5 };
+  await app.send('admin', op);
+  await app.send('admin', op);
+  assert.equal(app.get('userAccounts').B.points, 28);
+  assert.equal(app.logs.filter(l => l.includes('管理调分')).length, 1);
+  app.report('B', id);
+  app.get('processCrashReports')(id);
+  for (let i = 0; i < 2; i++) {
+    const read = async (uid, type, options) => {
+      await app.send(uid, { type, ...options });
+      return JSON.parse(JSON.stringify(app.messages.at(-1).data));
+    };
+    const own = await read('C', 'get-my-point-history');
+    assert.equal(own.type, 'my-point-history');
+    assert.equal(own.accountId, 'B');
+    assert.equal(own.points, 20);
+    assert.deepEqual(own.data.map(row => [row.kind, row.before, row.after, row.serial]), [
+      ['penalty', 26, 20, 4], ['refund', 28, 26, 3], ['admin', 23, 28, 2], ['ride', 20, 23, 1]
+    ]);
+    assert.equal(own.data.at(-1).bonus, 1);
+    assert.equal(own.data.at(-1).base, 2);
+    assert.equal(own.nextBefore, null);
+    assert.doesNotMatch(JSON.stringify(own), /adjust_|管理/);
+    const [record] = (await read('B', 'get-my-ride-records')).data;
+    assert.equal(record.pointEntries, undefined);
+    assert.deepEqual(record.myPointChanges.map(row => row.kind), ['ride', 'refund', 'penalty']);
+    assert.equal(record.myPointChanges.reduce((sum, row) => sum + row.after - row.before, 0), -5);
+    assert.equal((await read('D', 'get-my-point-history', { accountId: 'B' })).type, 'error');
+    const [other] = (await read('D', 'get-my-ride-records')).data;
+    assert.deepEqual(other.myPointChanges.map(row => row.kind), ['ride', 'refund', 'compensation']);
+    if (i === 0) app = await boot(dir, { now: app.clock.now + 60000 });
+  }
+  app.get('userAccounts').B = { registeredAt: app.clock.now, points: 0 };
+  for (const type of ['get-my-ride-records', 'get-my-point-history']) {
+    await app.send('B', { type });
+    assert.equal(app.messages.at(-1).data.data.length, 0);
+  }
+});
+
+test('积分分页在同一毫秒内仍保持顺序，主动刷新不误用旧调分回执', async t => {
+  const app = await boot(temporaryData(t));
+  app.get('adminConnections').set('管理', { adminInfo: { username: '管理' }, connections: [{ socketId: 'admin' }] });
+  app.connect('admin');
+  app.get('userAccounts').D.pointAdjustments = { old_operation: 1 };
+  const change = operationId => app.send('admin', { type: 'edit-user-points', accountId: 'D', pointsChange: 1, operationId });
+  await change('old_operation');
+  for (let i = 0; i < 31; i++) await change('point_update_' + i);
+  const load = async before => {
+    await app.send('D', { type: 'get-my-point-history', before });
+    return app.messages.at(-1).data;
+  };
+  const first = await load();
+  assert.equal(first.points, 51);
+  assert.equal(first.data.length, 30);
+  assert.equal(first.nextBefore, 2);
+  await change('point_update_31');
+  const next = await load(first.nextBefore);
+  assert.equal(next.data.length, 1);
+  assert.equal(next.data[0].serial, 1);
+  assert.equal(next.nextBefore, null);
+  assert.equal((await load(-1)).type, 'error');
+  app.clock.now += 43 * 86400000;
+  assert.equal((await load()).data.length, 0);
+});
+
+test('仅按持久化成功的变动生成个人流水，日文件补写后仍能查到历史车的退分', async t => {
+  const dir = temporaryData(t);
+  const app = await boot(dir);
+  const id = await app.openRide();
+  await prepare(app, id, []);
+  app.report('D', id);
+  const rename = app.disk.renameSync;
+  app.disk.renameSync = () => { throw new Error('模拟账户写入失败'); };
+  app.get('processCrashReports')(id);
+  await app.send('D', { type: 'get-my-point-history' });
+  assert.equal(app.messages.at(-1).data.data.length, 1);
+  app.disk.renameSync = (from, to) => {
+    if (path.dirname(to) === path.join(dir, 'rideRecords')) throw new Error('模拟日文件失败');
+    rename(from, to);
+  };
+  app.get('processCrashReports')(id);
+  app.disk.renameSync = rename;
+  const next = await boot(dir);
+  next.get('rideRecords').length = 0;
+  await next.send('D', { type: 'get-my-point-history' });
+  const rows = next.messages.at(-1).data.data;
+  assert.deepEqual(Array.from(rows, e => e.after), [15, 21, 22]);
+});
+
+test('同车自动上线能收到一次冷却重试通知，手工、手机、旧车、再次重试都拒绝', async t => {
+  const app = await boot(temporaryData(t));
+  const rideIdentifier = await app.openRide();
+  await prepare(app, rideIdentifier, []);
+  const online = { type: 'user-online', room: '测试房间', username: 'B', uid: 'B', notHost: true };
+  const send = async params => {
+    await app.send('B', { ...online, ...params });
+    return app.messages.at(-1).data;
+  };
+  assert.equal((await send()).type, 'error');
+  assert.equal((await send({ rideIdentifier: '旧车' })).type, 'error');
+  const notice = await send({ rideIdentifier, autoOnlineRequestId: 42 });
+  assert.equal(notice.type, 'online-cooldown');
+  assert.equal(notice.retryAfterMs, 300000);
+  assert.equal(notice.autoOnlineRequestId, 42);
+  assert.equal(notice.accountId, 'B');
+  assert.equal(notice.data.uid, 'B');
+  assert.equal((await send({ rideIdentifier, cooldownRetry: true })).type, 'error');
+  const conn = app.get('getConnectionBySocketId')('B').connection;
+  conn.isMobile = true;
+  assert.equal((await send({ rideIdentifier })).type, 'error');
+  delete conn.isMobile;
+  app.clock.now += notice.retryAfterMs;
+  await send({ rideIdentifier, cooldownRetry: true });
+  assert.equal(app.get('roomUsers').get(online.room).users.length, 1);
+});
+
+test('撤权落盘后只清目标房间，准备中撤权取消该车且不扣分', async t => {
+  const app = await boot(temporaryData(t));
+  app.connect('admin');
+  app.get('adminConnections').set('管理', { adminInfo: { username: '管理' }, connections: [{ socketId: 'admin' }] });
+  const permission = { type: 'update-room-permission', accountId: 'B', room: '测试房间', isGranted: false };
+  const account = app.get('userAccounts').B;
+  account.rooms.push('待机');
+  const id = await app.openRide();
+  await app.send('A', { type:'ride-ready', rideId:id, uid:'A', ready:true });
+  await app.send('B', { type:'ride-ready', rideId:id, uid:'B', ready:true });
+  await app.send('B', { type:'user-online', uid:'B', username:'B', room:'待机', notHost:true });
+  await app.send('B', { type:'user-online', uid:'B', username:'B', room:'测试房间', notHost:true });
+  await app.send('admin', permission);
+  assert.equal(app.get('rideRecords')[0].status, 'cancelled');
+  assert.equal(account.points, 20);
+  assert.deepEqual(Array.from(app.get('roomUsers').get('测试房间').users, r => r.uid), ['A']);
+  assert.deepEqual(Array.from(app.get('roomUsers').get('待机').users, r => r.uid), ['B']);
+  await app.send('admin', { ...permission, isGranted: true });
+  await app.send('B', { type:'user-online', uid:'B', username:'B', room:'测试房间', notHost:true });
+  await app.send('admin', permission);
+  assert.equal(app.get('roomUsers').get('测试房间').users.some(r => r.uid === 'B'), false);
+  assert.equal(app.get('roomUsers').get('待机').users.length, 1);
+});
+
+test('VIP 选择能组满独立桌面的房主，积分房按积分选房主，候补变动不影响原排序', async t => {
+  for (const mode of ['vip', 'points']) {
+    const app = await boot(temporaryData(t));
+    const [a,b,c,d] = seats;
+    const spare = { ...a, uid:'A2', notHost:true };
+    const fifth = { ...d, uid:'D2', notHost:true };
+    const room = { name:'测试房间', mode, count:4, users: [a, spare, { ...b, notHost:false }, c, d, fifth] };
+    app.get('rooms').push(room);
+    app.get('roomUsers').set(room.name, room);
+    app.get('userAccounts').B.points = 30;
+    await app.get('checkAndHandleRideInternal')(room.name);
+    const [ride] = app.get('RideManager').activeRides.values();
+    assert.equal(ride.host.uid, 'B');
+    assert.deepEqual(Array.from(ride.teamMembers, m => m.uid), [mode === 'vip' ? 'A2' : 'A', 'C', 'D']);
+    room.users.shift();
+    for (const r of ride.riders) ride.readyStatus.set(r.uid, r.uid !== 'D');
+    app.get('RideManager').handleRideCancel(ride.record.rideId, '测试');
+    assert.deepEqual(Array.from(room.users, m => m.uid), [mode === 'vip' ? 'A2' : 'A', 'B', 'C', 'D2']);
+  }
+});
+
+test('启动后其他 UID 跨房也受桌面保护，到期自动为仍在排队的连接调度', async t => {
+  const scheduled = [];
+  const app = await boot(temporaryData(t), { onTimeout: (fn, delay) => scheduled.push({ fn, delay }) });
+  const id = await app.openRide();
+  await prepare(app, id, ['A']);
+  await app.send('A', { type:'ride-started', uid:'A', rideId:id, success:true });
+  const room = { name: '跨房', mode:'random', count:2, users: seats.slice(0, 2).map(s => ({ ...s, uid: s.uid + '2' })) };
+  app.get('rooms').push(room);
+  app.get('roomUsers').set(room.name, room);
+  for (const user of room.users) app.get('userAccounts')[user.accountId].rooms.push(room.name);
+  await app.get('checkAndHandleRideInternal')(room.name);
+  assert.equal(app.get('RideManager').activeRides.size, 0);
+  assert.equal(room.users.length, 2);
+  for (const { fn } of scheduled.filter(e => e.delay === 120000)) fn();
+  await Promise.resolve();
+  assert.ok(app.get('roomRideCheckTimers').has(room.name));
+  await app.get('checkAndHandleRideInternal')(room.name);
+  assert.equal(app.get('RideManager').activeRides.size, 1);
+});
+
+test('同一笔收益异常重复查询不重复报警，数值改变重新告警，归零不受影响', async t => {
+  const dir = temporaryData(t);
+  const app = await boot(dir);
+  const date = '2024-03-01';
+  const write = amount => fs.writeFileSync(path.join(dir, 'gainRecords', date + '.json'),
+    JSON.stringify({ A: [{ gameAccount: '测试', expGain: 130000, moraGain: amount }] }));
+  const count = () => app.logs.filter(line => line.includes('超过26万')).length;
+  write(130001);
+  for (const type of ['day', 'week', 'version', 'day']) assert.equal((await app.ranking(type, date)).has('测试'), false);
+  assert.equal(count(), 1);
+  write(130002);
+  await app.ranking('day', date);
+  assert.equal(count(), 2);
+  write(130000);
+  assert.equal((await app.ranking('day', date)).get('测试'), 260000);
+  write(130002);
+  await app.ranking('day', date);
+  assert.equal(count(), 3);
+});
+
+test('日志日期、时区、单行、清理异常和并发追加顺序，查询与原始报文默认不写入', async t => {
+  const app = await boot(temporaryData(t));
+  const batches = [];
+  const log = app.get('log');
+  const dir = app.get('logDir');
+  const read = app.disk.readdirSync;
+  let calls = 0;
+  app.disk.readdirSync = target => {
+    if (target !== dir) return read(target);
+    calls++;
+    throw new Error('模拟清理失败');
+  };
+  app.disk.appendFile = (file, text, done) => batches.push({ file, text, done });
+  app.clock.now = Date.parse('2024-02-29T15:59:59.000Z');
+  app.get('logCallCount = 100');
+  log('第一条\r\n伪造\u2028内容', 'points', { accountId:'测试\n换行' });
+  app.clock.now += 1000;
+  log('第二条');
+  log('第三条');
+  assert.equal(calls, 1);
+  assert.equal(batches.length, 1);
+  for (let n = 0; n < batches.length; n++) batches[n].done(null);
+  assert.deepEqual(batches.map(batch => path.basename(batch.file)), ['2024-02-29.log','2024-02-29.log','2024-03-01.log']);
+  const lines = batches.map(b => b.text).join('').trim().split('\n');
+  assert.equal(lines.length, 4);
+  assert.match(lines[0], /^\[23:59:59\] \[POINTS\] 第一条 伪造 内容 \[account=测试 换行\]$/);
+  assert.match(lines[1], /清理旧记录失败/);
+  assert.match(lines[2], /^\[00:00:00\] \[INFO\] 第二条$/);
+  assert.match(lines[3], /第三条/);
+  const marker = '不应进入日志';
+  const count = app.logs.length;
+  for (const type of ['get-rooms-status', 'get-points-ranking', 'get-my-ride-records']) await app.send('A', { type, content:marker });
+  assert.equal(app.logs.length, count);
+  await app.send('A', { type:'login', accountId:'A', version:'2.2.1', password:marker });
+  assert(!app.logs.some(l => l.includes(marker) || l.includes('未知用户')));
+});
+
+test('归责账本提交后日文件暂时无法写入，管理员也能读到已落地的最终状态，账户流水不外发', async t => {
+  const app = await boot(temporaryData(t));
+  app.connect('admin');
+  app.get('adminConnections').set('管理', { adminInfo: { username: '管理' }, connections: [{ socketId:'admin' }] });
+  const rideId = await app.openRide();
+  await prepare(app, rideId, []);
+  app.get('rideRecords').length = 0;
+  app.report('B', rideId);
+  const rename = app.disk.renameSync;
+  app.disk.renameSync = (from, to) => {
+    if (path.dirname(to) === app.get('rideRecordsDir')) throw new Error('模拟断写');
+    rename(from, to);
+  };
+  app.get('processCrashReports')(rideId);
+  await app.send('admin', { type:'get-ride-records', date:rideId.slice(0,10) });
+  const latest = app.messages.at(-1).data;
+  assert.equal(latest.type, 'ride-records');
+  assert.equal(latest.data.length, 1);
+  assert.equal(latest.data[0].status, 'crashed');
+  assert.equal(latest.data[0].pointEntries, undefined);
+  assert.equal(latest.data[0].crashVerdict.status, 'attributed');
+});
+
+test('服务端正常退出会等最后一批日志写完，重复退出信号不重复关服', async t => {
+  const app = await boot(temporaryData(t));
+  const batches = [], exits = [];
+  app.disk.appendFile = (file, text, done) => batches.push({ text, done });
+  app.get('process').exit = code => exits.push(code);
+  let closes = 0;
+  app.get('io').close = callback => { closes++; callback(); };
+  app.get('log')('退出前的积分结算', 'points');
+  app.get('cleanupAndExit')();
+  app.get('cleanupAndExit')();
+  assert.equal(closes, 1);
+  assert.deepEqual(exits, []);
+  assert.equal(batches.length, 1);
+  batches[0].done(null);
+  assert.deepEqual(exits, []);
+  assert.match(batches.at(-1).text, /定时器清理完成[\s\S]*服务器已关闭/);
+  batches.at(-1).done(null);
+  assert.deepEqual(exits, [0]);
+  assert.equal(app.get('writingLogs'), false);
+});
+
+async function openCancellingLaunch(t, legacy = []) {
+  const scheduled = [];
+  const app = await boot(temporaryData(t), { onTimeout: (fn, delay) => scheduled.push({ fn, delay }) });
+  app.get('rooms').push({ name: '候补房', mode: 'none', count: 4 });
+  const other = { users: seats.map(seat => ({ ...seat, joinedAt: 123, notHost: true, memberOnly: true })) };
+  app.get('roomUsers').set('候补房', other);
+  for (const account of Object.values(app.get('userAccounts'))) account.rooms.push('候补房');
+  const rideId = await app.openRide();
+  for (const { uid } of seats) {
+    await app.send(uid, { type: 'ride-ready', rideId, uid, ready: true,
+      supportsLaunchAck: true, supportsCancelCleanup: !legacy.includes(uid), imageMeta: { hasImage: false } });
+  }
+  const manager = app.get('RideManager');
+  const until = app.clock.now + 120000;
+  const ack = (who, success = true, uid = who, id = rideId) =>
+    app.send(who, { type: 'ride-cleaned', uid, rideId: id, success });
+  const cancel = async () => {
+    await app.send('B', { type:'ride-started', uid:'B', rideId, success:true });
+    app.clock.now += 3000;
+    await app.send('D', { type:'ride-started', uid:'D', rideId, success:false });
+    assert.equal(manager.activeRides.size, 0);
+    assert.equal(manager.recentCompletedRides.size, 0);
+    assert.equal(app.get('rideRecords')[0].charged, false);
+    assert.equal(app.get('rideRecords')[0].status, 'cancelled');
+  };
+  const fire = async delay => {
+    for (const event of scheduled.filter(e => e.delay === delay)) event.fn();
+    await new Promise(setImmediate);
+  };
+  return { app, scheduled, rideId, manager, ack, cancel, until, fire, other };
+}
+
+test('启动失败后四席含失败席原时刻恢复多房，原位置及选项不变，迟到和错连接回执无效', async t => {
+  const { app, rideId, manager, ack, cancel, until, fire, other } = await openCancellingLaunch(t);
+  await app.send('B', { type:'user-online', uid:'B', username:'B', room:'测试房间', notHost:true });
+  assert.equal(manager.pendingOnlineRequests.size, 1);
+  app.clock.now += 14000;
+  await cancel();
+  assert.equal(manager.pendingOnlineRequests.size, 0);
+  const messages = app.messages.filter(m => m.data.type === 'ride-cancel');
+  assert.equal(messages.length, 4);
+  assert.ok(messages.every(m => m.data.cleanup && m.data.remainingMs === 103000 && m.data.originalRooms.length === 2));
+  await ack('C', true, 'B');
+  await ack('B', true, 'B', '别车');
+  await ack('B', 'yes');
+  assert.equal(manager.launchRecoveries.get('B').cleaned, false);
+  await app.send('B', { type:'user-online', uid:'B', username:'B', room:'测试房间', notHost:true });
+  assert.equal(app.messages.at(-1).data.type, 'error');
+  for (const who of ['D', 'A', 'C', 'B']) {
+    await ack(who);
+    await ack(who, false);
+    await app.send(who, { type:'ride-started', uid:who, rideId, success:true });
+  }
+  other.users.push({ uid:'新来者' });
+  app.clock.now = until - 1;
+  await fire(103000);
+  assert.equal(other.users.length, 1);
+  assert.equal(manager.launchRecoveries.size, 4);
+  app.clock.now++;
+  await fire(1);
+  assert.equal(manager.launchRecoveries.size, 0);
+  assert.deepEqual(Array.from(other.users, u => u.uid), ['A','B','C','D','新来者']);
+  assert.ok(other.users.slice(0,4).every(u => u.joinedAt === 123 && u.memberOnly && u.notHost));
+  const original = app.get('roomUsers').get('测试房间').users;
+  assert.deepEqual(Array.from(original, u => u.uid), ['A','B','C','D']);
+  assert.ok(!original[0].notHost);
+  await ack('A');
+  await fire(103000);
+  await fire(120000);
+  assert.equal(app.messages.filter(m => m.data.type === 'ride-requeue').length, 4);
+  assert.ok(Object.values(app.get('userAccounts')).every(user => user.points === 20 && !user.isFrozen));
+  await app.send('B', { type:'user-offline', uid:'B', room:'测试房间', cancelledRideId:rideId });
+  assert.equal(original.length, 4);
+});
+
+test('原车手工退出仍清理本机，待重排可撤掉单房；清理失败、无回执、旧版都不会被自动上线', async t => {
+  const { app, rideId, manager, ack, until, fire, other } = await openCancellingLaunch(t, ['A']);
+  app.clock.now += 2500;
+  await app.send('C', { type:'user-offline', uid:'C', room:'测试房间' });
+  const notice = who => app.messages.find(m => m.uid === who && m.data.type === 'ride-cancel').data;
+  assert.equal(notice('A').cleanup, undefined);
+  assert.equal(notice('C').cleanup, true);
+  assert.equal(notice('C').originalRooms.length, 0);
+  assert.equal(manager.launchRecoveries.size, 2);
+  await app.send('C', { type:'user-offline', uid:'B', room:'测试房间', cancelledRideId:rideId });
+  assert.equal(manager.launchRecoveries.get('B').removedUsersCache.length, 2);
+  await app.send('B', { type:'user-offline', uid:'B', room:'测试房间', cancelledRideId:rideId });
+  assert.equal(manager.launchRecoveries.get('B').removedUsersCache.length, 1);
+  for (const uid of ['A','B','C']) await ack(uid);
+  await ack('D', false);
+  await ack('D');
+  app.clock.now = until;
+  await fire(117500);
+  assert.deepEqual(Array.from(other.users, u => u.uid), ['B']);
+  assert.equal(app.get('roomUsers').get('测试房间').users.length, 0);
+  assert.equal(manager.launchRecoveries.size, 0);
+});
+
+test('启动超时也清理；撤权、冻结或原桌面断开永久撤销相应资格，只有清理成功才允许恢复', async t => {
+  const { app, manager, ack, until, fire, other } = await openCancellingLaunch(t);
+  app.clock.now += 90000;
+  await fire(90000);
+  assert.equal(manager.launchRecoveries.size, 4);
+  assert.ok(app.messages.filter(m => m.data.type === 'ride-cancel').every(m => m.data.remainingMs === 30000));
+  app.connect('admin');
+  app.get('adminConnections').set('管理', { adminInfo: { username: '管理' }, connections: [{ socketId: 'admin' }] });
+  const perm = { type:'update-room-permission', accountId:'A', room:'候补房', isGranted:false };
+  await app.send('admin', perm);
+  await app.send('admin', { ...perm, isGranted:true });
+  const account = app.get('userAccounts').B;
+  account.isFrozen = true;
+  app.get('offlineFrozenAccount')('B');
+  account.isFrozen = false;
+  app.connect('D').disconnect();
+  assert.equal(manager.launchRecoveries.size, 1);
+  app.clock.now = until;
+  await fire(30000);
+  assert.equal(app.get('roomUsers').get('测试房间').users.length, 0);
+  await ack('A');
+  assert.deepEqual(Array.from(app.get('roomUsers').get('测试房间').users, u => u.uid), ['A']);
+  assert.equal(other.users.length, 0);
+  assert.equal(manager.launchRecoveries.size, 0);
+});
+
+test('启动取消未收到清理回执将释放资格，不接受过期清理', async t => {
+  const { app, manager, ack, cancel, fire, other } = await openCancellingLaunch(t);
+  await cancel();
+  app.clock.now += 120000;
+  await fire(120000);
+  assert.equal(manager.launchRecoveries.size, 0);
+  for (const { uid } of seats) await ack(uid);
+  assert.equal(other.users.length, 0);
+  assert.equal(app.get('roomUsers').get('测试房间').users.length, 0);
+});
+
+test('等待重排期间推迟重启，原房间被删除时不再结算或复活同名房间', async t => {
+  const first = await openCancellingLaunch(t);
+  await first.cancel();
+  first.app.get('requestServerRestart')();
+  await first.app.get('executeServerRestart')();
+  assert.equal(first.app.get('restartPending'), true);
+  assert.equal(first.scheduled.at(-1).delay, 30000);
+  assert.ok(first.app.logs.some(line => line.includes('4 个取消车席位')));
+
+  const { app, manager, ack, until, fire, rideId, other } = await openCancellingLaunch(t);
+  app.connect('admin');
+  app.get('adminConnections').set('管理', { adminInfo:{ username:'管理' }, connections:[{socketId:'admin'}] });
+  await app.send('admin', { type:'delete-room', roomName:'测试房间' });
+  assert.equal(manager.activeRides.size, 0);
+  assert.equal(manager.launchRecoveries.size, 4);
+  app.get('rooms').push({ name:'测试房间', mode:'none', count:4 });
+  for (const account of Object.values(app.get('userAccounts'))) account.rooms.push('测试房间');
+  for (const { uid } of seats) {
+    await app.send(uid, { type:'ride-started', uid, rideId, success:true });
+    await ack(uid);
+  }
+  app.clock.now = until;
+  await fire(120000);
+  assert.ok(!app.get('roomUsers').get('测试房间')?.users.length);
+  assert.equal(other.users.length, 4);
+  assert.equal(app.get('rideRecords')[0].charged, false);
+});
+
+test('凌晨四点下线覆盖已抽走的多房排队和暂存申请，清场后取消仍发清理指令但不再重排', async t => {
+  const { app, manager, rideId, fire, other } = await openCancellingLaunch(t);
+  app.clock.now = Date.parse('2024-03-02T03:59:59+08:00');
+  app.get('setupDailyOfflineTask')();
+  await app.send('B', { type:'user-online', uid:'B', username:'B', room:'候补房', notHost:true });
+  assert.equal(manager.pendingOnlineRequests.size, 1);
+  app.clock.now += 1000;
+  await fire(1000);
+  assert.equal(manager.pendingOnlineRequests.size, 0);
+  assert.equal(manager.activeRides.size, 1);
+  await app.send('A', { type:'ride-started', uid:'A', rideId, success:false });
+  assert.equal(manager.launchRecoveries.size, 0);
+  assert.equal(other.users.length, 0);
+  const messages = app.messages.filter(m => m.data.type === 'ride-cancel');
+  assert.equal(messages.length, 4);
+  assert.ok(messages.every(m => m.data.cleanup && !m.data.originalRooms.length));
+  assert.ok(app.messages.some(m => m.data.type === 'rooms-status' && !m.data.allOnlineItems.length));
+});
+
+test('候补房中不同车先后抽走同毫秒排队的两席，按任意次序恢复都保留原顺序', async t => {
+  for (const reverse of [false, true]) {
+    const app = await boot(temporaryData(t));
+    const manager = app.get('RideManager');
+    const waiting = { name:'测试房间', mode:'none', count:4, users:seats.map(user => ({ ...user, joinedAt:123 })) };
+    app.get('rooms').push(waiting);
+    app.get('roomUsers').set(waiting.name, waiting);
+    const rides = [seats[0],seats[1]].map(seat => ({
+      record:{rideId:'模拟' + seat.uid}, removedUsersCache:manager.removeRidersFromAllRooms([seat])
+    }));
+    waiting.users.push({ uid:'E', joinedAt:123 });
+    for (const ride of reverse ? rides.reverse() : rides) manager.restoreRiders(ride);
+    assert.deepEqual(Array.from(waiting.users, seat => seat.uid), ['A','B','C','D','E']);
+  }
+});
+
+for (const recreated of [false, true]) {
+    test('旧车房主' + (recreated ? '同名重建' : '已删除') + '，仍按原席位撤回队员基础分且保留首程', async t => {
+        const app = await boot(temporaryData(t));
+        const id = await app.openRide();
+        await prepare(app, id, []);
+        const ride = app.get('rideRecords').find(item => item.rideId === id);
+        delete ride.charged;
+        delete ride.basePoints;
+        delete ride.pointEntries;
+        const accounts = app.get('userAccounts');
+        delete accounts.A;
+        if (recreated) accounts.A = { points: 50, registeredAt: app.clock.now + 1 };
+        app.report('B', id);
+        app.get('processCrashReports')(id);
+        assert.equal(accounts.B.points, 15); // 两个席位撤回 2 分，保留首程，账户只扣 6 分一次
+        assert.equal(accounts.D.points, 23); // 另一个账户撤回 1 分，保留首程并补偿 2 分
+        assert.equal(accounts.A?.points, recreated ? 50 : undefined);
+        assert.equal(ride.pointEntries.filter(entry => entry.kind === 'refund').length, 2);
+        assert.equal(ride.pointEntries.some(entry => entry.accountId === 'A'), false);
+    });
+}

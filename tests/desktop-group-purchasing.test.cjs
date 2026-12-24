@@ -8,11 +8,10 @@ const { randomUUID } = require('node:crypto');
 const html = fs.readFileSync(path.join(__dirname, '..', 'client', 'index.html'), 'utf8');
 const renderer = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 
-function desktop() {
+function desktop(storage = new Map(), owner = '甲') {
     let now = Date.now();
     const sent = [];
     const logs = [];
-    const storage = new Map();
     const files = new Set();
     const elements = new Map();
     const api = {
@@ -22,19 +21,33 @@ function desktop() {
     };
     const context = vm.createContext({
         window: { addEventListener() {}, electronAPI: api },
-        document: { getElementById(id) {
-            if (!elements.has(id)) elements.set(id, { classList: { contains: () => false }, style: {}, textContent: '' });
+        document: { createElement() {
+            return {
+                children: [], innerHTML: '',
+                append(...items) { this.children.push(...items); },
+                set textContent(value) {
+                    this.innerHTML = String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+                },
+                get textContent() {
+                    return this.innerHTML.replace(/<[^>]*>/g, '').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+                }
+            };
+        }, getElementById(id) {
+            if (!elements.has(id)) elements.set(id, { classList: { contains: () => false, toggle() {} }, setAttribute() {}, style: {}, textContent: '',
+                children: [], appendChild(node) { this.children.push(node); },
+                set innerHTML(value) { this.children.length = 0; this.html = value; }, get innerHTML() { return this.html; } });
             return elements.get(id);
         } },
         localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
         crypto: { randomUUID }, Date: class extends Date { static now() { return now; } },
-        setTimeout: () => 1, clearTimeout() {}, sent, logs
+        setTimeout: () => 1, clearTimeout() {}, sent, logs, owner
     });
     const run = code => vm.runInContext(code, context);
     run(renderer);
     run(`
         addLog = (msg, type) => logs.push({ msg, type });
-        bindCommandAccount('甲');
+        bindCommandAccount(owner);
+        retryQueue = readReportQueue();
         currentRideIdentifier = '车一';
         supportsReportAck = true;
         isLoggedIn = false;
@@ -421,3 +434,803 @@ test('同目录旧车图片写盘期间换车，新车读取落盘结果且旧�
     assert.equal(files.get('同一目录/targets/甲.png'), '新图');
     assert.equal(files.has('同一目录/targets/乙.png'), false);
 });
+
+test('重连时新指令只接管同一房间，断线时未发出的其他排队项保留', () => {
+    const d = desktop();
+    d.run("reconnectOnlineUsers = ['甲房','乙房'].map(room => ({username:'用户', uid:'123456789', room, notHost:true, memberOnly:false}))");
+    d.run("recoverOnlineUsers()");
+    assert.equal(d.run('reconnectOnlineUsers.length'), 2);
+    d.reconnect();
+    d.run("dispatchFileCommand('online', {...reconnectOnlineUsers[0]}, true, 1); recoverOnlineUsers(); recoverOnlineUsers()");
+    assert.deepEqual(d.sent.filter(m => m.type === 'user-online').map(m => [m.room, m.memberOnly]),
+        [['甲房', false], ['乙房', false]]);
+    assert.equal(d.run('reconnectOnlineUsers.length'), 0);
+});
+
+test('旧车没有收益或炸车报告，迟到的重新上线和一条龙仍不能作用于新车', async () => {
+    const d = desktop();
+    d.snapshot('late');
+    d.run("snapshot.content = JSON.stringify({'mojiang-command':true, command:'online', params:{rideIdentifier:'车一', username:'乙',uid:'123',room:'房'}, 'command*':'start-dragon','params*':{rideIdentifier:'车一',dragonName:'等待'}}); currentRideIdentifier = '车二'");
+    d.reconnect();
+    await d.consume();
+    assert.deepEqual(d.sent, []);
+    assert.equal(d.run('pendingFileControls.size'), 0);
+});
+
+test('仅当前账号当前车次的自动上线在冷却到期重投一次，换车、切号和下线撤销待发项', async () => {
+    for (const choice of ['保持', '换车', '切号', '下线', '断线后恢复', '过期']) {
+        const d = desktop();
+        await d.reconnect();
+        d.run("const params = { username:'甲号', uid:'100000001', room:'房间', memberOnly:true, notHost:true, rideIdentifier:'车一' };");
+        d.run("dispatchFileCommand('online', params, true, 1)");
+        assert.equal(d.sent[0].rideIdentifier, '车一');
+        assert.equal(d.sent[0].cooldownRetry, false);
+        d.run("deferAutoOnline({ accountId:'乙', data:params, retryAfterMs:10000 }); deferAutoOnline({accountId:'甲', data:{...params, rideIdentifier:'车零'}, retryAfterMs:10000})");
+        assert.equal(d.run('pendingFileControls.size'), 0);
+        d.run("for(let i = 0; i < 2; i++) deferAutoOnline({accountId:'甲', data:params, retryAfterMs:10000})");
+        d.advance(9999);
+        d.run('drainFileControls()');
+        assert.equal(d.sent.length, 1);
+        if (choice === '换车') d.run("currentRideIdentifier = '车二'");
+        if (choice === '切号') d.run("bindCommandAccount('乙')");
+        if (choice === '下线') d.run("goOffline('100000001', '房间')");
+        if (choice === '断线后恢复') d.run('socket.connected = false; isLoggedIn = false');
+        if (choice === '过期') d.advance(61000);
+        d.advance(1);
+        d.run('drainFileControls()');
+        await d.reconnect();
+        d.run('drainFileControls()');
+        const retried = choice === '保持' || choice === '断线后恢复';
+        assert.equal(d.sent.length, retried ? 2 : 1, choice);
+        if (retried) {
+            assert.equal(d.sent[1].cooldownRetry, true);
+            assert.equal(d.sent[1].memberOnly, true);
+        }
+        assert.equal(d.run('pendingFileControls.size'), 0);
+    }
+});
+
+test('保护中的桌面重连保留排队项，保护结束时恢复，无重复上线', async () => {
+    const d = desktop();
+    await d.reconnect();
+    d.run("timerType = 'protection'; reconnectOnlineUsers = [{username:'甲',uid:'100000001',room:'房间',notHost:true}]; recoverOnlineUsers()");
+    assert.equal(d.sent.length, 0);
+    d.run('timerType = null; recoverOnlineUsers(); recoverOnlineUsers()');
+    assert.equal(d.sent.filter(m => m.type === 'user-online').length, 1);
+});
+
+test('一键预设使用弹窗目录和通用模板，主进程拒绝未选路径，保存或模板写入失败均不报成功', async () => {
+    const main = fs.readFileSync(path.join(__dirname, '..', 'client', 'main.js'), 'utf8');
+    const permissions = main.slice(main.indexOf('const configPath ='), main.indexOf("ipcMain.on('get-app-path'"));
+    const fileIpc = main.slice(main.indexOf("ipcMain.handle('read-file'"), main.indexOf('function commandSnapshot('));
+    for (const failure of ['', '未选择', '写入失败', '替换失败']) {
+        const root = 'C:\\模拟客户端', bgi = 'D:\\临时目录\\模拟 BGI';
+        const files = new Map(), ipc = new Map();
+        for (const folder of ['OneDragon', 'ScriptGroup']) {
+            const dir = path.join(__dirname, '..', 'client', 'modelUser', folder);
+            for (const name of fs.readdirSync(dir).filter(f => f.endsWith('.json'))) {
+                files.set(path.win32.join(root, 'modelUser', folder, name), fs.readFileSync(path.join(dir, name), 'utf8'));
+            }
+        }
+        const ctx = vm.createContext({
+            path: path.win32, clientFolder: root, app: { getAppPath: () => root }, crypto: require('node:crypto'),
+            ipcMain: { on() {}, handle: (name, handler) => ipc.set(name, handler) },
+            fs: {
+                existsSync: file => files.has(file), mkdirSync() {},
+                readFileSync(file) { if (!files.has(file)) throw Error('找不到模拟文件'); return files.get(file); },
+                openSync(file, flag) { assert.equal(flag, 'wx'); assert(!files.has(file)); files.set(file, ''); return file; },
+                closeSync() {}, unlinkSync(file) { files.delete(file); },
+                renameSync(temp, file) {
+                    if (failure === '替换失败' && file.endsWith('config.json')) throw Error('模拟替换失败');
+                    files.set(file, files.get(temp));
+                    files.delete(temp);
+                },
+                writeFileSync(file, text) {
+                    if (failure === '写入失败' && file.includes('联机等待.json')) {
+                        files.set(file, text.slice(0, 17));
+                        throw Error('模拟写入失败');
+                    }
+                    files.set(file, text);
+                }
+            }, bgi
+        });
+        vm.runInContext(permissions + fileIpc, ctx);
+        if (failure !== '未选择') vm.runInContext('selectedFolders.add(key(bgi))', ctx);
+        const old = bgi + '\\User\\OneDragon\\联机等待.json';
+        if (failure === '写入失败') files.set(old, '已有模板');
+        if (failure === '替换失败') files.set(root + '\\config.json', '已有配置');
+        const d = desktop();
+        const invoke = (name, args, callback) => {
+            try { callback(null, ipc.get(name)(null, args)); } catch (e) { callback(e.message); }
+        };
+        d.api.getAppPath = () => root;
+        d.api.readFile = (file, callback) => invoke('read-file', file, callback);
+        d.api.writeFile = (filePath, content, callback) => invoke('write-file', { filePath, content }, callback);
+        d.run("updateScheduleList = () => {}; let alerts = [], popups = []; alert = msg => alerts.push(msg)");
+        d.run("document.createElement = () => ({style:{}, appendChild(){}}); document.body = {appendChild: node => popups.push(node.id)}");
+        d.run("document.getElementById('bgi-folder-path').textContent = '旧目录'");
+        for (const [key, value] of Object.entries({ 'modal-bgi-folder': bgi, 'modal-game-name': '队员', 'modal-uid': '100000002',
+            'modal-room': '房间', 'modal-dragon': '联机团购', 'connection-name-input': '模拟电脑' })) {
+            d.run('document.getElementById(' + JSON.stringify(key) + ').value = ' + JSON.stringify(value));
+        }
+        await d.run('handlePresetFormSubmit({preventDefault(){}})');
+        assert.equal(d.run('popups.length'), failure ? 0 : 1);
+        assert.equal(d.run('alerts.length'), failure ? 1 : 0);
+        assert.equal([...files.keys()].some(name => name.endsWith('.tmp')), false);
+        if (failure === '未选择' || failure === '替换失败') {
+            assert.equal(d.run('getBgiFolderPath()'), '旧目录');
+            assert.equal(d.run('schedules.length'), 0);
+            if (failure === '替换失败') assert.equal(files.get(root + '\\config.json'), '已有配置');
+            assert.equal(files.size, failure === '未选择' ? 8 : 9);
+            continue;
+        }
+        assert.equal(d.run('getBgiFolderPath()'), bgi);
+        const saved = JSON.parse(files.get(root + '\\config.json'));
+        assert.equal(saved.bgiFolder, bgi);
+        assert.equal(saved.schedules.length, 4);
+        const oldContents = [...files.entries()];
+        d.run("document.getElementById('modal-bgi-folder').value = 'D:\\\\新目录'");
+        await d.run('handlePresetFormSubmit({preventDefault(){}})');
+        assert.match(d.run('alerts.at(-1)'), /同游戏名、同 UID.*手工处理/);
+        assert.equal(d.run('getBgiFolderPath()'), bgi);
+        assert.equal(d.run('schedules.length'), 4);
+        assert.deepEqual([...files.entries()], oldContents);
+        assert.equal(files.size, 17);
+        if (failure === '写入失败') assert.equal(files.get(old), '已有模板');
+        if (failure) assert.match(d.run('alerts[0]'), /联机等待\.json/);
+        const group = JSON.parse(files.get(bgi + '\\User\\ScriptGroup\\狗粮批发.json'));
+        assert.equal(group.projects.find(p => p.name === 'AAA狗粮批发').jsScriptSettingsObject.autoOnline, '队员-100000002-房间');
+        if (!failure) {
+            const next = 'D:\\另一个已选择的目录';
+            ctx.next = next;
+            vm.runInContext('selectedFolders.add(key(next))', ctx);
+            d.api.selectFolder = async () => next;
+            await d.run('selectBGIFolder()');
+            assert.equal(d.run('getBgiFolderPath()'), next);
+            assert.equal(vm.runInContext('desktopConfig.bgiFolder', ctx), next);
+            assert.equal(JSON.parse(files.get(root + '\\config.json')).schedules[0].action.config.jsFolder,
+                bgi + '\\User\\JsScript\\ArtifactsGroupPurchasing');
+            const failed = 'D:\\未选目录';
+            d.api.selectFolder = async () => failed;
+            d.run('showAlertModal = (title, msg) => alerts.push(msg)');
+            await d.run('selectBGIFolder()');
+            assert.equal(d.run('getBgiFolderPath()'), next);
+            assert.equal(d.run('config.bgiFolder'), next);
+            assert.equal(vm.runInContext('desktopConfig.bgiFolder', ctx), next);
+            assert.match(d.run('alerts.at(-1)'), /目录未更改/);
+            const watchPath = next + '\\监听文件.txt';
+            ctx.watchPath = watchPath;
+            vm.runInContext('selectedFiles.add(key(watchPath))', ctx);
+            files.set(watchPath, '执行后追加');
+            const consume = ipc.get('consume-keyword');
+            assert.equal(consume(null, { file:watchPath, content:'执行', keyword:'执行' }), false);
+            assert.equal(files.get(watchPath), '执行后追加');
+            assert.equal(consume(null, { file:watchPath, content:'执行后追加', keyword:'执行' }), true);
+            assert.equal(files.get(watchPath), '后追加');
+        }
+    }
+});
+
+test('空排队列表可见冷却任务，点击取消后到期不会重试，也不会发送下线命令', async () => {
+    const d = desktop();
+    await d.reconnect();
+    d.run("deferAutoOnline({accountId:'甲', data:{uid:'100000123',username:'测试',room:'房间',rideIdentifier:'车一'},retryAfterMs:9000})");
+    const list = d.run("document.getElementById('online-list')");
+    assert.equal(list.children.length, 1);
+    const [label, action] = list.children[0].children;
+    assert.match(label.innerHTML, /<span class="user-text">测试<\/span> \(UID: 100\*\*\*123\).*<span class="user-text">房间<\/span>/);
+    assert.match(label.textContent, /冷却中.*重试一次/);
+    assert.doesNotMatch(label.textContent, /100000123/);
+    assert.equal(action.textContent, '取消自动上线');
+    action.onclick();
+    assert.equal(list.children.length, 0);
+    assert.match(list.innerHTML, /暂无上线用户/);
+    d.advance(9100);
+    d.run('drainFileControls()');
+    assert.equal(d.sent.length, 0);
+    assert.equal(d.run('pendingFileControls.size'), 0);
+});
+
+test('编辑文件指令时兼容手工调度和旧预设，切回定时触发后仍有有效动作', () => {
+    for (const legacy of [false, true]) {
+        const d = desktop();
+        d.run("schedules = [{id:'one', name:'测试指令', trigger:{type:'file-command',config:{filePath:'模拟目录/command.json'}}}]");
+        if (legacy) d.run("schedules[0].action = { type:'file-command', config:{} }");
+        d.run(`
+            const element = id => document.getElementById(id);
+            const action = element('action-type');
+            action.options = ['start-dragon','auto-online','start-online-dragon','execute-file'].map(value => ({value}));
+            action.closest = () => element('action-section');
+            document.querySelector = selector => element(selector.slice(1));
+            editSchedule('one', {stopPropagation(){}});
+        `);
+        assert.equal(d.run("element('schedule-modal').style.display"), 'flex');
+        assert.equal(d.run("element('command-file-path').textContent"), '模拟目录/command.json');
+        assert.equal(d.run('action.disabled'), true);
+        d.run("element('trigger-type').value = 'cron'; updateTriggerForm(); updateActionForm()");
+        assert.equal(d.run('action.disabled'), false);
+        assert.equal(d.run('action.value'), 'start-dragon');
+        assert.equal(d.run("element('start-dragon-config').style.display"), 'block');
+        d.run("element('trigger-type').value = 'trigger-ride'; updateTriggerForm()");
+        assert.equal(d.run('action.value'), 'start-online-dragon');
+    }
+});
+
+function cancellationDesktop() {
+  const app = rideLaunchDesktop();
+  const { d } = app;
+  d.run(`
+    const timers = new Map();
+    setTimeout = (fn, ms) => { const id = Symbol(); timers.set(id, { fn, ms }); return id; };
+    clearTimeout = id => timers.delete(id);
+    const departNew = rideId => handleRideMessage2({ rideId, seatUid:'1', requireLaunchAck:true, cancelCleanup:true });
+    const cancelNew = (rideId='新车', seatUid='1') => handleRideCancel({
+      rideId, seatUid, reason:'第4席启动失败', cleanup:true, remainingMs:109000, originalRooms:['测试房间','候补房']
+    });
+  `);
+  return app;
+}
+
+for (const success of [true, false]) {
+  test('启动' + (success ? '成功' : '失败') + '席均清理，保留原保护时间，单房取消不会变成手工下线', async () => {
+    const { d, operations, rideStart } = cancellationDesktop();
+    await d.run("prepare('新车')");
+    assert.equal(d.sent.at(-1).supportsCancelCleanup, true);
+    const departing = d.run("departNew('新车')");
+    await new Promise(setImmediate);
+    if (success) rideStart.resolve(123);
+    else rideStart.reject(new Error('模拟启动失败'));
+    await departing;
+    assert.equal(d.sent.at(-1).success, success);
+    await d.run("cancelNew('旧车')");
+    await d.run("cancelNew('新车','2')");
+    assert.deepEqual(operations, ['关闭 BetterGI.exe','启动 联机']);
+    d.advance(11000);
+    d.run("document.getElementById('close-genshin-checkbox').checked = true");
+    await d.run('cancelNew()');
+    await d.run('cancelNew()');
+    assert.deepEqual(operations, ['关闭 BetterGI.exe','启动 联机','关闭 BetterGI.exe','关闭 YuanShen.exe']);
+    assert.deepEqual(d.sent.map(m => m.type), ['ride-ready','ride-started','ride-cleaned']);
+    assert.equal(d.sent.at(-1).success, true);
+    assert.equal(d.run('currentRideIdentifier'), '');
+    assert.equal(d.run('remainingRideProtection()'), 109000);
+    assert.equal(d.run("addDragonTask('不应启动')"), false);
+    const list = d.run("document.getElementById('online-list')");
+    assert.equal(list.children.length, 2);
+    const [label, cancel] = list.children[0].children;
+    assert.match(label.textContent, /联机保护中.*重排一次/);
+    cancel.onclick();
+    assert.deepEqual({ ...d.sent.at(-1) }, { type:'user-offline', uid:'1', room:'测试房间', cancelledRideId:'新车' });
+    d.run("handleRideRequeue({ rideId:'新车', uid:'1', pendingRooms:['候补房'], reason:'已取消自动上线' })");
+    assert.equal(list.children.length, 1);
+    cancel.onclick();
+    assert.equal(d.sent.length, 4);
+    d.advance(109000);
+    d.run("handleRideRequeue({ rideId:'新车', uid:'1', pendingRooms:[], restored:['候补房'] })");
+    assert.equal(d.run('launchRecovery'), null);
+    assert.equal(d.run('remainingRideProtection()'), 0);
+    assert.equal(list.children.length, 0);
+  });
+}
+
+test('启动调用尚未返回时取消，等启动结束后关 BGI，未勾选原神则跳过，不补发启动成功', async () => {
+  const { d, operations, rideStart } = cancellationDesktop();
+  await d.run("prepare('新车')");
+  const launch = d.run("departNew('新车')");
+  await new Promise(setImmediate);
+  const cleanup = d.run('cancelNew()');
+  await new Promise(setImmediate);
+  assert.deepEqual(operations, ['关闭 BetterGI.exe','启动 联机']);
+  assert.equal(d.run("addDragonTask('新任务')"), false);
+  await d.run("prepare('误发车')");
+  assert.equal(d.sent.at(-1).ready, false);
+  d.advance(4300);
+  rideStart.resolve(11);
+  await Promise.all([launch, cleanup]);
+  assert.deepEqual(operations, ['关闭 BetterGI.exe','启动 联机','关闭 BetterGI.exe']);
+  assert.equal(d.run('timers.get(launchRecovery.timer).ms'), 104700);
+  assert.equal(d.sent.some(m => m.type === 'ride-started'), false);
+  assert.equal(d.sent.at(-1).type, 'ride-cleaned');
+});
+
+test('模拟日志里的关旧 BGI 时收到取消，原启动被拦截；清理失败回报失败并撤销等待', async () => {
+  const { d } = cancellationDesktop();
+  const inFlight = deferred();
+  const closed = [];
+  d.api.closeProcess = name => { closed.push(name); return closed.length === 1 ? inFlight.promise : false; };
+  d.api.startProcess = async () => assert.fail('取消后禁止启动');
+  await d.run("prepare('新车')");
+  const launch = d.run("departNew('新车')");
+  await new Promise(setImmediate);
+  const cleanup = d.run('cancelNew()');
+  inFlight.resolve(true);
+  await Promise.all([launch,cleanup]);
+  assert.deepEqual(closed, ['BetterGI.exe','BetterGI.exe']);
+  assert.deepEqual(d.sent.map(m => m.type), ['ride-ready','ride-cleaned']);
+  assert.equal(d.sent.at(-1).success, false);
+  assert.equal(d.run('launchRecovery.rooms.length'), 0);
+});
+
+for (const change of ['切号','重连']) {
+  test('清理中' + change + '不会跨连接发送清理回执或恢复原车', async () => {
+    const { d, rideStart } = cancellationDesktop();
+    await d.run("prepare('新车')");
+    rideStart.resolve(1);
+    await d.run("departNew('新车')");
+    const pending = deferred();
+    d.api.closeProcess = () => pending.promise;
+    const cleanup = d.run('cancelNew()');
+    d.run(change === '切号' ? "bindCommandAccount('乙')" : "socket = { connected:true, emit:(_name, data) => sent.push(data) }");
+    pending.resolve(true);
+    await cleanup;
+    assert.equal(d.sent.some(m => m.type === 'ride-cleaned'), false);
+    assert.equal(d.run('launchRecovery.rooms.length'), 0);
+    assert.equal(d.run('remainingRideProtection()'), 109000);
+    assert.equal(d.run("document.getElementById('online-list').children.length"), 0);
+  });
+}
+
+test('取消手机截图时匹配原请求和手机，停止等待截图和分片回执', async () => {
+  const d = desktop();
+  d.reconnect();
+  const shot = deferred();
+  d.api.captureDesktop = () => shot.promise;
+  const request = d.run("handleMobileControlCommand('get-screenshot', {targetSocketId:'手机'}, '请求')");
+  await d.run("handleMobileControlCommand('cancel-screenshot', {targetSocketId:'其他'}, '请求')");
+  assert.equal(d.run('screenshotRequests.size'), 1);
+  await d.run("handleMobileControlCommand('cancel-screenshot', {targetSocketId:'手机'}, '请求')");
+  shot.resolve({ width:480, height:320, base64:'模拟' });
+  await request;
+  assert.equal(d.sent.length, 0);
+  const uploading = d.run("const atob = () => '模拟'; handleMobileControlCommand('get-screenshot', {targetSocketId:'手机'}, '请求2')");
+  await new Promise(setImmediate);
+  assert.equal(d.run('remoteChunkAcknowledgements.size'), 1);
+  await d.run("handleMobileControlCommand('cancel-screenshot', {targetSocketId:'手机'}, '请求2')");
+  await uploading;
+  assert.equal(d.run('remoteChunkAcknowledgements.size + screenshotRequests.size'), 0);
+  assert.deepEqual(d.sent.map(m => m.dataType), ['screenshot-meta', 'image']);
+});
+
+function scheduledDesktop() {
+  const d = desktop();
+  d.reconnect();
+  d.run(`
+    schedules = [{ id:'命令', name:'手工命令', trigger:{type:'file-command', config:{filePath:'command.json'}} }];
+    const executeMobile = () => handleMobileControlCommand('execute-schedule', { scheduleId:'命令', targetSocketId:'手机' });
+    const watch = { id:'监听', name:'空关键词监听', trigger:{type:'file-watch',config:{filePath:'watch.txt',keyword:''}},
+      action:{type:'start-dragon',config:{configName:'普通任务'}} };
+    const timers = new Map(), calls = [];
+    setTimeout = (fn, ms) => { const id = Symbol(); timers.set(id,{ fn, ms }); return id; };
+    clearTimeout = id => timers.delete(id);
+    addDragonTask = name => { calls.push(name); return true; };
+  `);
+  d.api.getFileContent = async () => '';
+  d.api.readCommand = async () => d.run('snapshot');
+  return d;
+}
+
+test('手机和手工、轮询同时读取同一指令，仅消费一次并回传真实结果', async () => {
+  const d = scheduledDesktop();
+  d.snapshot('共用指令');
+  const [first,second] = await Promise.all([d.run("executeMobile()"), d.run("executeSchedule(schedules[0])")]);
+  assert.equal(first, undefined);
+  const result = d.sent.find(msg => msg.type === 'mobile-command-execution-result');
+  assert.equal([result.success, second.success].filter(Boolean).length, 1);
+  assert.equal(d.sent.filter(m => m.type === 'report-gain').length, 1);
+  assert.equal(d.sent.filter(m => m.type === 'user-online').length, 1);
+  await d.run('executeMobile()');
+  assert.equal(d.sent.at(-1).success, false);
+  assert.match(d.sent.at(-1).resultMessage, /已处理/);
+  for (const [read, pattern] of [
+    [async () => null, /没有待执行/],
+    [async () => { throw Error('文件被占用'); }, /读取指令文件失败/],
+    [async () => ({ content:'{' }), /JSON/],
+    [async () => ({ content:'{"mojiang-command":true}' }), /没有有效/]
+  ]) {
+    d.api.readCommand = read;
+    await d.run('executeMobile()');
+    assert.equal(d.sent.at(-1).success, false);
+    assert.match(d.sent.at(-1).resultMessage, pattern);
+  }
+});
+
+test('空关键词监听在前，下一轮照样处理团购报告，每轮至多触发一项', async () => {
+  const d = scheduledDesktop();
+  d.snapshot('自动');
+  d.run('schedules.unshift(watch); startFileWatchers()');
+  const tick = async () => {
+    d.advance(10000);
+    await d.run('constNextTick()');
+    await new Promise(setImmediate);
+  };
+  d.run(`const constNextTick = () => {
+    const id = fileWatcherState.checkInterval;
+    const {fn} = timers.get(id);
+    timers.delete(id);
+    return fn();
+  };`);
+  await tick();
+  assert.equal(d.run('calls.length'), 1);
+  assert.equal(d.sent.length, 0);
+  await tick();
+  assert.equal(d.run('calls.length'), 1);
+  assert.deepEqual(d.sent.map(m => m.type), ['report-gain','user-online']);
+  await tick();
+  assert.equal(d.run('calls.length'), 2);
+  assert.equal(d.sent.length, 2);
+});
+
+for (const stage of ['读取文件', '替换关键词', '读取指令', '确认指令']) {
+  test(stage + '尚未结束时重启监听，旧回调不执行动作也不重复挂接轮询', async () => {
+    const d = scheduledDesktop();
+    const pause = deferred();
+    let written;
+    d.snapshot('模拟换代');
+    if (stage === '读取文件' || stage === '替换关键词') {
+      d.run("schedules = [watch]; watch.trigger.config.keyword = '执行'");
+      d.api.getFileContent = () => stage === '读取文件' ? pause.promise : Promise.resolve('执行');
+      d.api.consumeKeyword = () => new Promise(resolve => { written = (_err, value) => resolve(value); });
+    } else if (stage === '读取指令') d.api.readCommand = () => pause.promise;
+    else d.api.consumeCommand = () => pause.promise;
+    d.run('startFileWatchers()');
+    d.advance(10000);
+    const first = d.run('const oldTimer = fileWatcherState.checkInterval; const oldPoll = timers.get(oldTimer); timers.delete(oldTimer); oldPoll.fn()');
+    await new Promise(setImmediate);
+    d.run('schedules = []; startFileWatchers()');
+    if (stage === '替换关键词') written(null, true);
+    else pause.resolve(stage === '读取指令' ? d.run('snapshot') : stage === '确认指令' ? true : '执行');
+    await first;
+    assert.equal(d.run('calls.length'), 0);
+    assert.equal(d.sent.some(m => m.type === 'user-online'), false);
+    assert.equal(d.run('[...timers.values()].filter(t => t.ms === 1000).length'), 1);
+  });
+}
+
+test('调度写入失败时保留原列表，成功后去掉旧动作和执行时间，普通设置保存不会覆盖新列表', async () => {
+  const d = scheduledDesktop();
+  const writes = [];
+  d.api.getAppPath = () => '模拟目录';
+  d.api.writeFile = (_path, text, done) => writes.push({ data:JSON.parse(text), done });
+  d.run(`
+    const old = schedules[0];
+    old.action = { type:'file-command',config:{filePath:'无效旧目录'} };
+    old.nextRunTime = 123;
+    currentEditScheduleId = old.id;
+    getBgiFolderPath = () => '本机目录';
+    const el = id => document.getElementById(id);
+    el('trigger-type').value = 'file-command';
+    el('schedule-name').value = '已编辑';
+    el('command-file-path').textContent = 'new.json';
+    el('connection-name-input').value = '桌面';
+    let confirmed;
+    showConfirmModal = (_title, _text, cb) => { confirmed = cb(true); };
+    showAlertModal = title => calls.push(title);
+    closeScheduleModal = () => calls.push('已关闭');
+    startFileWatchers = () => calls.push('已重启');
+    updateScheduleList = () => calls.push('已刷新');
+  `);
+  const failure = d.run('saveSchedule()');
+  await new Promise(setImmediate);
+  assert.equal(d.run('schedules[0] === old'), true);
+  assert.equal(d.run('calls.length'), 0);
+  writes.shift().done('模拟拒绝');
+  await failure;
+  assert.equal(d.run('schedules[0] === old'), true);
+  assert.deepEqual([...d.run('calls')], ['保存失败']);
+  const ok = d.run('saveSchedule()');
+  await d.run('saveSchedule()');
+  await new Promise(setImmediate);
+  assert.equal(writes.length, 1);
+  const later = d.run("saveConfig({type:'change'})");
+  writes.shift().done(null,true);
+  await ok;
+  await new Promise(setImmediate);
+  assert.deepEqual([...d.run('calls')], ['保存失败','已刷新','已重启','已关闭']);
+  const saved = writes.shift();
+  assert.deepEqual(saved.data.schedules, [{ id:'命令',name:'已编辑',trigger:{type:'file-command',config:{filePath:'new.json'}} }]);
+  saved.done(null,true);
+  await later;
+  for (const success of [false,true]) {
+    const deletion = d.run("deleteSchedule('命令',{stopPropagation(){}}); confirmed");
+    await new Promise(setImmediate);
+    assert.equal(d.run('schedules.length'), 1);
+    const attempt = writes.shift();
+    assert.equal(attempt.data.schedules.length, 0);
+    attempt.done(null,success);
+    await deletion;
+    assert.equal(d.run('schedules.length'), success ? 0 : 1);
+  }
+  assert.deepEqual([...d.run('calls')].slice(-3), ['删除失败','已刷新','已重启']);
+});
+
+test('跨重启的未消费收益只能由原账号接收，切号后再次重启也不越过切换时间', async () => {
+  const storage = new Map();
+  const initial = desktop(storage);
+  initial.snapshot('保留');
+  await initial.consume();
+  initial.advance(100);
+  const prior = desktop(storage);
+  prior.snapshot('原账号');
+  prior.run('snapshot.modified = desktopStartedAt - 1000');
+  assert.equal(await prior.consume(), true);
+  assert.equal(prior.run("readReportQueue().has('原账号')"), true);
+  for (let n = 0; n < 2; n++) {
+    const switched = desktop(storage, '乙');
+    switched.snapshot('不能跨账号');
+    switched.run('snapshot.modified = desktopStartedAt - 1000');
+    await switched.consume();
+    switched.reconnect();
+    assert.equal(switched.run('readReportQueue().size'), 0);
+    assert.equal(switched.sent.length, 0);
+  }
+  const back = desktop(storage);
+  assert.equal(back.run("readReportQueue().has('原账号') && readReportQueue().has('保留')"), true);
+});
+
+test('登录后只采信当前连接名，等写入完成再读配置，首次新增定时调度启动监听', async () => {
+  const d = desktop();
+  d.reconnect();
+  const pending = deferred();
+  const events = [];
+  d.api.readFile = (_path, done) => {
+    events.push('读取');
+    done(null, JSON.stringify({ connectionId:'上次连接', schedules:[] }));
+  };
+  d.run("connectionId = '当前连接'; updateScheduleList = () => {}; clearCompletedClientUpdateState = () => {}; showMainApp = () => {}");
+  d.run('value => configWrites = value')(pending.promise);
+  const entering = d.run('enterMainApp()');
+  await new Promise(setImmediate);
+  assert.deepEqual(events, []);
+  pending.resolve(true);
+  await new Promise(setImmediate);
+  assert.deepEqual(events, ['读取']);
+  assert.equal(d.run('connectionId'), '当前连接');
+  d.run("isLoggedIn = false; startFileWatchers = () => {}; saveConfig = async next => {schedules=next; return true;}");
+  await d.run("persistSchedules([{ id:'cron', trigger:{ type:'cron' }, nextRunTime:Date.now()+600000 }])");
+  assert.equal(d.run('cronWatcherState.isRunning'), true);
+  await entering;
+});
+
+test('读取 AutoMojang 实际生成的文件指令，缺参、未支持的关闭动作和联机保护均不误报成功', async () => {
+  const script = fs.readFileSync(path.join(__dirname,'../js/AutoMojang/main.js'),'utf8');
+  for (const [commandType, param1, success, note] of [
+    ['自动上线','玩家',false,/UID/],
+    ['关闭进程','mojang',false,/不支持/],
+    ['启动一条龙','',false,/为空/],
+    ['启动一条龙','普通任务',false,/联机保护/],
+    ['向服务端发送信息','模拟内容',true,/已接收/]
+  ]) {
+    const d = scheduledDesktop();
+    let content;
+    await vm.runInNewContext(script, { settings:{ commandType, param1 }, log:{info(){}},
+      file:{WriteTextSync(file, text) { assert.equal(file,'command.json'); content=text; }} });
+    d.snapshot('命令');
+    d.run('value => {snapshot.content=value}')(content);
+    d.run('addDragonTask = () => false');
+    await d.run('executeMobile()');
+    const reply = d.sent.at(-1);
+    assert.equal(reply.type, 'mobile-command-execution-result');
+    assert.equal(reply.success, success);
+    assert.match(reply.resultMessage, note);
+    if (success) {
+      assert.equal(d.sent[0].type, 'custom-message');
+      assert.equal(d.logs.some(row => row.msg.includes(param1)), false);
+    }
+  }
+});
+
+test('同批文件动作中部分参数有误时，先持久化有效报告并准确反馈被跳过的动作', async () => {
+  const d = scheduledDesktop();
+  d.snapshot('混合');
+  d.run("const parsed = JSON.parse(snapshot.content); delete parsed['params*'].room; snapshot.content = JSON.stringify(parsed)");
+  await d.run('executeMobile()');
+  assert.deepEqual(d.sent.map(m=>m.type), ['report-gain','mobile-command-execution-result']);
+  assert.equal(d.sent[1].success, false);
+  assert.match(d.sent[1].resultMessage, /第 2 条.*房间/);
+  assert.ok(d.run("readReportQueue().has('混合')"));
+});
+
+function changeDesktopOwner(d, transition) {
+    if (transition === '切号') d.run("bindCommandAccount('乙')");
+    else d.run("socket = null; document.getElementById('main-container').classList.add = () => {}; document.getElementById('login-container').classList.remove = () => {}; logout()");
+}
+
+for (const transition of ['注销', '切号']) {
+    test('普通一条龙冷却中' + transition + '，旧账号已排队的任务不再启动', async () => {
+        const {d, operations, ordinaryStart, rideStart} = rideLaunchDesktop();
+        d.run("let expire; setTimeout = (fn, ms) => { if(ms === 30000) expire = fn; return 1; }; addDragonTask('联机等待')");
+        ordinaryStart.resolve(101);
+        await new Promise(setImmediate);
+        d.run("addDragonTask('旧任务', false, {closeGame:true})");
+        assert.equal(d.run('pendingDragonTask.configName'), '旧任务');
+        changeDesktopOwner(d, transition);
+        d.run('expire()');
+        rideStart.resolve(102);
+        await new Promise(setImmediate);
+        assert.deepEqual(operations, ['关闭 BetterGI.exe', '启动 联机等待']);
+        assert.equal(d.run('pendingDragonTask'), null);
+    });
+    for (const step of ['BetterGI.exe','YuanShen.exe']) {
+        test('普通一条龙等待关闭 ' + step + ' 时' + transition + '，不继续旧账号操作', async () => {
+            const {d, operations, ordinaryStart} = rideLaunchDesktop();
+            const closing = deferred();
+            d.api.closeProcess = name => {
+                operations.push('关闭 ' + name);
+                return name === step ? closing.promise : Promise.resolve(true);
+            };
+            d.run("addDragonTask('联机等待', false, {closeGame:true})");
+            await new Promise(setImmediate);
+            assert.equal(operations.at(-1), '关闭 ' + step);
+            changeDesktopOwner(d, transition);
+            const previous = [...operations];
+            closing.resolve(true);
+            ordinaryStart.resolve(103);
+            await new Promise(setImmediate);
+            assert.deepEqual(operations, previous);
+            assert.equal(d.run('activeDragonLaunch'), null);
+        });
+    }
+}
+
+for (const change of ['删除', '改路径', '原样重读']) {
+    test('断网消费文件后调度' + change + '，重连保留报告且只执行仍有效的控制动作', async () => {
+        const d = scheduledDesktop();
+        d.snapshot('重连');
+        d.run('isLoggedIn = socket.connected = false');
+        await d.run('executeSchedule(schedules[0])');
+        assert.equal(d.run('pendingFileControls.size'), 1);
+        d.run('schedules = JSON.parse(JSON.stringify(schedules))');
+        if (change === '删除') d.run('schedules = []');
+        if (change === '改路径') d.run("schedules[0].trigger.config.filePath = '新目录/command.json'");
+        d.reconnect();
+        assert.deepEqual(d.sent.map(m => m.type), change === '原样重读' ? ['report-gain','user-online'] : ['report-gain']);
+        assert.equal(d.run('pendingFileControls.size'), 0);
+    });
+}
+
+test('登录前调度不启动，登录后短暂掉线继续监听与定时，主动退出后暂停且旧回调失效', async () => {
+    const d = scheduledDesktop();
+    d.api.readFile = (_file, done) => done(null, JSON.stringify({schedules:[
+        { id:'监听',name:'监听',trigger:{type:'file-watch',config:{filePath:'watch.txt'}},
+          action:{type:'start-dragon',config:{configName:'文件'}} },
+        { id:'定时', name:'定时', trigger:{type:'cron',config:{}},nextRunTime:d.run('Date.now()+10000'),
+          action:{type:'start-dragon',config:{configName:'定时'}} }
+    ]}));
+    d.run("accountId = ''; isLoggedIn = false; updateScheduleList = () => {}; const running = () => fileWatcherState.isRunning || cronWatcherState.isRunning;");
+    d.run('const fire = ms => { for(const [id, t] of [...timers]) if(t.ms === ms && timers.delete(id)) t.fn(); }');
+    await d.run('loadConfig()');
+    d.run('fire(500); startFileWatchers(); startCronWatchers()');
+    assert.equal(d.run('running()'), false);
+    d.run("isLoggedIn = true; bindCommandAccount('甲')");
+    await d.run('loadConfig()');
+    d.run('fire(500)');
+    assert.equal(d.run('fileWatcherState.isRunning && cronWatcherState.isRunning'), true);
+    d.run('socket.connected = isLoggedIn = false');
+    d.advance(10000);
+    d.run('fire(1000); fire(10000)');
+    await new Promise(setImmediate);
+    assert.deepEqual([...d.run('calls')].sort(), ['定时','文件'].sort());
+    d.run('isLoggedIn = true');
+    await d.run('loadConfig()');
+    changeDesktopOwner(d, '注销');
+    d.advance(60000);
+    d.run('fire(500); fire(1000); fire(10000); fire(60000)');
+    await new Promise(setImmediate);
+    assert.equal(d.run('running()'), false);
+    assert.equal(d.run('calls.length'), 2);
+});
+
+test('调度来源在普通冷却期间被删除，排队的一条龙不能继续执行', async () => {
+    const { d, operations, ordinaryStart, rideStart } = rideLaunchDesktop();
+    d.run("let expire; setTimeout = (fn, ms) => { if (ms === 30000) expire = fn; return 1; }; addDragonTask('联机等待')");
+    ordinaryStart.resolve(100);
+    await new Promise(setImmediate);
+    d.run("schedules = [{ id:'定时',name:'定时',trigger:{type:'cron'},action:{ type:'start-dragon',config:{configName:'旧任务'} } }]");
+    assert.equal((await d.run('executeSchedule(schedules[0])')).success, true);
+    d.run('schedules = []; expire()');
+    rideStart.resolve(102);
+    await new Promise(setImmediate);
+    assert.deepEqual(operations, ['关闭 BetterGI.exe', '启动 联机等待']);
+});
+
+for (const change of ['删除', '改路径', '回执前改路径', '原样重读', '取消后旧回执', '先后两个房间']) {
+    test('五分钟冷却保留原文件调度，' + change + '时按原请求处理', async () => {
+        const d = scheduledDesktop();
+        d.snapshot('冷却来源');
+        d.run("snapshot.content = JSON.stringify({'mojiang-command':true, command:'online', params:{uid:'123',username:'甲号',room:'房间',rideIdentifier:'车一'}})");
+        assert.equal((await d.run('executeSchedule(schedules[0])')).success, true);
+        const request = d.sent.at(-1);
+        assert.equal(request.type, 'user-online');
+        const reply = request => d.run('notice => deferAutoOnline(notice)')({
+            accountId:'甲', retryAfterMs:300000, autoOnlineRequestId:request.autoOnlineRequestId,
+            data:{uid:'123',username:'甲号',room:request.room,rideIdentifier:'车一'}
+        });
+        const edit = () => d.run("schedules = [{...schedules[0], trigger:{type:'file-command',config:{filePath:'other.json'}}}]");
+        if (change === '回执前改路径') edit();
+        reply(request);
+        if (change === '删除') d.run('schedules = []');
+        if (change === '改路径') edit();
+        if (change === '原样重读') d.run('schedules = JSON.parse(JSON.stringify(schedules))');
+        if (change === '取消后旧回执') {
+            d.run("document.getElementById('online-list').children[0].children[1].onclick()");
+            reply(request);
+        }
+        if (change === '先后两个房间') {
+            d.run("dispatchFileCommand('online', {uid:'123',username:'甲号',room:'第二间',rideIdentifier:'车一'},true,1,schedules[0])");
+            const second = d.sent.at(-1);
+            assert.notEqual(request.autoOnlineRequestId, second.autoOnlineRequestId);
+            reply(second);
+            d.run("cancelDeferredOnline('123','房间')");
+        }
+        d.advance(300000);
+        d.run('drainFileControls(); drainFileControls()');
+        assert.deepEqual(d.sent.filter(m=>m.cooldownRetry).map(m=>m.room),
+            change === '原样重读' ? ['房间'] : change === '先后两个房间' ? ['第二间'] : []);
+        assert.equal(d.run('pendingFileControls.size'),0);
+    });
+}
+
+// 仅在指定了本次打包的 upload 目录时运行。更新器会删除 ZIP，因此只传入临时副本。
+if (process.env.MOJANG_UPDATE_DIR) {
+    const { spawnSync } = require('node:child_process');
+    const os = require('node:os');
+    const upload = path.resolve(process.env.MOJANG_UPDATE_DIR);
+    const root = path.resolve(__dirname, '..');
+
+    function updateFixture(t, file) {
+        const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'mojang-zip-'));
+        t.after(() => {
+            if (path.dirname(parent) === path.resolve(os.tmpdir()) && path.basename(parent).startsWith('mojang-zip-')) {
+                fs.rmSync(parent, { recursive: true, force: true, maxRetries: 3 });
+            }
+        });
+        const dir = path.join(parent, '更新测试 [含空格] ');
+        const target = dir + '长'.repeat(Math.max(1, 160 - dir.length));
+        fs.mkdirSync(target);
+        const archive = path.join(parent, 'package.zip');
+        fs.copyFileSync(path.join(upload, file), archive);
+        function install(kind, mode) {
+            const result = spawnSync('powershell.exe', [
+                '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', path.join(root, 'client/updater.ps1'), archive, target, kind, 'false', mode
+            ], { windowsHide: true, timeout: 90000, stdio: 'ignore' });
+            if (result.error) throw result.error;
+            assert.equal(fs.existsSync(archive + '.ready'), false);
+            return { status: result.status, log: fs.readFileSync(path.join(target, 'updater.log'), 'utf8') };
+        }
+        return { target, archive, install };
+    }
+
+    test('桌面 ZIP 可由 Windows 更新器解压并进入握手，安装前取消保留原文件', t => {
+        const { target, archive, install } = updateFixture(t, 'mojang.zip');
+        fs.mkdirSync(path.join(target, 'resources'));
+        const asar = path.join(target, 'resources', 'app.asar');
+        fs.writeFileSync(asar, '原始客户端');
+        fs.writeFileSync(archive + '.cancel', 'cancel');
+        const result = install('main', 'handshake');
+        assert.equal(result.status, 1);
+        assert.match(result.log, /Updater ready marker created/);
+        assert.match(result.log, /Update cancelled before installation/);
+        assert.equal(fs.readFileSync(asar, 'utf8'), '原始客户端');
+    });
+
+    test('团购 ZIP 在长中文目录可更新，保留运行记录、命令和自定义图片', t => {
+        const { target, install } = updateFixture(t, 'ArtifactsGroupPurchasing.zip');
+        const group = path.join(root, 'js/ArtifactsGroupPurchasing');
+        const saved = ['匹配信息.json', '运行结果.txt', 'command.json', 'records/测试.json', 'targets/测试.png',
+            'assets/targetItems/保留/禽肉.png'];
+        for (const name of saved) {
+            fs.mkdirSync(path.dirname(path.join(target, name)), { recursive: true });
+            fs.writeFileSync(path.join(target, name), '用户数据');
+        }
+        const result = install('groupPurchasing', 'standalone');
+        assert.equal(result.status, 0, result.log);
+        assert.match(result.log, /Update completed/);
+        for (const name of saved) assert.equal(fs.readFileSync(path.join(target, name), 'utf8'), '用户数据');
+        for (const name of ['manifest.json', 'main.js', 'settings.json']) {
+            assert.ok(fs.readFileSync(path.join(target, name)).equals(fs.readFileSync(path.join(group, name))), name);
+        }
+        const assets = fs.readdirSync(path.join(target, 'assets'), { recursive: true });
+        assert.ok(assets.some(name => name.includes('[') && name.endsWith('.png')), '缺少含方括号的素材路径');
+    });
+}

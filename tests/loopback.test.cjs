@@ -1,0 +1,943 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { createHash, randomUUID } = require('node:crypto');
+const { createRequire } = require('node:module');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const vm = require('node:vm');
+const { once } = require('node:events');
+
+const filename = path.resolve(__dirname, '../server/server.js');
+const source = fs.readFileSync(filename, 'utf8');
+const desktop = createRequire(path.resolve(__dirname, '../client/package.json'));
+const clientVersion = desktop('./package.json').version;
+const clientScript = path.resolve(path.dirname(desktop.resolve('socket.io')), '../client-dist/socket.io.js');
+// 浏览器构造器与 WebSocket 必须来自同一环境，否则 Socket.IO 的二进制类型判断会失败。
+const browser = vm.createContext({
+  WebSocket: globalThis.WebSocket || desktop('ws'), ArrayBuffer, Uint8Array, Blob, setTimeout, clearTimeout
+});
+vm.runInContext(fs.readFileSync(clientScript, 'utf8'), browser, { filename: clientScript });
+const room = '本机撮合';
+const accounts = ['A', 'B', 'C', 'D', 'E'];
+const noop = () => {};
+
+// 使用项目自带的 Socket.IO 浏览器客户端。服务端的读写、进程和监听地址均与生产环境隔离。
+async function start(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mojang-loopback-'));
+  const password = randomUUID();
+  const data = path.join(dir, 'data');
+  fs.mkdirSync(data);
+  const seed = (name, value) => fs.writeFileSync(path.join(data, name + '.json'), JSON.stringify(value));
+  seed('rooms', [{ name: room, count: 4, mode: 'random' }]);
+  seed('user_accounts', Object.fromEntries(accounts.map(username => [
+    username, { username, password, rooms: [room, '待机'], points: 20 }
+  ])));
+  seed('adminAccounts', { admin: { username: '本机管理', password } });
+
+  const logs = [];
+  const clients = [];
+  const timers = new Set();
+  let listen, fail;
+  const ready = new Promise((resolve, reject) => { listen = resolve; fail = reject; });
+  const modules = {
+    util: require('node:util'), zlib: require('node:zlib'),
+    express: desktop('express'), 'socket.io': desktop('socket.io'), path, crypto: require('node:crypto'),
+    fs: { ...fs, appendFile(_name, _line, done) { done(null); } },
+    http: {
+      createServer(app) {
+        const server = http.createServer(app);
+        const bind = server.listen.bind(server);
+        server.listen = () => bind(0, '127.0.0.1', () => listen(server.address().port));
+        server.once('error', fail);
+        return server;
+      }
+    }
+  };
+  const ctx = vm.createContext({
+    __dirname: dir, Buffer, setImmediate, clearTimeout, clearInterval,
+    setTimeout(fn, delay, ...args) {
+      const timer = setTimeout(fn, delay, ...args);
+      timers.add(timer);
+      return timer;
+    },
+    setInterval() { return { unref: noop }; },
+    process: { pid: process.pid, on: noop, exit: code => fail(new Error('启动失败 ' + code)) },
+    console: { log: line => logs.push(line), error: noop, warn: noop },
+    require(name) { assert.ok(Object.hasOwn(modules, name), name); return modules[name]; }
+  });
+  const get = expression => vm.runInContext(expression, ctx);
+  t.after(async () => {
+    for (const client of clients) client.disconnect();
+    if (get('typeof io') !== 'undefined') await new Promise(resolve => get('io').close(resolve));
+    for (const timer of timers) clearTimeout(timer);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  vm.runInContext(source, ctx, { filename });
+  const url = 'http://127.0.0.1:' + await ready;
+
+  async function login(accountId, extra = {}) {
+    const client = browser.io(url, { transports: ['websocket'], forceNew: true, reconnection: false });
+    clients.push(client);
+    const inbox = [];
+    client.on('message', msg => inbox.push(msg));
+    const send = msg => client.emit('message', msg);
+    async function next(types, match = () => true, timeout = 6000) {
+      const accepts = msg => [types].flat().includes(msg.type) && match(msg);
+      const index = inbox.findIndex(accepts);
+      if (index !== -1) return inbox.splice(index, 1)[0];
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          client.off('message', onMessage);
+          reject(new Error(accountId + ' 等待 ' + types + ' 超时，收到 ' + inbox.map(m => m.type).join(', ')));
+        }, timeout);
+        function onMessage(msg) {
+          if (!accepts(msg)) return;
+          clearTimeout(timer);
+          client.off('message', onMessage);
+          inbox.splice(inbox.indexOf(msg), 1);
+          resolve(msg);
+        }
+        client.on('message', onMessage);
+      });
+    }
+    const request = { type: 'login', accountId, version: clientVersion, ...extra };
+    send(request);
+    const { key } = await next('login-key');
+    send({ ...request, key, password: createHash('sha256').update(password + key).digest('hex') });
+    const info = await next(['login-success', 'login-error']);
+    assert.equal(info.type, 'login-success');
+    const uid = String(100000001 + accounts.indexOf(accountId));
+    const online = (overrides = {}) => {
+      send({ type: 'user-online', username: accountId, uid, room, notHost: accountId !== 'A', ...overrides });
+      return next(['user-online-success', 'error', 'info']);
+    };
+    async function close() {
+      const closed = once(get('io').sockets.sockets.get(client.id), 'disconnect');
+      client.disconnect();
+      await closed;
+    }
+    return { send, next, online, close, info, uid, id: client.id, inbox };
+  }
+  return { dir, logs, get, login, url };
+}
+
+test('旧版客户端可登录，管理端设置的发布版本与桌面、团购清单和版本接口一致', async t => {
+  const html = fs.readFileSync(path.resolve(__dirname, '../client/index.html'), 'utf8');
+  const lock = desktop('./package-lock.json');
+  assert.equal(html.match(/const VERSION = '([^']+)'/)[1], clientVersion);
+  assert.equal(lock.version, clientVersion);
+  assert.equal(lock.packages[''].version, clientVersion);
+  const groupPurchasingVersion = require('../js/ArtifactsGroupPurchasing/manifest.json').version;
+  const compare = vm.runInNewContext('(' + html.match(/function compareVersions\([\s\S]+?\n        \}/)[0] + ')');
+  assert.equal(compare('2.2.1', clientVersion), -1);
+  assert.equal(compare('2.8.4', groupPurchasingVersion), -1);
+
+  const app = await start(t);
+  const admin = await app.login('admin', { isAdminLogin: true });
+  const old = await app.login('A', { version: '2.2.1' });
+  admin.send({ type: 'update-versions', clientVersion, groupPurchasingVersion });
+  assert.equal((await admin.next('update-versions-result')).data.success, true);
+  admin.send({ type: 'get-versions' });
+  const { serverVersion } = (await admin.next('versions-result')).data;
+  assert.equal(compare('1.4.0', serverVersion), -1);
+  old.send({ type: 'check-version' });
+  const expected = { version: clientVersion, groupPurchasingVersion };
+  assert.deepEqual({ ...(await old.next('version-check-result')).data }, { ...expected, serverVersion });
+  const result = await fetch(app.url + '/api/version', { signal: AbortSignal.timeout(4500) });
+  assert.deepEqual(await result.json(), expected);
+});
+
+test('同一连接重复上线只占一个位置，保留原排队时间，其他连接不能接管', async t => {
+  const { login, get } = await start(t);
+  const b = await login('B');
+  assert.equal((await b.online()).type, 'user-online-success');
+  const queue = get('roomUsers').get(room).users;
+  const original = queue[0];
+  const retry = await b.online();
+  assert.equal(retry.type, 'user-online-success');
+  assert.equal(queue.length, 1);
+  assert.equal(queue[0], original);
+  assert.equal((await b.online({ notHost: false })).type, 'error');
+  const another = await login('B');
+  assert.equal((await another.online()).type, 'error');
+  assert.equal(queue[0].socketId, b.id);
+});
+
+test('仅队员多房间排队，迟到的重复下线不能移除其他房间', async t => {
+  const { login, get } = await start(t);
+  const b = await login('B');
+  await b.online();
+  await b.online({ room: '待机' });
+  const offline = () => {
+    b.send({ type: 'user-offline', room, uid: b.uid });
+    return b.next(['user-offline-success', 'error']);
+  };
+  assert.equal((await offline()).type, 'user-offline-success');
+  assert.equal((await offline()).type, 'error');
+  assert.equal(get('roomUsers').get('待机').users.length, 1);
+  await b.close();
+  assert.equal(get('roomUsers').get('待机')?.users.length ?? 0, 0);
+});
+
+test('移动端主动查询与推送只含本账号的排队信息，重连时保留原本的角色偏好', async t => {
+  const { login } = await start(t);
+  const a = await login('A', { connectionName: '桌面' });
+  const b = await login('B', { connectionName: '桌面' });
+  const mobile = await login('B', { isMobile: true });
+  await a.online();
+  await b.online({ memberOnly: false });
+  const pushed = await mobile.next('rooms-status', m => m.data[room].users.length === 2);
+  mobile.send({ type: 'get-rooms-status' });
+  const queried = await mobile.next('rooms-status', m => m.data[room].users.length === 2);
+  assert.deepEqual(queried.allOnlineItems, pushed.allOnlineItems);
+  assert.equal(queried.allOnlineItems.length, 1);
+  assert.equal(queried.allOnlineItems[0].connectionId, b.info.connectionId);
+  assert.equal(queried.allOnlineItems[0].memberOnly, false);
+  assert.equal(queried.allOnlineItems[0].notHost, true);
+  const own = await b.next('rooms-status', m => m.allOnlineItems.length === 1);
+  assert.equal(own.allOnlineItems[0].isCurrentSocket, true);
+});
+
+async function match(app) {
+  const team = await Promise.all(accounts.slice(0, 4).map(id => app.login(id)));
+  for (const player of team) assert.equal((await player.online()).type, 'user-online-success');
+  const notices = await Promise.all(team.map(p => p.next('ride-message-1')));
+  const rideId = notices[0].rideId;
+  assert.ok(notices.every((m, i) => m.rideId === rideId && m.seatUid === team[i].uid));
+  const ready = (player, value = true) => player.send({
+    type: 'ride-ready', rideId, uid: player.uid, ready: value,
+    supportsLaunchAck: true, imageMeta: { hasImage: false }
+  });
+  return { team, rideId, ready };
+}
+
+test('发车准备中退出，已就绪者恢复排队，已断开连接和未就绪者不会被恢复', async t => {
+  const app = await start(t);
+  const { team: [a, b, c, d], rideId, ready } = await match(app);
+  ready(a);
+  ready(b);
+  // 利用同一连接有序应答，保证前两席的就绪消息已到达。
+  for (const p of [a, b]) {
+    p.send({ type: 'get-current-user-info' });
+    await p.next('user-info');
+  }
+  await b.close();
+  assert.equal((await a.next('ride-cancel')).rideId, rideId);
+  assert.deepEqual(Array.from(app.get('roomUsers').get(room).users, u => u.uid), [a.uid]);
+  assert.equal(app.get('RideManager').activeRides.size, 0);
+  assert.equal(app.get('userAccounts').A.points, 20);
+  for (const p of [c, d]) assert.equal((await p.next('ride-cancel')).rideId, rideId);
+});
+
+async function launch(app) {
+  const { team, rideId, ready } = await match(app);
+  for (const p of team) ready(p);
+  await Promise.all(team.map(async p => {
+    const notice = await p.next('ride-message-2');
+    assert.equal(notice.rideId, rideId);
+    assert.equal(notice.requireLaunchAck, true);
+    p.send({ type: 'ride-started', uid: p.uid, rideId, success: true });
+    p.send({ type: 'get-current-user-info' });
+    await p.next('user-info');
+  }));
+  assert.equal(app.get('RideManager').activeRides.size, 0);
+  return { team, rideId };
+}
+
+test('四人实连发车、乱序炸车上报和重复回执，管理端读回最终归责且积分只结算一次', async t => {
+  const app = await start(t);
+  const { team: [a, b, c, d], rideId } = await launch(app);
+  const admin = await app.login('admin', { isAdminLogin: true });
+  const getRide = async () => {
+    admin.send({ type: 'get-ride-records', date: rideId.slice(0, 10) });
+    return (await admin.next('ride-records')).data.find(ride => ride.rideId === rideId);
+  };
+  const report = async (sender, evidence = {}) => {
+    const reportId = randomUUID();
+    const crashInfo = { reporter: { uid: sender.uid },
+      crashType: sender === a ? 'waitForExpectedPlayers' : 'playerTimeoutEnterWorld', ...evidence };
+    sender.send({ type: 'report-crash', reportId, rideIdentifier: rideId, crashInfo: { rideIdentifier: rideId, crashInfo } });
+    return (await sender.next('report-ack', m => m.reportId === reportId)).success;
+  };
+  assert.equal((await getRide()).charged, true);
+  assert.equal((await a.online()).type, 'error');
+  assert.equal(await report(await app.login('E')), false);
+  assert.equal(await report(b), true);
+  assert.equal(await report(b), true);
+  assert.equal(await report(a, { evidenceVersion: 2, enteredUids: [b.uid, d.uid], missingUids: [c.uid] }), true);
+  const collecting = await getRide();
+  assert.equal(collecting.pendingCrashReports.length, 2);
+  assert.ok(Math.abs(collecting.crashDeadline - collecting.pendingCrashReports[0].reportedAt - 120000) < 1000);
+  if (process.env.MOJANG_REAL_CLOCK === '1') {
+    await new Promise(resolve => setTimeout(resolve, collecting.crashDeadline - Date.now() + 500));
+  } else {
+    app.get('processCrashReports')(rideId);
+  }
+  const record = await getRide();
+  assert.equal(record.status, 'crashed');
+  assert.equal(record.crashVerdict.reason, 'verified-missing');
+  assert.deepEqual(Array.from(record.crashVerdict.atFaultUids), [c.uid]);
+  assert.equal(await report(d), true);
+  assert.equal((await getRide()).crashReports.length, 2);
+  const points = app.get('userAccounts');
+  assert.deepEqual([points.A.points, points.B.points, points.C.points, points.D.points], [22, 23, 15, 23]);
+});
+
+test('同一桌面多 UID 不能占用两席，不同桌面即使同账号也能一起发车', async t => {
+  const app = await start(t);
+  const a = await app.login('A');
+  const b = await app.login('B');
+  const c = await app.login('B');
+  const d = await app.login('D');
+  await a.online();
+  await b.online();
+  await b.online({ uid: '100000099', username: '备用' });
+  await c.online({ uid: '100000003', username: '丙' });
+  await d.online();
+  const msg = await a.next('ride-message-1');
+  assert.deepEqual(Array.from(msg.rideInfo.members, member => member.uid), [b.uid, '100000003', d.uid]);
+  assert.deepEqual(Array.from(app.get('roomUsers').get(room).users, user => user.uid), ['100000099']);
+});
+
+test('第 5 人离开使房间回收后，取消发车仍恢复已就绪的席位并保持先后顺序', async t => {
+  const app = await start(t);
+  const { team: [a, b, c, d], ready } = await match(app);
+  const extra = await app.login('E');
+  await extra.online();
+  await extra.close();
+  assert.equal(app.get('roomUsers').has(room), false);
+  ready(a);
+  ready(b);
+  ready(c);
+  ready(d, false);
+  await a.next('ride-cancel');
+  assert.deepEqual(Array.from(app.get('roomUsers').get(room)?.users || [], item => item.uid), [a.uid, b.uid, c.uid]);
+});
+
+test('管理端移动用户到已有该 UID 的房间时两边都不改动', async t => {
+  const app = await start(t);
+  const admin = await app.login('admin', { isAdminLogin: true });
+  const b = await app.login('B');
+  await b.online();
+  await b.online({ room: '待机' });
+  admin.send({ type: 'move-user', uid: b.uid, fromRoom: '待机', toRoom: room });
+  assert.equal((await admin.next(['error', 'user-moved'])).type, 'error');
+  for (const name of ['待机', room]) assert.equal(app.get('roomUsers').get(name).users.length, 1);
+});
+
+test('移动端上下线按指定桌面核对席位和执行结果，冻结时拒绝并回传实际原因', async t => {
+  const app = await start(t);
+  const b = await app.login('B');
+  const other = await app.login('B');
+  const mobile = await app.login('B', { isMobile: true });
+  const command = async (peer, command) => {
+    const requestId = randomUUID();
+    mobile.send({ type: 'mobile-command', data: { targetConnectionId: peer.info.connectionId, command,
+      requestId, params: { username: 'B', uid: b.uid, roomName: room, notHost: true } } });
+    const result = (await mobile.next('mobile-command-result')).data;
+    assert.equal(result.requestId, requestId);
+    return result;
+  };
+  assert.equal((await command(b, 'online')).executed, true);
+  assert.equal((await b.next('user-online-success')).data.uid, b.uid);
+  assert.equal((await command(other, 'offline')).success, false);
+  assert.equal(app.get('roomUsers').get(room).users.length, 1);
+  assert.equal((await command(b, 'offline')).executed, true);
+  assert.equal((await command(b, 'offline')).success, false);
+  const admin = await app.login('admin', { isAdminLogin: true });
+  admin.send({ type: 'toggle-freeze-user', accountId: 'B', isFrozen: true });
+  await admin.next('freeze-user-success');
+  assert.equal((await mobile.next('account-state')).data.frozen, true);
+  const result = await command(b, 'online');
+  assert.equal(result.success, false);
+  assert.match(result.message, /冻结/);
+});
+
+test('移动端在回传前断线，桌面立即收到分片失败回执，服务端释放请求', async t => {
+  const app = await start(t);
+  const b = await app.login('B');
+  const mobile = await app.login('B', { isMobile: true });
+  const requestId = randomUUID();
+  mobile.send({ type: 'mobile-command', data: {
+    targetConnectionId: b.info.connectionId, command: 'get-client-log-tail', requestId
+  } });
+  const { params } = await b.next('mobile-control-command');
+  assert.equal(params.targetSocketId, mobile.id);
+  await mobile.close();
+  assert.equal(app.get('remoteCommandTimers').size, 0);
+  b.send({ type: 'mobile-command-data', targetSocketId: mobile.id, requestId,
+    sequence: 0, totalChunks: 1, dataType: 'log-tail', chunk: new Uint8Array([1]) });
+  const ack = await b.next('mobile-command-upload-ack', m => m.requestId === requestId, 1500);
+  assert.equal(ack.success, false);
+  assert.equal(ack.sequence, 0);
+  assert.equal(app.get('remoteTransfers').size, 0);
+});
+
+test('新旧安装包 HTTP 下载、部分读取、文件不存在、锁定和客户端中断各有唯一结果', async t => {
+  const app = await start(t);
+  for (const name of ['client', 'JsScript']) fs.mkdirSync(path.join(app.dir, name), { recursive: true });
+  const zip = path.join(app.dir, 'client', 'mojang.zip');
+  const group = path.join(app.dir, 'JsScript', 'ArtifactsGroupPurchasing.zip');
+  const regular = '/client/mojang.zip';
+  const old = '/server/client/mojang.zip';
+  const script = '/JsScript/ArtifactsGroupPurchasing.zip';
+  const get = async (route, expected, options) => {
+    const res = await fetch(app.url + route, { ...options, signal: AbortSignal.timeout(4500) });
+    assert.equal(res.status, expected);
+    return res.text();
+  };
+  await get(regular, 404);
+  fs.writeFileSync(zip, 'desktop');
+  fs.writeFileSync(group, 'script');
+  assert.equal(await get(regular, 200), 'desktop');
+  assert.equal(await get(old, 200), 'desktop');
+  assert.equal(await get(script, 200), 'script');
+  assert.equal(await get(script, 206, { headers: { Range: 'bytes=0-2' } }), 'scr');
+  assert.equal(await get(regular, 200, { method:'HEAD' }), '');
+  app.get('downloadLocks').client = true;
+  await get(regular, 503);
+  await get(old, 503);
+  app.get('downloadLocks').client = false;
+  app.get('downloadLocks').groupPurchasing = true;
+  await get(script, 503);
+  app.get('downloadLocks').groupPurchasing = false;
+  fs.writeFileSync(zip, Buffer.alloc(6 * 1024 * 1024));
+  await new Promise((resolve, reject) => {
+    const req = http.get(app.url + old, res => {
+      res.once('data', () => { res.destroy(); resolve(); });
+    });
+    req.on('error', reject);
+    req.setTimeout(3500, () => req.destroy(new Error('未收到下载内容')));
+  });
+  for (let n = 0; n < 100 && app.get('activeDownloads').size; n++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(app.get('activeDownloads').size, 0);
+  const results = app.logs.filter(line => /下载(完成|失败|中断|检查完成|分段完成):/.test(line));
+  assert.equal(results.length, 7);
+  assert.equal(results.filter(line => line.includes('下载完成:')).length, 3);
+  assert.equal(results.filter(line => line.includes('失败:') && line.includes('404')).length, 1);
+  assert.equal(results.filter(line => line.includes('中断:')).length, 1);
+  assert.equal(app.logs.filter(line => line.includes('下载被锁定')).length, 3);
+  for (const line of app.logs.filter(line => line.includes('下载开始:'))) {
+    const id = line.split('下载开始: ')[1].split(' ')[0];
+    assert.equal(results.filter(result => result.includes(id)).length, 1);
+  }
+});
+
+test('同 UID 跨房只能由原连接操作，发车时多房请求分别保留，撤回者不恢复', async t => {
+  const app = await start(t);
+  const [a, b, c, d, sibling] = await Promise.all(['A', 'B', 'C', 'D', 'B'].map(id => app.login(id)));
+  await b.online({ room:'待机' });
+  for (const player of [sibling, c]) {
+    assert.equal((await player.online({ uid:b.uid, room })).type, 'error');
+  }
+  const other = '临时房间';
+  app.get('rooms').push({ name:other, mode:'none', count:4 });
+  app.get('userAccounts').B.rooms.push(other);
+  for (const player of [a,b,c,d]) await player.online();
+  const { rideId } = await b.next('ride-message-1');
+  for (const name of ['待机', other, other]) assert.equal((await b.online({ room:name })).type, 'info');
+  for (const p of [a,b,c,d]) p.send({ type:'ride-ready', uid:p.uid, rideId, ready:p !== d });
+  await b.next('ride-cancel');
+  for (const name of [room, '待机', other]) {
+    assert.equal(app.get('roomUsers').get(name).users.filter(r => r.uid === b.uid).length, 1);
+  }
+  assert.equal(app.get('RideManager').pendingOnlineRequests.size, 0);
+});
+
+test('管理端分段查看日志，跨 UTF-8 分块、追加、全日筛选和旧版下载均可核对', async t => {
+  const app = await start(t);
+  const admin = await app.login('admin', { isAdminLogin:true });
+  const user = await app.login('A');
+  const fileName = '2025-01-10.log';
+  const file = path.join(app.dir, 'log', fileName);
+  const rows = Array.from({ length: 1234 }, (_, n) =>
+    '[12:59:00] [' + (n % 3 === 0 ? 'POINTS' : 'RIDE') + '] 第' + n + '行 测试内容📝' +
+    (n === 6 || n === 201 || n === 1002 ? ' [积分+]。' : '') + (n % 5 === 0 ? ' [POINTS]' : ''));
+  fs.writeFileSync(file, rows.join('\r\n') + '\r\n');
+  let id = 0;
+  async function read(before = null, event = 'all', keyword = '') {
+    const page = { id: ++id, before, event, keyword };
+    admin.send({ type:'get-log-file-content', fileName, page });
+    const response = await admin.next('log-file-content', msg => msg.page?.id === page.id);
+    assert.equal(response.fileName, fileName);
+    return response;
+  }
+  user.send({ type:'get-log-file-content', fileName, page: { id:1, before:null, event:'all', keyword:'' } });
+  assert.match((await user.next('error')).message, /权限/);
+  const latest = await read();
+  assert.equal(latest.content, rows.slice(-200).join('\n'));
+  assert.equal(latest.page.lines, 200);
+  assert.ok(latest.page.nextBefore > 0);
+  const added = '[13:00:00] [INFO] 追加记录';
+  fs.appendFileSync(file, added);
+  const all = [latest.content];
+  let cursor = latest.page.nextBefore;
+  for (let n = 0; cursor !== null && n < 10; n++) {
+    const chunk = await read(cursor);
+    assert.equal(chunk.page.before, cursor);
+    cursor = chunk.page.nextBefore;
+    all.unshift(chunk.content);
+  }
+  assert.equal(cursor, null);
+  assert.equal(all.join('\n'), rows.join('\n'));
+  assert.equal((await read(latest.page.before)).content, latest.content);
+  assert.ok((await read()).content.endsWith(added));
+  const hits = await read(null, 'POINTS', '[积分+]');
+  assert.equal(hits.content, [rows[6], rows[201], rows[1002]].join('\n'));
+  assert.equal(hits.page.nextBefore, null);
+  assert.equal((await read(null, 'INFO', '不存在')).page.lines, 0);
+  assert.equal((await read(null, 'POINTS')).content, rows.filter((_, i) => i % 3 === 0).slice(-200).join('\n'));
+  admin.send({ type:'download-log-file', fileName });
+  const download = await admin.next('log-file-download');
+  assert.equal(download.content, fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, '');
+  assert.match((await read(latest.page.nextBefore)).page.error, /刷新/);
+  assert.equal((await read()).content, '');
+  admin.send({ type:'get-log-file-content', fileName, page:{ id:999, before:-1, event:'all', keyword:'' } });
+  assert.match((await admin.next('error')).message, /分页/);
+});
+
+// 显式指定后才对工作区内已归档的四天日志做只读比对。失败时只输出行数或偏移，不回显日志正文。
+if (process.env.MOJANG_LOG_REPLAY === '1') {
+  test('对照 12 月 21 至 24 日日志，所有分段按字节和行顺序还原，无漏行、乱码或重复', async t => {
+    const app = await start(t);
+    for (const day of [21,22,23,24]) {
+      const file = path.resolve(__dirname, '../other/2026-12-' + day + '.log');
+      const raw = fs.readFileSync(file);
+      const lines = raw.toString('utf8').replace(/\r?\n$/, '').split(/\r?\n/);
+      let firstSize, pages = 0, end = lines.length, before = null;
+      do {
+        const page = await app.get('readLogPage')(file, { before, keyword:'', event:'all' }, () => true);
+        assert.ok(!page.error && page.lines > 0 && page.lines <= 200);
+        if (!pages) firstSize = Buffer.byteLength(page.content);
+        assert.ok(page.content === lines.slice(end - page.lines, end).join('\n'), '第 ' + pages + ' 段内容不符');
+        end -= page.lines;
+        before = page.nextBefore;
+        pages++;
+      } while (before !== null && pages <= lines.length);
+      assert.equal(end, 0);
+      const points = lines.filter(line => /^\[[^\]]+\] \[POINTS\]/.test(line) && line.includes('发车积分已提交'));
+      const result = await app.get('readLogPage')(file, { before:null, keyword:'发车积分已提交', event:'POINTS' }, () => true);
+      assert.ok(result.content === points.slice(-200).join('\n'));
+      t.diagnostic(day + ' 日 ' + lines.length + ' 行，' + pages + ' 段，原文件 ' + raw.length + ' 字节，首段 ' + firstSize + ' 字节');
+    }
+  });
+}
+
+test('服务端搜索返回整天的出现次数与局部原文，跨段双向查看、压缩和原件下载一致', async t => {
+  const app = await start(t);
+  const admin = await app.login('admin', { isAdminLogin: true });
+  const fileName = '2025-02-21.log';
+  const file = path.join(app.dir, 'log', fileName);
+  const key = '[测试📝]';
+  const rows = Array.from({ length: 2700 }, (_, i) =>
+    '[11:22:33] [' + (i % 2 ? 'RIDE' : 'POINTS') + '] 第 ' + i + ' 行的文本和中文 [POINTS] ' +
+    (i % 4 === 0 ? key + key : i % 7 === 0 ? key : '普通内容'));
+  const body = rows.join('\r\n') + '\r\n';
+  fs.writeFileSync(file, body);
+  let id = 0;
+  const read = async (options = {}) => {
+    const page = { id: ++id, event: 'all', keyword: key, gzip: true, searchMode: 'context', ...options };
+    admin.send({ type: 'get-log-file-content', fileName, page });
+    const msg = await admin.next('log-file-content', item => item.page?.id === page.id);
+    assert.equal(msg.page.error, undefined);
+    if (msg.encoding === 'gzip') {
+      msg.compressedBytes = msg.content.byteLength;
+      msg.content = require('node:zlib').gunzipSync(Buffer.from(msg.content)).toString('utf8');
+    }
+    return msg;
+  };
+  const count = list => list.reduce((n, line) => n + line.split(key).length - 1, 0);
+  const ordinal = count(rows.slice(0, 1300)) + 2;
+  const current = await read({ match: ordinal });
+  const { snapshot } = current.page;
+  assert.equal(current.page.total, count(rows));
+  assert.equal(current.page.hitBase, count(rows.slice(0, 1200)));
+  assert.equal(current.content, rows.slice(1200, 1400).join('\n'));
+  assert.ok(current.compressedBytes < Buffer.byteLength(current.content) / 3);
+  assert.equal(snapshot, Buffer.byteLength(body));
+  const added = '[12:00:00] [POINTS] ' + key;
+  fs.appendFileSync(file, added);
+  let left = current.page.nextBefore, right = current.page.nextAfter;
+  const pieces = [current.content];
+  while (left != null) {
+    const page = await read({ before: left, snapshot, bulk: true });
+    assert.equal(page.page.total, count(rows));
+    assert.ok(page.page.nextBefore === null || page.page.nextBefore < left);
+    left = page.page.nextBefore;
+    pieces.unshift(page.content);
+  }
+  while (right != null) {
+    const page = await read({ after: right, snapshot, bulk: true });
+    assert.ok(page.page.nextAfter === null || page.page.nextAfter > right);
+    right = page.page.nextAfter;
+    pieces.push(page.content);
+  }
+  assert.equal(pieces.join('\n'), rows.join('\n'));
+  const filtered = rows.filter((_, i) => i % 2 === 0);
+  const only = await read({ event: 'POINTS', match: 1, searchMode: 'matches', snapshot });
+  assert.equal(only.page.total, count(filtered));
+  assert.equal(only.content, filtered.filter(s => s.includes(key)).slice(0, 100).join('\n'));
+  const fresh = await read({ match: count(rows) + 1 });
+  assert.equal(fresh.page.total, count(rows) + 1);
+  assert.ok(fresh.content.endsWith(added));
+  const empty = await read({ keyword: '无匹配内容', match: 1, searchMode: 'matches' });
+  assert.equal(empty.page.total, 0);
+  assert.equal(empty.content, '');
+  admin.send({ type: 'download-log-file', fileName, gzip: true });
+  const zipped = await admin.next('log-file-download');
+  assert.equal(zipped.encoding, 'gzip');
+  assert.deepEqual(require('node:zlib').gunzipSync(Buffer.from(zipped.content)), fs.readFileSync(file));
+  t.diagnostic('共 ' + current.page.total + ' 处命中，局部 ' + current.page.lines + ' 行 ' +
+    Buffer.byteLength(current.content) + ' 字节，gzip ' + current.compressedBytes + ' 字节');
+});
+
+test('日志单行跨块、末行无换行和查询取消都不会产生半行或错误的命中序号', async t => {
+  const app = await start(t);
+  const file = path.join(app.dir, 'log', '2025-02-22.log');
+  const long = '中'.repeat(37000) + '📝结束📝';
+  const read = app.get('readLogPage');
+  const params = { event: 'all', keyword: '📝', searchMode: 'context', match: 2 };
+  fs.writeFileSync(file, '\r\n开头\n' + long + '\r\n末尾');
+  const result = await read(file, params, () => true);
+  assert.equal(result.total, 2);
+  assert.equal(result.content, '\n开头\n' + long);
+  assert.equal((await read(file, { ...params, match: null, after: result.nextAfter }, () => true)).content, '末尾');
+  let checked = 0;
+  assert.equal(await read(file, params, () => ++checked < 2), null);
+  fs.writeFileSync(file, '字'.repeat(350000));
+  assert.match((await read(file, params, () => true)).error, /日志单行过长/);
+});
+
+test('移动截图模拟连续两轮，元数据与多段字节只送到请求手机，结束即释放绑定', async t => {
+  const app = await start(t);
+  const desk = await app.login('B');
+  const phone = await app.login('B', { isMobile: true });
+  const other = await app.login('B', { isMobile: true });
+  for (let i = 0; i < 2; i++) {
+    const requestId = randomUUID();
+    phone.send({ type: 'mobile-command', data: {
+      targetConnectionId: desk.info.connectionId, command:'get-screenshot', requestId, params:{ maxWidth:480 }
+    } });
+    const cmd = await desk.next('mobile-control-command');
+    assert.equal(cmd.params.maxWidth, 480);
+    assert.equal(cmd.params.targetSocketId, phone.id);
+    const base = { type: 'mobile-command-data', targetSocketId: phone.id, requestId };
+    desk.send({ ...base, dataType:'screenshot-meta', payload:{ width:480, height:270 } });
+    const meta = await phone.next('mobile-command-data', m => m.requestId === requestId);
+    assert.equal(meta.payload.width, 480);
+    assert.equal(meta.done, false);
+    for (let sequence = 0; sequence < 2; sequence++) {
+      const chunk = new Uint8Array([i + 1, sequence + 1, 123]);
+      desk.send({ ...base, sequence, totalChunks:2, dataType:'image', chunk });
+      const ack = await desk.next('mobile-command-upload-ack', m => m.requestId === requestId);
+      assert.equal(ack.success, true);
+      const result = await phone.next('mobile-command-data', m => m.requestId === requestId);
+      assert.equal(result.sequence, sequence);
+      assert.deepEqual(Buffer.from(result.chunk), Buffer.from(chunk));
+    }
+    assert.equal(app.get('remoteCommandTimers').size, 0);
+    assert.equal(app.get('remoteTransfers').size, 0);
+    assert.equal(other.inbox.some(m => m.type === 'mobile-command-data'), false);
+  }
+});
+
+if (process.env.MOJANG_REAL_CLOCK === '1') {
+  test('真实回环四台桌面启动失败整车取消，清理后在原两分钟到期时恢复四房一次', { timeout: 155000 }, async t => {
+    const app = await start(t);
+    const extra = ['待机', '第二候补', '第三候补'];
+    for (const name of extra.slice(1)) app.get('rooms').push({ name, count: 4, mode:'none' });
+    const ids = accounts.slice(0, 4);
+    const team = await Promise.all(ids.map(id => app.login(id)));
+    const renderer = fs.readFileSync(path.join(__dirname, '../client/index.html'), 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+    const timers = new Set();
+    t.after(() => { for (const timer of timers) clearTimeout(timer); });
+    const pcs = team.map((player, i) => {
+      const events = [];
+      const elements = new Map();
+      const api = {
+        writeFile(_path, _data, callback) { callback(); },
+        listImageMetadata: async () => ({ success:true, files:[] }),
+        readImageMetadata: async () => ({ success:false }),
+        closeProcess: async name => { events.push(name); return true; },
+        startProcess: async () => {
+          events.push('启动');
+          if (i === 3) throw new Error('模拟启动失败');
+          return 100 + i;
+        }
+      };
+      const ctx = vm.createContext({
+        window: { addEventListener: noop, electronAPI: api },
+        document: {
+          getElementById(id) {
+            if (!elements.has(id)) elements.set(id, { checked:i % 2 === 0, appendChild:noop });
+            return elements.get(id);
+          },
+          createElement: () => ({ append:noop })
+        },
+        clearTimeout, setTimeout(fn, delay) {
+          const timer = setTimeout(fn, delay);
+          timers.add(timer);
+          return timer;
+        },
+        emit(_event, data) { player.send(data); }, noop, owner:ids[i], uid:player.uid
+      });
+      const run = code => vm.runInContext(code, ctx);
+      run(renderer);
+      run(`addLog = noop; isLoggedIn = true; accountId = owner; socket = { connected:true, emit };
+        getBgiFolderPath = () => '模拟BGI';
+        schedules = [{ trigger:{ type:'trigger-ride', config:{ uid, username:owner }},
+          action:{ type:'start-online-dragon', config:{ jsFolder:'模拟脚本', configName:'联机' } } }];`);
+      return { events, run };
+    });
+    for (const [i, p] of team.entries()) {
+      app.get('userAccounts')[ids[i]].rooms.push(...extra.slice(1));
+      assert.equal((await p.online()).type, 'user-online-success');
+      for (const name of extra) assert.equal((await p.online({ room:name, notHost:true })).type, 'user-online-success');
+    }
+    const prepare = await Promise.all(team.map(p => p.next('ride-message-1')));
+    const rideId = prepare[0].rideId;
+    await Promise.all(pcs.map((pc, i) => pc.run('handleRideMessage1')(prepare[i])));
+    const startMessages = await Promise.all(team.map(p => p.next('ride-message-2')));
+    const until = app.get('RideManager').activeRides.get(rideId).protectedUntil;
+    for (const [i, pc] of pcs.entries()) {
+      assert.equal(startMessages[i].cancelCleanup, true);
+      await pc.run('handleRideMessage2')(startMessages[i]);
+      team[i].send({ type:'get-current-user-info' });
+      await team[i].next('user-info');
+    }
+    const cancels = await Promise.all(team.map(p => p.next('ride-cancel')));
+    assert.ok(cancels.every(m => m.reason === '4号席位启动失败' && m.originalRooms.length === 4));
+    // 模拟电脑间不同的清理耗时，并让清理回执与座位顺序相反。
+    await new Promise(resolve => setTimeout(resolve, 1600));
+    for (const [i, pc] of [...pcs.entries()].reverse()) {
+      await pc.run('handleRideCancel')(cancels[i]);
+      const closes = i % 2 === 0 ? ['BetterGI.exe', 'YuanShen.exe'] : ['BetterGI.exe'];
+      assert.deepEqual(pc.events, [...closes, '启动', ...closes]);
+      team[i].send({ type:'get-current-user-info' });
+      await team[i].next('user-info');
+      assert.equal(app.get('RideManager').launchRecoveries.get(team[i].uid).cleaned, true);
+    }
+    const manager = app.get('RideManager');
+    assert.equal(manager.recentCompletedRides.size, 0);
+    assert.equal(manager.launchRecoveries.size, 4);
+    assert.equal(app.get('rideRecords')[0].charged, false);
+    assert.ok(ids.every(id => app.get('userAccounts')[id].points === 20 && !app.get('userAccounts')[id].isFrozen));
+    await new Promise(resolve => setTimeout(resolve, until - Date.now() - 600));
+    for (const name of [room, ...extra]) assert.equal(app.get('roomUsers').get(name)?.users.length || 0, 0);
+    const results = await Promise.all(team.map(p => p.next('ride-requeue')));
+    const elapsed = Date.now() - until + 120000;
+    t.diagnostic('原车发出启动通知至收到全部重排回执 ' + elapsed + ' 毫秒');
+    assert.ok(elapsed >= 120000 && elapsed < 121500);
+    assert.equal(manager.launchRecoveries.size, 0);
+    for (const [i, result] of results.entries()) {
+      assert.equal(result.rideId, rideId);
+      assert.equal(result.restored.length, 4);
+      pcs[i].run('handleRideRequeue')(result);
+      assert.equal(pcs[i].run('launchRecovery'), null);
+    }
+    for (const name of [room, ...extra]) {
+      assert.deepEqual(Array.from(app.get('roomUsers').get(name).users, user => user.uid), team.map(p => p.uid));
+    }
+    const nextRide = await Promise.all(team.map(p => p.next('ride-message-1')));
+    assert.ok(nextRide.every(n => n.rideId !== rideId && n.rideId === nextRide[0].rideId));
+    assert.equal(app.logs.filter(line => line.includes('取消车已重排一次')).length, 4);
+  });
+}
+
+test('手机只能撤销所选桌面本车的原房间，保护中重连不继承原车，撤销旧指令不误退新队', async t => {
+  const app = await start(t);
+  const mobile = await app.login('B', { isMobile:true });
+  const stranger = await app.login('C', { isMobile:true });
+  const other = await app.login('B');
+  const { team, rideId } = await match(app);
+  const b = team[1];
+  for (const p of team) p.send({ type:'ride-ready', uid:p.uid, rideId, ready:true,
+    supportsLaunchAck:true, supportsCancelCleanup:true, imageMeta:{hasImage:false} });
+  await Promise.all(team.map(p => p.next('ride-message-2')));
+  team[3].send({ type:'ride-started', rideId, uid:team[3].uid, success:false });
+  await b.next('ride-cancel');
+  const pushed = await mobile.next('rooms-status', m => m.pendingRequeues?.length === 1);
+  assert.equal(pushed.allOnlineItems.length, 0);
+  assert.equal(pushed.pendingRequeues[0].uid, b.uid);
+  assert.equal(pushed.pendingRequeues[0].connectionId, b.info.connectionId);
+  assert.equal(pushed.pendingRequeues[0].cancelledRideId, rideId);
+  const pull = await stranger.next('rooms-status', m => m.pendingRequeues?.length === 1);
+  assert.ok(pull.pendingRequeues.every(item => item.accountId === 'C'));
+  const stop = async desk => {
+    const requestId = randomUUID();
+    mobile.send({ type:'mobile-command', data:{ targetConnectionId:desk.info.connectionId, command:'offline',
+      requestId, params:{ uid:b.uid, roomName:room, cancelledRideId:rideId } } });
+    return (await mobile.next('mobile-command-result', m => m.data.requestId === requestId)).data;
+  };
+  assert.equal((await stop(other)).success, false);
+  assert.equal((await stop(b)).success, true);
+  assert.equal(app.get('RideManager').launchRecoveries.has(b.uid), false);
+  mobile.inbox.length = 0;
+  mobile.send({ type:'get-rooms-status' });
+  assert.equal((await mobile.next('rooms-status')).pendingRequeues.length, 0);
+  assert.equal((await b.online()).type, 'user-online-success');
+  assert.equal((await stop(b)).success, false);
+  assert.equal(app.get('roomUsers').get(room).users.length, 1);
+  await b.close();
+  const fresh = await app.login('B', { rideProtectionMs:30000 });
+  assert.equal(app.get('RideManager').protectedSockets.has(fresh.id), true);
+  assert.equal(app.get('RideManager').launchRecoveries.has(fresh.uid), false);
+  const phone = await app.login('E', { isMobile:true, rideProtectionMs:30000 });
+  assert.equal(app.get('RideManager').protectedSockets.has(phone.id), false);
+});
+
+test('手机停止未完成的截图仅释放目标请求和对应分片，不打断另一手机或同桌面日志读取', async t => {
+  const app = await start(t);
+  const desk = await app.login('B');
+  const second = await app.login('B');
+  const phone = await app.login('B', { isMobile:true });
+  const other = await app.login('B', { isMobile:true });
+  const requestId = randomUUID();
+  const send = (p, d, command, id = requestId) => p.send({type:'mobile-command', data:{
+    targetConnectionId:d.info.connectionId, command, requestId:id, params:{}
+  }});
+  const sync = async p => { p.send({ type:'get-current-user-info' }); await p.next('user-info'); };
+  send(phone, desk, 'get-screenshot');
+  const message = await desk.next('mobile-control-command');
+  const base = { type:'mobile-command-data', requestId:message.requestId, targetSocketId:phone.id, dataType:'image', totalChunks:2 };
+  desk.send({ ...base, sequence:0, chunk:new Uint8Array([22]) });
+  await phone.next('mobile-command-data');
+  assert.equal(app.get('remoteTransfers').size, 1);
+  send(other, desk, 'cancel-screenshot');
+  send(phone, second, 'cancel-screenshot');
+  await Promise.all([sync(phone),sync(other)]);
+  assert.equal(app.get('remoteTransfers').size, 1);
+  const logId = randomUUID();
+  send(phone, desk, 'get-client-log-tail', logId);
+  await desk.next('mobile-control-command', m => m.requestId === logId);
+  send(phone, desk, 'cancel-screenshot', logId);
+  send(phone, desk, 'cancel-screenshot');
+  const cancel = await desk.next('mobile-control-command', m => m.command === 'cancel-screenshot');
+  assert.equal(cancel.requestId, requestId);
+  assert.equal(cancel.params.targetSocketId, phone.id);
+  assert.equal(app.get('remoteTransfers').size, 0);
+  assert.equal(app.get('remoteCommandTimers').size, 1);
+  assert.equal(app.get('getRemoteCommand')(phone.id, logId, desk.id).command, 'get-client-log-tail');
+  desk.send({ ...base, sequence:1, chunk:new Uint8Array([33]) });
+  const ack = await desk.next('mobile-command-upload-ack', m => m.sequence === 1);
+  assert.equal(ack.success, false);
+  assert.ok(!phone.inbox.some(m => m.type === 'mobile-command-data'));
+  desk.send({ type:'mobile-command-execution-result', command:'execute-schedule', targetSocketId:phone.id, success:false });
+  const result = (await phone.next('mobile-command-result')).data;
+  assert.equal(result.targetConnectionId, desk.info.connectionId);
+  assert.equal(result.executed, false);
+});
+
+test('手机掉线时停止采集中的截图，并释放在入口限流队列中等待的分片', async t => {
+  const app = await start(t);
+  const desk = await app.login('B');
+  for (const queued of [false, true]) {
+    const phone = await app.login('B', { isMobile:true });
+    const requestId = randomUUID();
+    phone.send({ type:'mobile-command', data:{ targetConnectionId:desk.info.connectionId, command:'get-screenshot', requestId } });
+    await desk.next('mobile-control-command', m => m.requestId === requestId && m.command === 'get-screenshot');
+    if (queued) {
+      const scheduler = app.get('ingressScheduler');
+      scheduler.running = true;
+      desk.send({ type:'mobile-command-data', targetSocketId:phone.id, requestId,
+        sequence:0, totalChunks:2, dataType:'image', chunk:new Uint8Array([1]) });
+      desk.send({ type:'get-current-user-info' });
+      await desk.next('user-info');
+      assert.equal(scheduler.queuedBytes, 1);
+    }
+    await phone.close();
+    const cancelled = await desk.next('mobile-control-command', m => m.requestId === requestId && m.command === 'cancel-screenshot');
+    assert.equal(cancelled.params.targetSocketId, phone.id);
+    if (queued) {
+      const ack = await desk.next('mobile-command-upload-ack', m => m.requestId === requestId);
+      assert.equal(ack.success, false);
+      assert.equal(app.get('ingressScheduler').queuedBytes, 0);
+    }
+    assert.equal(app.get('remoteCommandTimers').size + app.get('remoteTransfers').size, 0);
+  }
+});
+
+test('文件发送消息由服务端确认接收，不广播给同账号其他设备或记录消息原文', async t => {
+  const app = await start(t);
+  const desk = await app.login('C');
+  const peer = await app.login('C');
+  const value = '虚拟文字' + randomUUID();
+  desk.send({ type:'custom-message', content:value });
+  assert.match((await desk.next('info')).message,/收到文件指令消息/);
+  assert.ok(!app.logs.some(line => line.includes(value)));
+  assert.equal(peer.inbox.some(m => m.type==='info'), false);
+  desk.send({ type:'custom-message', content:'' });
+  assert.match((await desk.next('error')).message,/消息为空/);
+});
+
+test('桌面文件调度实连四房，成功车冷却到期只重试仍有效的一项，删除、改路径或撤销均无效', { timeout: 335000 }, async t => {
+  const app = await start(t);
+  const { team:[, player], rideId } = await launch(app);
+  const names = [room,'待机','改路径','主动撤销'];
+  for (const name of names.slice(2)) {
+    app.get('rooms').push({ name, count:4, mode:'none' });
+    app.get('userAccounts').B.rooms.push(name);
+  }
+  const cooldown = app.get('RideManager').recentCompletedRides.get(player.uid);
+  assert.equal(cooldown.rideId, rideId);
+  const real = process.env.MOJANG_REAL_CLOCK === '1';
+  // 普通回归缩短等待，完整复核使用服务端真实五分钟截止时间。
+  if (!real) cooldown.expires = Date.now() + 2700;
+  const sent = [];
+  const fileNames = names.map((_,i) => '本机调度' + i + '.json');
+  const timers = new Set();
+  t.after(() => { for (const timer of timers) clearTimeout(timer); });
+  const api = {
+    readCommand: async filePath => ({
+      id:randomUUID(), modified:Date.now(), content:JSON.stringify({
+        'mojiang-command':true, command:'online', params:{ username:'B',uid:player.uid,room:names[fileNames.indexOf(filePath)],
+          rideIdentifier:rideId,notHost:true,memberOnly:true }
+      })
+    }),
+    consumeCommand: async () => true
+  };
+  const list = { children:[], set innerHTML(_value){this.children=[];}, appendChild(child){this.children.push(child);} };
+  const ctx = vm.createContext({
+    window:{addEventListener:noop,electronAPI:api},
+    document:{getElementById:()=>list,createElement:()=>({append(...children){this.children=children;}})},
+    setTimeout(fn,ms){const timer=setTimeout(fn,ms); timers.add(timer); return timer;},clearTimeout,
+    emit(_event, message){sent.push(message); player.send(message);}, noop, rideId, fileNames
+  });
+  const run = code => vm.runInContext(code,ctx);
+  run(fs.readFileSync(path.join(__dirname,'../client/index.html'),'utf8').match(/<script>([\s\S]*?)<\/script>/)[1]);
+  run("addLog=noop; socket={connected:true,emit}; isLoggedIn=true; accountId='B'; currentRideIdentifier=rideId; schedules=fileNames.map((filePath,i)=>({id:String(i),name:'测试',trigger:{type:'file-command',config:{filePath}}}))");
+  const notices = [];
+  for (let i=0;i<names.length;i++) {
+    const result=await run('executeSchedule(schedules['+i+'])');
+    assert.equal(result.success,true);
+    const notice=await player.next('online-cooldown');
+    assert.equal(notice.autoOnlineRequestId,sent[i].autoOnlineRequestId);
+    assert.equal(notice.data.room,names[i]);
+    assert.ok(!JSON.stringify(sent[i]).includes(fileNames[i]));
+    notices.push(notice);
+    run('deferAutoOnline')(notice);
+  }
+  assert.equal(list.children.length,4);
+  list.children.at(-1).children[1].onclick();
+  run('deferAutoOnline')(notices.at(-1)); // 已取消任务的迟到回执
+  assert.equal(list.children.length,3);
+  run("schedules=JSON.parse(JSON.stringify(schedules)); schedules[2].trigger.config.filePath='更新的文件.json'; schedules.splice(1,1)");
+  const queued = () => names.map(name => app.get('roomUsers').get(name)?.users.filter(u=>u.uid===player.uid).length||0);
+  await new Promise(resolve=>setTimeout(resolve, Math.max(0,cooldown.expires-Date.now()-500)));
+  assert.deepEqual(queued(),[0,0,0,0]);
+  const response = await player.next('user-online-success');
+  const delay = Date.now()-cooldown.expires;
+  if (real) t.diagnostic('成功车结算至有效调度唯一上线回执 ' + (delay + 300000) + ' 毫秒');
+  assert.equal(response.data.room,room);
+  assert.ok(delay>=0 && delay<2500);
+  await new Promise(resolve=>setTimeout(resolve,300));
+  run('drainFileControls()');
+  assert.deepEqual(queued(),[1,0,0,0]);
+  assert.deepEqual(sent.filter(m=>m.cooldownRetry).map(m=>m.room),[room]);
+  assert.equal(run('pendingFileControls.size + autoOnlineSources.size'),0);
+});

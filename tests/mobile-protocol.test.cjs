@@ -1,0 +1,239 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { webcrypto } = require('node:crypto');
+
+function mobile() {
+    const html = fs.readFileSync(path.resolve(__dirname, '../mobile/mojang.html'), 'utf8');
+    const sent = [], messages = [], images = [], revoked = [];
+    const callbacks = new Map(), events = {};
+    let now = 0, counter = 0, urlId = 0;
+    function advance(ms) {
+        const deadline = now + ms;
+        for (;;) {
+            const next = [...callbacks].filter(([, t]) => t.due <= deadline).sort((a, b) => a[1].due - b[1].due)[0];
+            if (!next) break;
+            now = next[1].due;
+            callbacks.delete(next[0]);
+            next[1].fn();
+        }
+        now = deadline;
+    }
+    const inputs = {
+        'main-container': { classList: { contains: name => name === 'feature-remote', add() {}, remove() {} } },
+        'remote-screenshot-auto': { checked: false },
+        'remote-screenshot-width': { value: '480' }, 'remote-screenshot-refresh': {}, 'remote-screenshot-status': {},
+        'remote-screenshot-result': { replaceChildren(...nodes) { this.nodes = nodes; } },
+        'online-username': { value: '队员' }, 'online-uid': { value: '100000002' },
+        'online-room': { value: '房间' }, 'online-not-host': { checked: true },
+        'mobile-points': { classList: { contains: () => false } },
+        'mobile-ride': { classList: { contains: () => true } }
+    };
+    const context = vm.createContext({
+        window: { addEventListener(key, fn) { events[key] = fn; } },
+        document: {
+            getElementById: id => inputs[id], querySelectorAll: () => [],
+            addEventListener(key, fn) { events[key] = fn; },
+            createElement(tag) { const node = {}; if (tag === 'img') images.push(node); return node; }
+        },
+        URL: { createObjectURL: () => 'blob:' + (++urlId), revokeObjectURL: url => revoked.push(url) },
+        Blob, localStorage: { getItem() {} }, messages, sent,
+        setInterval(fn) { events.cleanup = fn; }, crypto: webcrypto,
+        setTimeout(fn, delay) { callbacks.set(++counter, { fn, due: now + delay }); return counter; },
+        clearTimeout(id) { callbacks.delete(id); }
+    });
+    const run = code => vm.runInContext(code, context);
+    run(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
+    run("loggedInAccountId = 'B'; selectedConnectionId = '桌面'; isLoggedIn = true;");
+    run("socket = { connected: true, emit: (event, message) => sent.push(message) };");
+    run("renderOnlineUsers = updateMobileRoomsDisplay = loadConnections = loadOnlineUsers = () => {};");
+    run("showCmdMessage = message => messages.push(message);");
+    events.load();
+    const receive = value => context.handleMessage(value);
+    const toggle = value => { inputs['remote-screenshot-auto'].checked = value; run('toggleScreenshotRefresh()'); };
+    const data = (requestId, body) => receive({ type: 'mobile-command-data', requestId, ...body });
+    const frame = (id, sequence = 0, totalChunks = 1) =>
+        data(id, { dataType: 'image', sequence, totalChunks, chunk: new Uint8Array([1, 2]) });
+    return { run, sent, messages, receive, inputs, advance, events, images, revoked, toggle, data, frame };
+}
+
+test('同名桌面不串账号，切换连接后不显示上一桌面的排队结果', () => {
+    const view = mobile();
+    view.receive({ type: 'rooms-status', data: {}, allOnlineItems: [
+        { accountId: 'A', connectionId: '桌面', uid: '100000001' },
+        { accountId: 'B', connectionId: '桌面', uid: '100000002', room: '房间', username: '队员' },
+        { accountId: 'B', connectionId: '其他', uid: '100000003' }
+    ] });
+    assert.equal(view.run('onlineUsers.length'), 1);
+    view.run('selectedUser = onlineUsers[0]; sendOfflineCommand()');
+    const offline = view.sent[0].data;
+    assert.equal(offline.params.uid, '100000002');
+    assert.equal(offline.targetConnectionId, '桌面');
+    assert.ok(offline.requestId);
+    view.run("remoteRequests.clear(); selectedConnectionId = '其他'");
+    view.receive({ type: 'mobile-command-result', data: { requestId: offline.requestId, success: true, message: '旧回执' } });
+    assert.deepEqual(view.messages, []);
+    view.run('sendOnlineCommand()');
+    const request = view.sent[1].data;
+    assert.equal(request.command, 'online');
+    assert.equal(request.params.notHost, true);
+    view.receive({ type: 'mobile-command-result', data: { requestId: request.requestId, success: false, message: '账号已被冻结' } });
+    assert.deepEqual(view.messages, ['账号已被冻结']);
+    assert.equal(view.run('remoteRequests.size'), 0);
+});
+
+test('仅当前账号积分变化时刷新活动榜单，可显示旧数字 UID 和未归责的收证状态', () => {
+    const view = mobile();
+    for (const account of ['A', 'B']) view.receive({ type: 'account-state', data: { account, points: 2 } });
+    assert.deepEqual(view.sent.map(m => m.type), ['get-points-ranking']);
+    assert.equal(view.run('maskUid(100000002)'), view.run("maskUid('100000002')"));
+    assert.equal(view.run("rideDisplayStatus({status:'completed', pendingCrashReports:[{}]})"), 'collecting');
+});
+
+test('桌面预览等待图片真正显示后再计 1 秒，慢传输、重复分片与手动刷新不会叠加', () => {
+    const v = mobile();
+    assert.equal(v.inputs['remote-screenshot-auto'].checked, false);
+    v.inputs['remote-screenshot-width'].value = 7800;
+    v.toggle(true);
+    const first = v.sent[0].data;
+    assert.equal(first.command, 'get-screenshot');
+    assert.equal(first.params.maxWidth, 3840);
+    v.data(first.requestId, { dataType: 'screenshot-meta', payload: { width: 1280, height: 720 } });
+    v.frame(first.requestId, 1, 2);
+    v.frame(first.requestId, 1, 2);
+    v.advance(4200);
+    v.run('requestRemoteScreenshot()');
+    assert.equal(v.sent.length, 1);
+    assert.equal(v.images.length, 0);
+    v.frame(first.requestId, 0, 2);
+    v.frame(first.requestId);
+    assert.equal(v.images.length, 1);
+    v.advance(3400);
+    assert.equal(v.sent.length, 1);
+    v.images[0].onload();
+    const panel = v.inputs['remote-screenshot-result'];
+    assert.match(panel.nodes[1].textContent, /^1280 × 720 · 上次更新 \d{1,2}:\d\d:\d\d$/);
+    assert.equal(v.run('remoteRequests.size + remoteTransfers.size'), 0);
+    v.advance(999);
+    assert.equal(v.sent.length, 1);
+    v.advance(1);
+    assert.equal(v.sent.length, 2);
+    v.advance(2000);
+    assert.equal(v.sent.length, 2);
+    v.frame(v.sent[1].data.requestId);
+    assert.equal(panel.nodes[0], v.images[0]);
+    v.images[1].onload();
+    assert.deepEqual(v.revoked, ['blob:1']);
+    v.advance(700);
+    v.run('requestRemoteScreenshot()');
+    v.advance(300);
+    assert.equal(v.sent.length, 3);
+    v.frame(v.sent[2].data.requestId);
+    v.images[2].onload();
+    v.advance(800);
+    v.toggle(false);
+    v.advance(5000);
+    assert.equal(v.sent.length, 3);
+    assert.deepEqual(v.revoked, ['blob:1', 'blob:2']);
+    assert.equal(v.inputs['remote-screenshot-refresh'].disabled, false);
+    assert.match(v.inputs['remote-screenshot-status'].textContent, /已停止，当前为上次截图/);
+});
+
+test('关闭、切换桌面、离开远程页、转入后台后丢弃未完成图片和迟到回调', () => {
+    for (const stop of [
+        v => v.toggle(false),
+        v => v.run("clearSchedules = () => {}; resetRemoteControlState(); selectedConnectionId = '另一台';"),
+        v => v.run("switchTab = () => {}; switchMobileFeature('online', null)"),
+        v => { v.run('document.hidden = true'); v.events.visibilitychange(); },
+        v => v.events.pagehide()
+    ]) {
+        const v = mobile();
+        v.toggle(true);
+        const id = v.sent[0].data.requestId;
+        v.frame(id);
+        stop(v);
+        v.images[0].onload();
+        v.frame(id);
+        v.advance(3500);
+        assert.equal(v.sent.length, 1);
+        assert.equal(v.inputs['remote-screenshot-result'].nodes, undefined);
+        assert.equal(v.inputs['remote-screenshot-auto'].checked, false);
+        assert.deepEqual(v.revoked, ['blob:1']);
+        assert.equal(v.run('remoteRequests.size + remoteTransfers.size'), 0);
+    }
+});
+
+test('图片解码失败、远程超时或拒绝均停止刷新，上一张保留并且可手动再试', () => {
+    for (const fail of [
+        (v, id) => { v.frame(id); v.images[1].onerror(); },
+        (v, id) => v.data(id, { dataType: 'error', payload: { message: '模拟失败' } }),
+        (v, id) => v.receive({ type: 'mobile-command-result', data: { requestId: id, success: false, message: '获取失败' } }),
+        v => { v.run('remoteRequests.get(activeScreenshotId).createdAt = 1'); v.events.cleanup(); }
+    ]) {
+        const v = mobile();
+        v.run('requestRemoteScreenshot()');
+        v.frame(v.sent[0].data.requestId);
+        v.images[0].onload();
+        v.advance(2000);
+        assert.equal(v.sent.length, 1);
+        v.toggle(true);
+        fail(v, v.sent[1].data.requestId);
+        v.advance(18000);
+        assert.equal(v.sent.length, 2);
+        assert.equal(v.inputs['remote-screenshot-result'].nodes[0], v.images[0]);
+        assert.equal(v.inputs['remote-screenshot-auto'].checked, false);
+        assert.match(v.inputs['remote-screenshot-status'].textContent, /失败|超时/);
+        assert.equal(v.run('remoteRequests.size + remoteTransfers.size'), 0);
+        v.run('requestRemoteScreenshot()');
+        assert.equal(v.sent.length, 3);
+    }
+});
+
+test('手机待重排只显示当前桌面的原房间，切入新车后清除旧选择', () => {
+  const view = mobile();
+  const seat = { accountId:'B', uid:'100000002', username:'队员', room:'原房', connectionId:'桌面' };
+  const pending = { ...seat, cancelledRideId:'取消车' };
+  view.receive({ type:'rooms-status', allOnlineItems:[], pendingRequeues:[pending,
+    { ...pending, accountId:'其他' }, { ...pending, connectionId:'另一台' }] });
+  assert.equal(view.run('onlineUsers.length'), 1);
+  view.run('selectedUser = onlineUsers[0]; sendOfflineCommand()');
+  assert.equal(view.sent.at(-1).data.params.cancelledRideId, '取消车');
+  view.receive({ type:'rooms-status', allOnlineItems:[seat], pendingRequeues:[] });
+  assert.equal(view.run('selectedUser'), null);
+  view.run('sendOfflineCommand()');
+  assert.equal(view.sent.length, 1);
+});
+
+test('截图传输中停止只取消本请求，重新打开不复用旧编号和迟到分片', () => {
+  const view = mobile();
+  view.toggle(true);
+  const first = view.sent[0].data;
+  view.frame(first.requestId, 0, 2);
+  view.run("selectedConnectionId = '新桌面'");
+  view.toggle(false);
+  assert.equal(view.sent[1].data.command, 'cancel-screenshot');
+  assert.equal(view.sent[1].data.targetConnectionId, '桌面');
+  assert.equal(view.sent[1].data.requestId, first.requestId);
+  view.toggle(true);
+  const second = view.sent[2].data;
+  assert.notEqual(second.requestId, first.requestId);
+  view.frame(first.requestId, 1, 2);
+  assert.equal(view.images.length, 0);
+  view.frame(second.requestId);
+  assert.equal(view.images.length, 1);
+  view.images[0].onload();
+  view.toggle(false);
+  view.advance(1001);
+  assert.equal(view.sent.length, 3);
+});
+
+test('未携带请求编号的执行回执也按来源桌面过滤', () => {
+  const view = mobile();
+  const data = { command:'execute-schedule', success:true, message:'处理完成', targetConnectionId:'其他' };
+  view.receive({ type:'mobile-command-result', data });
+  assert.deepEqual(view.messages, []);
+  view.receive({ type:'mobile-command-result', data:{ ...data, targetConnectionId:'桌面' } });
+  assert.deepEqual(view.messages, ['处理完成']);
+});

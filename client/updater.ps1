@@ -12,7 +12,9 @@ param(
     [string]$CloseMojang = 'false',
     [Parameter(Position = 4)]
     [ValidateSet('standalone', 'handshake')]
-    [string]$Coordination = 'standalone'
+    [string]$Coordination = 'standalone',
+    [Parameter(Position = 5)]
+    [int]$UpdaterHostPid = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,7 +59,7 @@ function Stop-TargetMojangProcesses {
     $deadline = (Get-Date).AddSeconds(15)
     do {
         $targetProcesses = @(Get-CimInstance Win32_Process -Filter "Name = 'mojang.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.ExecutablePath -and ([System.IO.Path]::GetFullPath($_.ExecutablePath) -ieq $resolvedPath) })
+            Where-Object { $_.ProcessId -ne $UpdaterHostPid -and $_.ExecutablePath -and ([System.IO.Path]::GetFullPath($_.ExecutablePath) -ieq $resolvedPath) })
         if ($targetProcesses.Count -eq 0) {
             Write-UpdateLog 'All target mojang.exe processes have exited.'
             return
@@ -71,7 +73,7 @@ function Stop-TargetMojangProcesses {
     } while ((Get-Date) -lt $deadline)
 
     $remaining = @(Get-CimInstance Win32_Process -Filter "Name = 'mojang.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.ExecutablePath -and ([System.IO.Path]::GetFullPath($_.ExecutablePath) -ieq $resolvedPath) })
+        Where-Object { $_.ProcessId -ne $UpdaterHostPid -and $_.ExecutablePath -and ([System.IO.Path]::GetFullPath($_.ExecutablePath) -ieq $resolvedPath) })
     if ($remaining.Count -gt 0) {
         throw 'Target mojang.exe did not exit within 15 seconds.'
     }
@@ -164,11 +166,13 @@ try {
     Assert-ZipEntriesSafe
     $lockPath = Get-ChildPath $script:TargetDir '.mojang-update.lock'
     $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
-    $work = Get-ChildPath $script:TargetDir ('.mojang-update-' + [Guid]::NewGuid().ToString('N'))
-    $stage = Get-ChildPath $work 'stage'
-    $backup = Get-ChildPath $work 'backup'
+    $candidate = Get-ChildPath $script:TargetDir ('.mojang-' + [Guid]::NewGuid().ToString('N').Substring(0, 12))
+    if (Test-Path -LiteralPath $candidate) { throw 'Update working directory already exists.' }
+    $work = $candidate
+    $stage = Get-ChildPath $work 's'
+    $backup = Get-ChildPath $work 'b'
     [void][IO.Directory]::CreateDirectory($stage)
-    Expand-Archive -LiteralPath $script:UpdateZipPath -DestinationPath $stage -ErrorAction Stop
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($script:UpdateZipPath, $stage)
     $savedPatterns = @()
     $runtimeNames = @('command.json', (([string][char]0x5339 + [char]0x914d + [char]0x4fe1 + [char]0x606f) + '.json'),
         (([string][char]0x8fd0 + [char]0x884c + [char]0x7ed3 + [char]0x679c) + '.txt'))
@@ -209,7 +213,7 @@ try {
     $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Force)
     foreach ($file in $files) {
         $relative = $file.FullName.Substring($stage.Length + 1)
-        if ($relative -like '.mojang-update*' -or (Get-ChildPath $script:TargetDir $relative) -ieq $script:UpdateZipPath) { throw "Reserved update path: $relative" }
+        if ($relative -like '.mojang-*' -or (Get-ChildPath $script:TargetDir $relative) -ieq $script:UpdateZipPath) { throw "Reserved update path: $relative" }
         if ($UpdateType -eq 'groupPurchasing' -and (Test-UserFile $relative) -and
             (Test-Path -LiteralPath (Get-ChildPath $script:TargetDir $relative))) { continue }
         Install-Member $relative
@@ -231,7 +235,14 @@ try {
             throw "Client executable does not exist: $mojangExePath"
         }
 
-        Start-Process -FilePath $mojangExePath -WorkingDirectory $script:TargetDir -WindowStyle Minimized -ErrorAction Stop | Out-Null
+        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+        $startInfo.FileName = $mojangExePath
+        $startInfo.WorkingDirectory = $script:TargetDir
+        $startInfo.UseShellExecute = $false
+        $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Minimized
+        $started = [System.Diagnostics.Process]::Start($startInfo)
+        if (-not $started) { throw 'Client restart failed.' }
+        $started.Dispose()
         Write-UpdateLog 'Client started successfully.'
     } else {
         Write-UpdateLog 'Group purchasing update completed; client restart skipped.'
@@ -264,7 +275,7 @@ try {
     if ($work -and -not $rollbackFailed -and (Test-Path -LiteralPath $work -PathType Container)) {
         try {
             $verified = Get-ChildPath $script:TargetDir ([IO.Path]::GetFileName($work))
-            if ($verified -ieq $work -and [IO.Path]::GetFileName($work) -match '^\.mojang-update-[a-f0-9]{32}$') {
+            if ($verified -ieq $work -and [IO.Path]::GetFileName($work) -match '^\.mojang-[a-f0-9]{12}$') {
                 Remove-Item -LiteralPath $verified -Recurse -Force
             }
         } catch { Write-UpdateLog "Temporary files retained: $work" }

@@ -315,10 +315,10 @@ async function collectHostEvidence() {
     const roster = currentRoster();
     const guests = roster.filter(member => member.position !== 1);
     if (!guests.length || !roster.every(member => member.uid) || new Set(roster.map(m => m.uid)).size !== roster.length) return;
-    await genshin.returnMainUi();
-    await keyPress("F2");
-    await sleep(1500);
     try {
+        await genshin.returnMainUi();
+        await keyPress("F2");
+        await sleep(1500);
         // 报告依据两次一致的名片和实际在场行数。仅有 Y 界面的放行不代表入场。
         function observe() {
             const frame = captureGameRegion();
@@ -355,9 +355,15 @@ async function collectHostEvidence() {
         }
         return evidence;
     } catch (error) {
+        if (error.message === "A task was canceled.") throw error;
         log.warn(`无法复核进场名单：${error.message}`);
     } finally {
-        await genshin.returnMainUi();
+        try {
+            await genshin.returnMainUi();
+        } catch (error) {
+            if (error.message === "A task was canceled.") throw error;
+            log.warn(`复核名单后返回主界面失败：${error.message}`);
+        }
     }
 }
 
@@ -388,6 +394,12 @@ async function runGroupPurchasing(runExtra) {
     if (groupNumBer !== 0) log.info(`在队伍中编号为${groupNumBer}`);
     else log.info(`不处于联机模式或识别异常`);
 
+    // 末次申请可能还在加载。进入占位流程时本人已是队员，撤销刚才的超时标记。
+    if (groupNumBer > 1 && crashType === "playerTimeoutEnterWorld" && !Number(forceGroupNumber)) {
+        skipRunning = false;
+        crashType = null;
+        log.info("已识别到队员编号，继续占位");
+    }
     if (forceGroupNumber != 0) {
         groupNumBer = forceGroupNumber;
         log.info(`将自己在队伍中的编号强制指定为${groupNumBer}`);
@@ -1091,8 +1103,15 @@ async function autoEnter(autoEnterSettings) {
         }
     }
 
-    if (!metExpectedCount && new Date() - start >= timeout * 60 * 1000) {
+    // 队员识别到进场后有短暂等待，跨过截止时间不能把已成功的入场再记成超时。
+    if (!success && !metExpectedCount && new Date() - start >= totalTime) {
         if (enterMode === "进入他人世界") {
+            // 最后一次申请后的界面等待可能跨过截止时间，只识别自己的队伍编号。
+            const finalSign = await getPlayerSign();
+            if (finalSign > 1) {
+                log.info(`加入成功，队伍编号 ${finalSign}`);
+                return true;
+            }
             log.warn("队员超时未能进入房主世界");
             notification.error(`队员超时未能进入房主世界`);
             if (!settings.disableStrictMode) {
@@ -1101,11 +1120,19 @@ async function autoEnter(autoEnterSettings) {
                 doRunExtra = false;
             }
         } else {
+            if (!settings.disableStrictMode) {
+                hostEvidence = await collectHostEvidence();
+                // 最后放行后的静默期可能跨过截止时间，只有两次完整复核全员到齐才取消超时。
+                if (hostEvidence?.missingUids?.length === 0 && hostEvidence.enteredUids?.length === maxEnterCount) {
+                    log.info("房主复核确认全员到齐，继续收尾");
+                    notification.send(`已达到预定人数：${maxEnterCount + 1}`);
+                    return true;
+                }
+            }
             log.warn("超时未达到预定人数");
             notification.error(`超时未达到预定人数`);
             if (!settings.disableStrictMode) {
                 skipRunning = true;
-                hostEvidence = await collectHostEvidence();
                 crashType = "waitForExpectedPlayers"; // 情况1：房主超时未等到预期人数
                 doRunExtra = false;
             }
@@ -1188,7 +1215,7 @@ async function autoEnter(autoEnterSettings) {
         return 1 - previous[b.length] / Math.max(a.length, b.length);
     }
 
-    return success;
+    return success || metExpectedCount;
 }
 
 //切换队伍
@@ -2347,7 +2374,12 @@ async function generateCommandFile() {
             "mojiang-command": true
         };
 
+        // 队员正常收尾时可能只有控制命令，也要让桌面端能识别迟到的旧车动作。
+        const rideIdentifier = settings.groupMode === "使用JSON配置文件" && matchInfo?.onlineInfo?.rideIdentifier;
         commands.forEach((cmd, index) => {
+            if (rideIdentifier && (cmd.command === "online" || cmd.command === "start-dragon")) {
+                cmd.params.rideIdentifier = rideIdentifier;
+            }
             if (index === 0) {
                 commandData["command"] = cmd.command;
                 commandData["params"] = cmd.params;
