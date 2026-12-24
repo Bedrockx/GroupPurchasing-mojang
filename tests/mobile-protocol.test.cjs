@@ -237,3 +237,17 @@ test('未携带请求编号的执行回执也按来源桌面过滤', () => {
   view.receive({ type:'mobile-command-result', data:{ ...data, targetConnectionId:'桌面' } });
   assert.deepEqual(view.messages, ['处理完成']);
 });
+
+test('手机调度等待回执时不重复发送，失败或旧版桌面回执后可以继续',()=>{
+    const v=mobile();
+    v.run("scheduleSourceId=selectedConnectionId;selectedScheduleId='任务';schedules=[{id:'任务'}];sendScheduleCommand();sendScheduleCommand()");
+    assert.equal(v.sent.length,1);
+    const {requestId,command}=v.sent[0].data;
+    assert.ok(requestId);
+    v.receive({type:'mobile-command-result',data:{command,requestId,success:false,message:'启动失败'}});
+    v.run('sendScheduleCommand()');
+    assert.equal(v.sent.length,2);
+    v.receive({type:'mobile-command-result',data:{command,targetConnectionId:'桌面',success:true,message:'已启动'}});
+    v.run('sendScheduleCommand()');
+    assert.equal(v.sent.length,3);
+});

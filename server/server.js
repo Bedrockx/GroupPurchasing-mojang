@@ -4922,6 +4922,14 @@ async function handleMobileCommand(message, socket) {
     return;
   }
   
+  // 旧手机发起调度时没有请求编号，保留原回执格式。
+  if (['yjl', 'close-bgi', 'close-game'].includes(command) || (command === 'execute-schedule' && !requestId)) {
+    targetSocket.emit('message', {
+      type: 'mobile-control-command', command, params: { ...params, targetSocketId: socket.id }
+    });
+    return;
+  }
+
   // 执行命令
   switch (command) {
     case 'cancel-screenshot': {
@@ -4958,20 +4966,7 @@ async function handleMobileCommand(message, socket) {
       socket.emit('message', { type: 'mobile-command-result', data: { ...result, command, requestId, targetConnectionId } });
       break;
     }
-    case 'yjl':
-    case 'close-bgi':
-    case 'close-game':
-    case 'execute-schedule': {
-      targetSocket.emit('message', {
-        type: 'mobile-control-command',
-        command: command,
-        params: {
-          ...params,
-          targetSocketId: socket.id // 传递移动端的socketId
-        }
-      });
-      break;
-    }
+    case 'execute-schedule':
     case 'get-schedules':
     case 'get-screenshot':
     case 'get-client-log-files':
@@ -5046,7 +5041,14 @@ function handleMobileCommandExecutionResult(message, socket) {
     return;
   }
 
-  if (requestId && !clearRemoteCommand(targetSocketId, requestId, socket.id)) {
+  // 旧桌面会省略调度请求编号。仅在同一手机与桌面之间有唯一待处理调度时补齐。
+  let resultId = requestId;
+  if (!resultId && command === 'execute-schedule') {
+    const pending = [...remoteCommandTimers.values()].filter(item => item.command === command &&
+      item.mobileSocketId === targetSocketId && item.desktopSocketId === socket.id);
+    if (pending.length === 1) resultId = pending[0].requestId;
+  }
+  if (resultId && !clearRemoteCommand(targetSocketId, resultId, socket.id)) {
     log(`拒绝未绑定的移动端命令回报: socket=${socket.id}, target=${targetSocketId}, request=${requestId}`, LOG_TYPES.WARN);
     return;
   }
@@ -5058,7 +5060,7 @@ function handleMobileCommandExecutionResult(message, socket) {
       executed: Boolean(success),
       targetConnectionId: senderData.connection.connectionId,
       command: command || '',
-      requestId: requestId || '',
+      requestId: resultId || '',
       message: resultMessage || (success ? '目标连接已处理命令' : '目标连接处理命令失败')
     }
   });

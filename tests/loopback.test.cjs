@@ -1075,3 +1075,23 @@ test('真实回环贯通团购声明、四桌面与服务器，按原始 P 位�
     assert.equal(app.get('rideRecords').filter(r=>r.rideId===rideId).length,1);
     assert.ok(pcs.every(pc=>pc.sent.every(m=>!m.dragonName && !m.channel)));
 });
+
+test('手机执行调度兼容新旧桌面，请求按所选连接回传并解除超时',async t=>{
+    const app=await start(t);
+    const desk=await app.login('B'), other=await app.login('B'), phone=await app.login('B',{isMobile:true});
+    for(const mode of ['新版','旧桌面','旧手机']){
+        const requestId=mode==='旧手机'?undefined:randomUUID();
+        const command='execute-schedule';
+        phone.send({type:'mobile-command',data:{command,targetConnectionId:desk.info.connectionId,requestId,params:{scheduleId:'常驻程序'}}});
+        const received=await desk.next('mobile-control-command');
+        assert.equal(received.params.requestId,requestId);
+        const reply={type:'mobile-command-execution-result',command,targetSocketId:phone.id,requestId,success:true};
+        if(requestId) other.send({...reply,success:false});
+        desk.send({...reply,requestId:mode==='旧桌面'?undefined:requestId});
+        const result=(await phone.next('mobile-command-result')).data;
+        assert.equal(result.requestId,requestId||'');
+        assert.equal(result.success,true);
+        assert.equal(result.targetConnectionId,desk.info.connectionId);
+        assert.equal(app.get('remoteCommandTimers.size'),0);
+    }
+});

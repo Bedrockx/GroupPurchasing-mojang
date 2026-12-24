@@ -3055,7 +3055,8 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                     if (!config.filePath) return result(false, '文件路径为空');
                     if (!window.electronAPI?.executeFile) return result(false, '执行文件功能不可用');
                     const success = await window.electronAPI.executeFile(config.filePath);
-                    return result(Boolean(success), success ? '文件执行成功' : '文件执行失败');
+                    const message = /\.exe$/i.test(config.filePath) ? '程序已启动' : '文件执行成功';
+                    return result(Boolean(success), success ? message : '文件执行失败');
                 }
                 return result(false, '未知的动作类型');
             } catch (error) {
@@ -4098,6 +4099,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             const sendResult = resolvedSuccess => sendMessageToServer({
                 type: 'mobile-command-execution-result',
                 targetSocketId: params.targetSocketId,
+                ...(command === 'execute-schedule' && params.requestId ? { requestId: params.requestId } : {}),
                 command: command || '',
                 success: Boolean(resolvedSuccess),
                 resultMessage: resultMessage

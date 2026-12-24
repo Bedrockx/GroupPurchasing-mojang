@@ -1782,3 +1782,31 @@ test('服务器返回的可用房间同步到手动上线与调度，刷新保�
     await update([]);
     for(const select of selects) assert.deepEqual(select.children.map(o=>o.value),['大澡堂']);
 });
+
+test('手机触发常驻程序在 spawn 后即获成功回执，启动失败与脚本退出失败均如实返回',async()=>{
+    const {EventEmitter}=require('node:events');
+    const main=fs.readFileSync(path.join(__dirname,'..','client','main.js'),'utf8');
+    const ipc=main.slice(main.indexOf("ipcMain.handle('execute-file'"),main.indexOf('// 关闭进程',main.indexOf("ipcMain.handle('execute-file'")));
+    for (const ext of ['.exe','.EXE','.cmd','.ps1','启动失败.exe']) {
+        const file=path.resolve('模拟'+ext), child=new EventEmitter(), d=desktop();
+        let execute;
+        child.unref=()=>{};
+        vm.runInNewContext(ipc,{ipcMain:{handle(_name,fn){execute=fn;}},path,key:f=>f,validPath:path.isAbsolute,
+            selectedFiles:new Set([file]),spawn:()=>child});
+        d.api.executeFile=value=>execute(null,value);
+        d.reconnect();
+        d.run('value=>{schedules=[{id:"应用",name:"测试",trigger:{type:"manual"},action:{type:"execute-file",config:{filePath:value}}}]}')(file);
+        const call=d.run("handleMobileControlCommand('execute-schedule',{scheduleId:'应用',targetSocketId:'手机',requestId:'本次'},'本次')");
+        if(ext.startsWith('启动失败')) child.emit('error',Error('模拟启动失败'));
+        else child.emit('spawn');
+        await new Promise(setImmediate);
+        const script=['.cmd','.ps1'].includes(ext);
+        assert.equal(d.sent.length,script?0:1);
+        child.emit('exit',1);
+        await call;
+        assert.equal(d.sent.length,1);
+        assert.equal(d.sent[0].success,ext==='.exe'||ext==='.EXE');
+        assert.equal(d.sent[0].requestId,'本次');
+        if(d.sent[0].success) assert.match(d.sent[0].resultMessage,/已启动/);
+    }
+});

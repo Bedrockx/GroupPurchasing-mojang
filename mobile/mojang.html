@@ -2683,6 +2683,8 @@ ToiBp8QjHuU3ekE6NQY89tw8N2PGUU8WOs3S2Q3dcWZ8u8MzEBaquNdxHkuDrnU08UnzdmNL86CBEDc+
                         if (id === scheduleRequestId) {
                             clearSchedules();
                             showCmdMessage('调度列表请求超时，请重新打开调度面板');
+                        } else if (request.command === 'execute-schedule') {
+                            showCmdMessage('调度请求超时，请检查执行结果');
                         } else if (request.command === 'list-executables') {
                             document.getElementById('remote-executable-summary').textContent = '请求超时';
                             document.getElementById('remote-program-status').textContent = '程序列表获取超时';
@@ -3682,6 +3684,12 @@ ToiBp8QjHuU3ekE6NQY89tw8N2PGUU8WOs3S2Q3dcWZ8u8MzEBaquNdxHkuDrnU08UnzdmNL86CBEDc+
                 // 切换连接或退出登录会清空请求，旧连接的迟到结果不能刷新新页面。
                 if (result.targetConnectionId && result.targetConnectionId !== selectedConnectionId) return;
                 if (result.requestId && !remoteRequests.has(result.requestId)) return;
+                if (!result.requestId && result.command === 'execute-schedule') {
+                    // 旧服务端可能只返回命令名和目标连接。
+                    for (const [id, item] of remoteRequests) {
+                        if (item.command === result.command && item.targetConnectionId === selectedConnectionId) remoteRequests.delete(id);
+                    }
+                }
                 if (result.requestId && result.requestId === activeScreenshotId) {
                     if (!result.success) stopScreenshotRefresh(result.message || '截图获取失败，请手动重试');
                     return;
@@ -4109,16 +4117,14 @@ ToiBp8QjHuU3ekE6NQY89tw8N2PGUU8WOs3S2Q3dcWZ8u8MzEBaquNdxHkuDrnU08UnzdmNL86CBEDc+
                 return;
             }
 
-            socket.emit('message', {
-                type: 'mobile-command',
-                data: {
-                    targetConnectionId: selectedConnectionId,
-                    command: 'execute-schedule',
-                    params: {
-                        scheduleId: selectedScheduleId
-                    }
-                }
-            });
+            if ([...remoteRequests.values()].some(item => item.command === 'execute-schedule' &&
+                item.targetConnectionId === selectedConnectionId)) {
+                showCmdMessage('正在等待调度执行结果', 'info');
+                return;
+            }
+            if (remoteRequest('execute-schedule', { scheduleId: selectedScheduleId })) {
+                showCmdMessage('已发送调度请求', 'info');
+            }
         }
 
         function switchMobileFeature(feature, button) {

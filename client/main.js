@@ -613,7 +613,9 @@ ipcMain.handle('execute-file', (_event, file) => {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { detached: true, stdio: 'ignore', windowsHide: true });
     child.once('error', reject);
-    child.once('exit', code => resolve(code === 0));
+    // 应用程序以进程启动为准，脚本仍需根据退出码判断执行结果。
+    if (ext === '.exe') child.once('spawn', () => resolve(true));
+    else child.once('exit', code => resolve(code === 0));
     child.unref();
   });
 });
