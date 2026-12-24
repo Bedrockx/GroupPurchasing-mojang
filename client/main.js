@@ -165,8 +165,6 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
-    minWidth: 960,
-    minHeight: 600,
     webPreferences: {
       preload: path.join(app.getAppPath(), 'preload.js'),
       nodeIntegration: false,
@@ -268,7 +266,7 @@ function desktopFile(file, writing) {
   if (typeof file !== 'string' || !file) throw new Error('文件路径无效');
   const absolute = path.resolve(file);
   if (key(absolute) === key(configPath) || selectedFiles.has(key(absolute)) || isScriptCommand(absolute, desktopConfig.bgiFolder)) return absolute;
-  const template = /^(?:modelUser|modelUserLcb)[\\/](OneDragon|ScriptGroup)[\\/]([^\\/:]+\.json)$/i.exec(file);
+  const template = /^modelUser[\\/](OneDragon|ScriptGroup)[\\/]([^\\/:]+\.json)$/i.exec(file);
   if (template && !writing) {
     const roots = [clientFolder, app.getAppPath()];
     return roots.map(root => path.join(root, file)).find(p => fs.existsSync(p)) || path.join(clientFolder, file);
@@ -423,8 +421,45 @@ ipcMain.handle('write-file', (_event, { filePath, content }) => {
     validateDesktopConfig(next);
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, content, 'utf8');
-  if (next) desktopConfig = next;
+  const preset = validPath(desktopConfig.bgiFolder) &&
+    /^(OneDragon|ScriptGroup)[\\/][^\\/:]+\.json$/i.test(path.relative(path.join(desktopConfig.bgiFolder, 'User'), file));
+  if (next || preset) {
+    // 同目录写完再替换，磁盘写满或目标被占用时保留旧配置和模板。
+    const temporary = file + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
+    const fd = fs.openSync(temporary, 'wx', 0o600);
+    try {
+      try {
+        fs.writeFileSync(fd, content, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(temporary, file);
+    } catch (error) {
+      try { fs.unlinkSync(temporary); } catch (_) {}
+      throw error;
+    }
+  } else {
+    fs.writeFileSync(file, content, 'utf8');
+  }
+  if (next) {
+    desktopConfig = next;
+    // 当前会话也要记住已验证的预设路径。切换主目录后，原调度仍指向填充时的目录。
+    for (const schedule of next.schedules || []) {
+      const folder = schedule.action?.config?.jsFolder;
+      if (isDefaultGroup(folder, next.bgiFolder)) selectedFolders.add(key(folder));
+      for (const file of [schedule.trigger?.config?.filePath, schedule.action?.config?.filePath]) {
+        if (validPath(file) && isScriptCommand(file, next.bgiFolder)) selectedFiles.add(key(file));
+      }
+    }
+  }
+  return true;
+});
+
+ipcMain.handle('consume-keyword', (_event, { file, content, keyword }) => {
+  if (typeof content !== 'string' || !keyword || typeof keyword !== 'string' || !content.includes(keyword)) return false;
+  const target = desktopFile(file, true);
+  if (!selectedFiles.has(key(target)) || fs.readFileSync(target, 'utf8') !== content) return false;
+  fs.writeFileSync(target, content.replace(keyword, ''), 'utf8');
   return true;
 });
 
@@ -676,39 +711,5 @@ ipcMain.handle('install-update', async (event, { id, kind, folder }) => {
       }
       await fs.promises.rmdir(temp).catch(() => {});
     }
-  }
-});
-
-// 获取客户端代码哈希（使用key混入，防篡改校验）
-// 哈希对象为 app.asar 文件本身，与服务端存储的 asar 一致
-ipcMain.handle('get-client-code-hash', (_event, { key } = {}) => {
-  try {
-    const crypto = require('crypto');
-    
-    // 读取源码文件（dev 模式直接读源码，打包后 Electron 透明支持从 asar 中读取）
-    const appPath = app.getAppPath();
-    const files = ['index.html', 'main.js', 'preload.js'];
-    let combinedContent = '';
-    for (const file of files) {
-      try {
-        combinedContent += fs.readFileSync(path.join(appPath, file), 'utf8');
-      } catch (e2) {
-        console.error(`读取代码文件失败: ${file}`, e2.message);
-      }
-    }
-    
-    if (!combinedContent) {
-      throw new Error('无法读取客户端代码文件');
-    }
-    
-    // SHA256(源码文本 + key)，key 由服务端下发的随机密钥，防止伪造
-    const hash = crypto.createHash('sha256').update(Buffer.concat([
-      Buffer.from(combinedContent, 'utf8'),
-      Buffer.from(key || '')
-    ])).digest('hex');
-    return hash;
-  } catch (error) {
-    console.error('计算客户端代码哈希失败:', error);
-    throw error;
   }
 });

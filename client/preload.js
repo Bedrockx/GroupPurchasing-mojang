@@ -30,6 +30,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   writeLog: (level, message) => ipcRenderer.invoke('write-log', { level, message }),
   readFile: (file, callback) => ipcRenderer.invoke('read-file', file).then(data => callback(null, data), error => callback(error.message)),
   getFileContent: file => ipcRenderer.invoke('read-file', file),
+  consumeKeyword: (file, content, keyword) => ipcRenderer.invoke('consume-keyword', { file, content, keyword }),
   readCommand: file => ipcRenderer.invoke('read-command', file),
   consumeCommand: (file, id) => ipcRenderer.invoke('consume-command', { file, id }),
   writeFile: (filePath, content, callback) => ipcRenderer.invoke('write-file', { filePath, content })
@@ -39,7 +40,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   listImageMetadata: dir => ipcRenderer.invoke('list-image-metadata', dir),
   saveImageFile: (filePath, base64) => ipcRenderer.invoke('save-image-file', { filePath, base64 }),
   executeFile: file => ipcRenderer.invoke('execute-file', file),
-  getCodeHash: key => ipcRenderer.invoke('get-client-code-hash', { key }),
   installUpdate: request => ipcRenderer.invoke('install-update', request),
   cancelUpdate: id => ipcRenderer.invoke('cancel-update', id),
   onUpdateProgress: handler => {
