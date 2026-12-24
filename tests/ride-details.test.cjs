@@ -58,17 +58,32 @@ for (const file of ['client/index.html', 'mobile/mojang.html']) {
         const [card, ordinary] = render(file, [record, { ...record, rideId: '测试-2', status: 'completed', crashReports: [], crashVerdict: null }]);
         assert.match(card, /<details[\s\S]*<summary[^>]*>炸车详情/);
         assert.match(card, /测试-1/);
-        assert.match(card, /最终过错方[^<]*2号[^<]*&lt;乙&gt;[^<]*4号[^<]*丁/);
+        assert.match(card, /最终过错方[^<]*2号 <span class="user-text">&lt;乙&gt;<\/span>[^<]*4号 <span class="user-text">丁<\/span>/);
+    assert.ok(card.indexOf('class="ride-actions"') < card.indexOf('class="ride-team"'));
         assert.match(card, /归责依据[^<]*房主确认的缺席席位/);
         assert.match(card, /2、3.*共用账号/);
         assert.match(card, /我的席位：2 号判责，3 号未判责.*同账号结算/);
         assert.match(card, /等待预期人数超时/);
-        assert.match(card, /报告人[^<]*3号[^<]*丙/);
+        assert.match(card, /报告人[^<]*3号 <span class="user-text">丙<\/span>/);
         assert.match(card, /超时未能进入房主世界/);
         assert.match(card, /已进入[^<]*3号/);
         assert.match(card, /未进入[^<]*2号/);
         assert.doesNotMatch(card, /10000000[1-4]|<乙>/);
         assert.doesNotMatch(ordinary, /炸车详情/);
+    });
+
+    test(file + ' 姓名与数字分开排版时，车次、未知原因、旧版姓名和说明仍以纯文本展示', () => {
+        const [card] = render(file, [{
+            ...record, rideId: '<车次>', roomName: '<房间>', crashReports: [{
+                reporter: { username: '<姓名2>' }, crashType: '<原因>', enteredPlayers: ['<队员>'],
+                notEnteredPlayers: ['<缺席>'], description: '<说明>'
+            }]
+        }]);
+        assert.match(card, /报告人：<span class="user-text">&lt;姓名2&gt;<\/span>/);
+        for (const value of ['车次', '房间', '姓名2', '原因', '队员', '缺席', '说明']) {
+            assert.ok(card.includes('&lt;' + value + '&gt;'));
+            assert.ok(!card.includes('<' + value + '>'));
+        }
     });
 
     test(file + ' 收证、无结论和历史报告分别展示，不能从自报或旧名单推断责任', () => {

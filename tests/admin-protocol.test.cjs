@@ -608,7 +608,10 @@ function renderCrashRide(record) {
     socket.receiveMessage({ type: 'ride-records', data: [record] });
     const records = browser.element('ride-records-container').children;
     assert.equal(records.length, 1);
-    return records[0].innerHTML;
+    const html = records[0].innerHTML;
+    assert.match(html, /<span class="user-text">测试房间<\/span> · 发车记录/);
+    // 只移除纯文本姓名的字体标签，保留其他标记及转义内容供下面的协议断言核对。
+    return html.replace(/<span class="user-text">([^<]*)<\/span>/g, '$1');
 }
 
 test('管理端按本车 UID 还原炸车人员，直接显示服务端保存的过错方及依据', () => {

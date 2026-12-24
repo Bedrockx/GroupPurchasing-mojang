@@ -30,3 +30,21 @@ node .\packaging\pack.cjs
 ## 打包中断后恢复
 
 如果再次打包提示 `.publish-lock` 已存在，先确认没有其他进程正在为同一仓库打包，再检查 `packaging/out/upload/` 和 `packaging/out/.work-*/previous/`。若 `upload/` 缺失，将确认完整的上一批 `previous/` 目录恢复为 `upload/`。有多份备份时，核对两个 ZIP 属于同一批次后再选择。确认上传目录状态后，移除残留的 `packaging/out/.publish-lock`，重新运行打包命令。
+
+## 三端内嵌字体
+
+客户端、移动端和管理端各自内嵌 85W 的 WOFF2 子集，单独复制 HTML 即可保留字体。固定中文和数字使用子集，昵称、目录、自由输入和日志沿用常规或等宽字体。运行和打包均不需要原始字库或 Python。
+
+修改固定文案后，可用 Python 和 fontTools 校验覆盖范围。重新生成时需自行提供有相应使用权限的原始字体，核对嵌入及再分发许可。仓库不包含完整字库，生成工具保留字体内部版权信息。
+
+```powershell
+python .\packaging\embed-font.py --check
+python .\packaging\embed-font.py --font "原始字体.ttf"
+```
+
+## 发布前回归
+
+在仓库根目录按上文安装开发依赖后，使用 Node.js 24 运行 `node --test tests/*.test.cjs`。Express 只用于本地回环测试的服务端，不随桌面客户端分发。默认测试使用临时目录和模拟账号，不需要生产环境或历史日志。
+
+- 设置 `$env:MOJANG_REAL_CLOCK='1'` 后运行测试，可按实际时长验证炸车归责、取消重排及上线冷却。
+- 设置 `$env:MOJANG_LOG_REPLAY='1'` 后运行测试，可额外核对 `other/` 下 2026 年 12 月 21 至 24 日的四份本机日志。只有本地备齐文件时才启用，日志不随仓库分发。

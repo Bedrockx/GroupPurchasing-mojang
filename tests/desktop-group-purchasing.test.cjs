@@ -22,7 +22,16 @@ function desktop(storage = new Map(), owner = '甲') {
     const context = vm.createContext({
         window: { addEventListener() {}, electronAPI: api },
         document: { createElement() {
-            return { children: [], append(...items) { this.children.push(...items); } };
+            return {
+                children: [], innerHTML: '',
+                append(...items) { this.children.push(...items); },
+                set textContent(value) {
+                    this.innerHTML = String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+                },
+                get textContent() {
+                    return this.innerHTML.replace(/<[^>]*>/g, '').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+                }
+            };
         }, getElementById(id) {
             if (!elements.has(id)) elements.set(id, { classList: { contains: () => false, toggle() {} }, setAttribute() {}, style: {}, textContent: '',
                 children: [], appendChild(node) { this.children.push(node); },
@@ -609,6 +618,7 @@ test('空排队列表可见冷却任务，点击取消后到期不会重试，�
     const list = d.run("document.getElementById('online-list')");
     assert.equal(list.children.length, 1);
     const [label, action] = list.children[0].children;
+    assert.match(label.innerHTML, /<span class="user-text">测试<\/span> \(UID: 100\*\*\*123\).*<span class="user-text">房间<\/span>/);
     assert.match(label.textContent, /冷却中.*重试一次/);
     assert.doesNotMatch(label.textContent, /100000123/);
     assert.equal(action.textContent, '取消自动上线');
