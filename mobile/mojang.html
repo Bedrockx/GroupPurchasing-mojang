@@ -4254,6 +4254,7 @@ ToiBp8QjHuU3ekE6NQY89tw8N2PGUU8WOs3S2Q3dcWZ8u8MzEBaquNdxHkuDrnU08UnzdmNL86CBEDc+
             rememberVisibleLists?.();
             pointView = view;
             const history = view === 'history';
+            if (!history) document.getElementById('new-points').hidden = true;
             document.getElementById('mobile-points-ranking-container').classList.toggle('hidden', history);
             document.getElementById('my-point-history').classList.toggle('hidden', !history);
             document.getElementById('point-ranking-tab').setAttribute('aria-pressed', String(!history));

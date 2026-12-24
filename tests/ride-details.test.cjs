@@ -164,7 +164,11 @@ for (const file of ['client/index.html', 'mobile/mojang.html']) {
         assert.equal(controls.get('new-points').hidden, false);
         assert.equal(sent.length, 2);
         assert.equal(rows.children.length, 2);
-        run("loadPointHistory()");
+        run("switchPointView('ranking')");
+        assert.equal(controls.get('new-points').hidden, true);
+        assert.equal(sent.at(-1).type, 'get-points-ranking');
+        run("switchPointView('history')");
+        assert.equal(sent.at(-1).type, 'get-my-point-history');
         ctx.handlePointHistory({ ...first, points: 25, pointSequence: 1 });
         assert.equal(controls.get('new-points').hidden, true);
         assert.equal(rows.children.length, 1);
