@@ -875,6 +875,14 @@ const placeholderRides = new Map();
 const PLACEHOLDER_MS = 90 * 60 * 1000;
 
 function rememberPlaceholderRide(rideId, ride) {
+  // 进场可能晚于五分钟冷却。后车已启动时，旧车不能再凭迟到的登记接管这个 UID 或桌面。
+  for (const state of placeholderRides.values()) {
+    for (const seat of state.seats) {
+      if (ride.riders.some(rider => rider.uid === seat.uid || rider.socketId === seat.socketId)) {
+        seat.superseded = true;
+      }
+    }
+  }
   if (!ride.placeholderKeys?.has(ride.host.uid) || ride.placeholderKeys.size < 2) return;
   const seats = ride.riders.map(({ uid, accountId, socketId }) => ({
     uid, accountId, socketId, key: ride.placeholderKeys.get(uid), player: 0, until: 0
@@ -887,17 +895,36 @@ function rememberPlaceholderRide(rideId, ride) {
   }, 2 * 60 * 60 * 1000);
 }
 
-function activePlaceholders() {
+function activePlaceholders(uids, except) {
   const busy = new Set();
-  for (const { seats, released } of placeholderRides.values()) {
+  const now = Date.now();
+  for (const state of placeholderRides.values()) {
+    if (state === except) continue;
+    const { seats, released } = state;
     for (const seat of seats) {
-      if (seat.until > Date.now()) {
-        busy.add(seat.socketId);
-        if (!released.has(seat.player)) busy.add(seats[0].socketId);
+      if (seat.until <= now) continue;
+      busy.add(seat.socketId);
+      uids?.add(seat.uid);
+      if (!released.has(seat.player)) {
+        busy.add(seats[0].socketId);
+        uids?.add(seats[0].uid);
       }
     }
   }
   return busy;
+}
+
+function placeholderSeatInUse(state, seat, socketId) {
+  if (seat.superseded) return true;
+  const matches = other => other.uid === seat.uid || other.socketId === socketId;
+  for (const ride of RideManager.activeRides.values()) {
+    if (ride.riders.some(matches)) return true;
+  }
+  for (const recovery of RideManager.launchRecoveries.values()) {
+    if (matches(recovery.seat)) return true;
+  }
+  const uids = new Set();
+  return activePlaceholders(uids, state).has(socketId) || uids.has(seat.uid);
 }
 
 function handlePlaceholder(socket, message) {
@@ -935,8 +962,11 @@ function handlePlaceholder(socket, message) {
   }
 
   // 只有确有队员交接时，才让房主保留负责发送离场通知的 BGI。
+  function hostGuardDeadline() {
+    return Math.max(0, ...state.seats.map(s => state.released.has(s.player) ? 0 : s.until));
+  }
   function refreshHostGuard() {
-    const deadline = Math.max(0, ...state.seats.map(s => state.released.has(s.player) ? 0 : s.until));
+    const deadline = hostGuardDeadline();
     io.sockets.sockets.get(host.socketId)?.emit('message', {
       type: 'placeholder-guard', rideId, uid: host.uid, player: 1, remainingMs: Math.max(0, deadline - Date.now())
     });
@@ -963,6 +993,8 @@ function handlePlaceholder(socket, message) {
       return reply(false, { retry: true });
     }
     if (!seat.player) {
+      if (placeholderSeatInUse(state, seat, socket.id) ||
+          (!isHost && !state.released.has(player) && placeholderSeatInUse(state, host, host.socketId))) return reply(false);
       if (!isHost) {
         const remaining = message.remainingMs;
         if (!Number.isFinite(remaining) || remaining <= 0 || remaining > PLACEHOLDER_MS) return reply(false);
@@ -986,6 +1018,7 @@ function handlePlaceholder(socket, message) {
       !Array.isArray(message.released) || message.released.length > 3 ||
       message.released.some(p => !Number.isInteger(p) || p < 2 || p > state.seats.length)) return reply(false);
   seat.socketId = socket.id;
+  const hostWasBusy = hostGuardDeadline() > Date.now();
   // 进场顺序不一定等于发车顺序。按最初识别的 P 位转发，已踢出的成员不会因递补再次收到新通知。
   for (let p = 2; p <= state.seats.length; p++) {
     if (state.released.has(p) || (!message.released.includes(p) && message.all !== true)) continue;
@@ -995,6 +1028,12 @@ function handlePlaceholder(socket, message) {
     log(`房主已确认原 ${p}P 离场，${result}`, LOG_TYPES.RIDE, context);
   }
   refreshHostGuard();
+  // 队员可能离线，不能依赖他的结束回执唤醒房主所在的其他队列。
+  if (hostWasBusy && hostGuardDeadline() <= Date.now()) {
+    for (const [name, room] of roomUsers) {
+      if (room.users.some(item => item.socketId === host.socketId || item.uid === host.uid)) scheduleRideCheck(name);
+    }
+  }
   reply(true, { released: [...state.released.keys()], all: message.all === true });
 }
 
@@ -4524,14 +4563,16 @@ async function checkAndHandleRideInternal(roomName) {
   RideManager.roomLocks.set(roomName, true);
   try {
     // 一个桌面连接同一时间只能为一个 BetterGI 进程准备一席，同账号的其他连接不受影响。
-    const busy = activePlaceholders();
+    const occupiedUids = new Set();
+    const busy = activePlaceholders(occupiedUids);
     for (const id of RideManager.protectedSockets.keys()) busy.add(id);
     for (const recovery of RideManager.launchRecoveries.values()) busy.add(recovery.seat.socketId);
     for (const ride of RideManager.activeRides.values()) {
       for (const rider of ride.riders) busy.add(rider.socketId);
     }
     const onlineUsers = room.users.filter(item => !item.disconnected && userAccounts[item.accountId] &&
-      !userAccounts[item.accountId].isFrozen && io.sockets.sockets.has(item.socketId) && !busy.has(item.socketId));
+      !userAccounts[item.accountId].isFrozen && io.sockets.sockets.has(item.socketId) &&
+      !busy.has(item.socketId) && !occupiedUids.has(item.uid));
     function selectMembers(host, candidates) {
       if (roomInfo.count === 1) return [];
       const connections = new Set([host.socketId]);

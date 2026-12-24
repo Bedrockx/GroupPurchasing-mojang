@@ -1532,3 +1532,78 @@ test('单车详情以待补写账本为准，损坏或缺失的历史文件不�
     assert.equal(result.data,undefined);
   }
 });
+
+function enqueueAfterCooldown(app, seat, name = '候补') {
+  app.clock.now += 300001;
+  const manager = app.get('RideManager');
+  for (const { socketId } of seats) manager.clearProtection(socketId);
+  manager.cleanExpiredCooldowns();
+  const room = { name, count: 1, mode: 'random', users: [{ ...seat, notHost: false }] };
+  app.get('rooms').push(room);
+  app.get('userAccounts')[seat.accountId].rooms.push(name);
+  app.get('roomUsers').set(name, room);
+  app.get('roomRideCheckTimers').delete(name);
+  return room;
+}
+
+test('占位后同一 UID 在其他桌面的已有候补不能重复发车，结束后保留原排队位置', async t => {
+  const app = await startPlaceholderRide(t);
+  await app.enter('A', 1);
+  const room = enqueueAfterCooldown(app, { ...seats[1], socketId: 'C' });
+  await app.enter('B', 2);
+  assert.equal(app.ack().accepted, true);
+  const check = app.get('checkAndHandleRideInternal');
+  await check(room.name);
+  assert.equal(room.users.length, 1);
+  assert.equal(app.get('RideManager.activeRides.size'), 0);
+  await app.release([2], true);
+  await check(room.name);
+  assert.equal(room.users.length, 1);
+  await app.enter('B', 2, { type: 'placeholder-finished', success: true });
+  assert.ok(app.get('roomRideCheckTimers').has(room.name));
+  await check(room.name);
+  assert.equal(app.get('RideManager.activeRides.size'), 1);
+  assert.equal(room.users.length, 0);
+});
+
+test('队员断线后房主最后一次释放即唤醒自己的候补队列，无需等待队员回执', async t => {
+  const app = await startPlaceholderRide(t);
+  await app.enter('A', 1);
+  await app.enter('B', 2);
+  await app.enter('D', 3);
+  const room = enqueueAfterCooldown(app, { ...seats[0], uid: '另一UID' });
+  const timers = app.get('roomRideCheckTimers');
+  await app.get('checkAndHandleRideInternal')(room.name);
+  assert.equal(room.users.length, 1);
+  app.get('io.sockets.sockets').delete('D');
+  await app.release([2]);
+  assert.equal(timers.has(room.name), false);
+  await app.release([2], true);
+  assert.ok(timers.has(room.name));
+  const timer = timers.get(room.name);
+  await app.release([2], true);
+  assert.equal(timers.get(room.name), timer);
+  await app.get('checkAndHandleRideInternal')(room.name);
+  assert.equal(app.get('RideManager.activeRides.size'), 1);
+});
+
+for (const newer of ['同 UID 异桌面', '原桌面新 UID', '房主已换车']) {
+  test('后车准备中及成功后不接受旧车迟到的交接登记：' + newer, async t => {
+    const app = await startPlaceholderRide(t);
+    await app.enter('A', 1);
+    const candidate = newer === '房主已换车' ? { ...seats[0], uid: '另一UID' } :
+      newer === '原桌面新 UID' ? { ...seats[1], uid: '另一UID' } : { ...seats[1], socketId: 'C' };
+    const room = enqueueAfterCooldown(app, candidate);
+    await app.get('checkAndHandleRideInternal')(room.name);
+    const manager = app.get('RideManager');
+    const [nextId] = manager.activeRides.keys();
+    assert.ok(nextId);
+    await app.enter('B', 2);
+    assert.equal(app.ack().accepted, false);
+    await app.send(candidate.socketId, { type: 'ride-ready', uid: candidate.uid, rideId: nextId, ready: true });
+    assert.equal(manager.activeRides.size, 0);
+    await app.enter('B', 2);
+    assert.equal(app.ack().accepted, false);
+    assert.equal(app.get('activePlaceholders().size'), 0);
+  });
+}
