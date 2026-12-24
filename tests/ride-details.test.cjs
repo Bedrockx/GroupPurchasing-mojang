@@ -1,0 +1,162 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+// 两个页面均独立发布，直接执行各自的收包、筛选和渲染代码。
+function render(file, records, status) {
+    return page(file, records, status).cards;
+}
+
+function page(file, records, status = 'all') {
+    const mobile = file.startsWith('mobile');
+    const html = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+    const cards = [];
+    const select = { value: 'all', appendChild() {} };
+    const controls = new Map();
+    const document = {
+        getElementById(id) {
+            if (id.endsWith('ride-filter-status')) return { value: status };
+            if (id.endsWith('ride-filter-room')) return select;
+            if (id.endsWith('ride-records-container')) return { appendChild: el => cards.push(el.innerHTML) };
+            if (!controls.has(id)) controls.set(id, {
+                classList: { toggle() {} }, setAttribute() {}, children: [], markup: '',
+                set innerHTML(value) { this.children = []; this.markup = value; },
+                insertAdjacentHTML(_where, value) { this.children.push(value); this.markup += value; }
+            });
+            return controls.get(id);
+        },
+        createElement() {
+            return { style: {}, dataset: {}, set textContent(value) {
+                this.innerHTML = String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+            }};
+        }
+    };
+    const ctx = vm.createContext({ document, window: { addEventListener() {}, electronAPI: { onUpdateProgress() {} } },
+        records, setInterval() {}, setTimeout() {} });
+    vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], ctx);
+    vm.runInContext((mobile ? "loggedInAccountId = 'B';" : "accountId = 'B'; addLog = () => {};") +
+        'handleMyRideRecords({data:records});', ctx);
+    return { cards, controls, ctx };
+}
+
+const record = {
+    rideId: '测试-1', roomName: '房间', createdAt: Date.now(), status: 'crashed',
+    riders: ['甲', '<乙>', '丙', '丁'].map((username, i) => ({
+        username, uid: 100000001 + i, accountId: ['A', 'B', 'B', 'D'][i]
+    })),
+    crashReports: [
+        { uid: '100000001', crashType: 'waitForExpectedPlayers', enteredUids: [100000003], missingUids: ['100000002', '100000004'] },
+        { uid: 100000003, crashType: 'playerTimeoutEnterWorld' }
+    ],
+    crashVerdict: { status: 'attributed', atFaultUids: [100000002, '100000004'], reason: 'verified-missing' }
+};
+
+for (const file of ['client/index.html', 'mobile/mojang.html']) {
+    test(file + ' 展开单车可区分报告与最终责任，按席位显示共用账号和脱敏 UID', () => {
+        const [card, ordinary] = render(file, [record, { ...record, rideId: '测试-2', status: 'completed', crashReports: [], crashVerdict: null }]);
+        assert.match(card, /<details[\s\S]*<summary[^>]*>炸车详情/);
+        assert.match(card, /测试-1/);
+        assert.match(card, /最终过错方[^<]*2号[^<]*&lt;乙&gt;[^<]*4号[^<]*丁/);
+        assert.match(card, /归责依据[^<]*房主确认的缺席席位/);
+        assert.match(card, /2、3.*共用账号/);
+        assert.match(card, /我的席位：2 号判责，3 号未判责.*同账号结算/);
+        assert.match(card, /等待预期人数超时/);
+        assert.match(card, /报告人[^<]*3号[^<]*丙/);
+        assert.match(card, /超时未能进入房主世界/);
+        assert.match(card, /已进入[^<]*3号/);
+        assert.match(card, /未进入[^<]*2号/);
+        assert.doesNotMatch(card, /10000000[1-4]|<乙>/);
+        assert.doesNotMatch(ordinary, /炸车详情/);
+    });
+
+    test(file + ' 收证、无结论和历史报告分别展示，不能从自报或旧名单推断责任', () => {
+        const pending = { ...record, status: 'completed', crashVerdict: null, pendingCrashReports: record.crashReports, crashReports: [] };
+        const historic = { ...record, crashVerdict: null, crashReports: [{
+            reporter: { username: '<旧名>', uid: 100000002 }, crashType: 'hostDisconnected',
+            enteredPlayers: ['丙'], notEnteredPlayers: ['<丁>'], description: '<旧描述>'
+        }] };
+        const unresolved = { ...record, crashVerdict: { status: 'unresolved', atFaultUids: [] } };
+        const [a, b, c] = render(file, [pending, historic, unresolved]);
+        assert.match(a, /等待服务端归责/);
+        assert.match(a, /超时未能进入房主世界/);
+        assert.match(b, /历史记录未保存归责结论/);
+        assert.match(b, /房主断开连接/);
+        assert.match(b, /&lt;丁&gt;/);
+        assert.match(b, /&lt;旧描述&gt;/);
+        assert.match(c, /证据不足/);
+        assert.doesNotMatch(a + b + c, /最终过错方|<旧|<丁>/);
+        assert.equal(render(file, [pending, historic, unresolved], 'collecting').length, 1);
+    });
+}
+
+for (const file of ['client/index.html', 'mobile/mojang.html']) {
+    test(file + ' 单车只统计本车，收证期间明确待归责，旧记录无明细不显示假零分', () => {
+        const at = Date.now();
+        const myPointChanges = [
+            { at, kind: 'ride', before: 20, after: 23, base: 2, bonus: 1 },
+            { at, kind: 'refund', before: 28, after: 26 },
+            { at, kind: 'penalty', before: 26, after: 20 }
+        ];
+        const [all, pending, partial, old, cancelled] = render(file, [
+            { ...record, myPointChanges },
+            { ...record, status: 'completed', pendingCrashReports: record.crashReports, myPointChanges: myPointChanges.slice(0, 1) },
+            { ...record, myPointChanges: myPointChanges.slice(1) }, record, { ...record, status: 'cancelled' }
+        ]);
+        assert.match(all, /本车净变动 -5 分/);
+        assert.match(all, /基础 \+2，首程奖励 \+1/);
+        assert.match(all, /撤回基础加分/);
+        assert.match(all, /首程奖励保留/);
+        const [host] = render(file, [{ ...record, myPointChanges: [{ at, kind: 'refund', before: 20, after: 23 }] }]);
+        assert.match(host, /返还基础扣分/);
+        assert.doesNotMatch(host, /撤回基础加分/);
+        assert.match(all, /过错方扣分/);
+        assert.match(all, /28 → 26/);
+        assert.match(pending, /本车净变动 \+3 分 · 待归责/);
+        assert.match(partial, /缺发车明细/);
+        assert.match(old, /未记录本车积分明细/);
+        assert.doesNotMatch(old + partial, /本车净变动/);
+        assert.match(cancelled, /未结算发车积分/);
+    });
+
+    test(file + ' 个人积分分页、迟到回执和退出后的隔离', () => {
+        const { controls, ctx } = page(file, []);
+        const run = code => vm.runInContext(code, ctx);
+        const sent = [];
+        ctx.sent = sent;
+        run("isLoggedIn = true; socket = {connected:true, emit: (event, msg) => sent.push(msg)}; switchPointView('history')");
+        assert.equal(sent[0].type, 'get-my-point-history');
+        const entry = { at: Date.now(), kind: 'ride', base: 1, bonus: 1, before: 20, after: 22, rideId: '<测试车>' };
+        const first = { accountId: 'B', before: null, nextBefore: 2, points: 22, data: [entry] };
+        ctx.handlePointHistory(first);
+        const rows = controls.get('my-point-rows');
+        assert.match(rows.markup, /20 → 22/);
+        assert.match(rows.markup, /&lt;测试车&gt;/);
+        assert.equal(controls.get('more-points').hidden, false);
+        run('loadPointHistory(nextPointBefore)');
+        assert.equal(sent[1].before, 2);
+        ctx.handlePointHistory({ ...first, accountId: 'A', before: 2 });
+        ctx.handlePointHistory(first);
+        assert.equal(rows.children.length, 1);
+        ctx.handlePointHistory({ ...first, before: 2, nextBefore: null, data: [{ ...entry, kind: 'admin' }] });
+        assert.equal(rows.children.length, 2);
+        assert.match(rows.markup, /管理员调分/);
+        assert.equal(controls.get('more-points').hidden, true);
+        run("onBackgroundPoints({points:22, pointSequence:0})");
+        assert.equal(controls.get('new-points').hidden, true);
+        run("onBackgroundPoints({points:25, pointSequence:1})");
+        assert.equal(controls.get('new-points').hidden, false);
+        assert.equal(sent.length, 2);
+        assert.equal(rows.children.length, 2);
+        run("loadPointHistory()");
+        ctx.handlePointHistory({ ...first, points: 25, pointSequence: 1 });
+        assert.equal(controls.get('new-points').hidden, true);
+        assert.equal(rows.children.length, 1);
+        run('isLoggedIn = false; socket = null; clearPersonalRecords()');
+        ctx.handlePointHistory(first);
+        assert.equal(rows.textContent, '');
+        assert.equal(controls.get('my-point-balance').textContent, '');
+        assert.equal(run('pointView'), 'ranking');
+    });
+}

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>莫酱移动端</title>
@@ -12,8 +12,10 @@
         * {
             box-sizing: border-box;
         }
+        /* 同比例共用一张逻辑画布。竖屏以高度为基准，极窄时由短边接管，横屏平滑过渡并留出扩展列。 */
         :root {
-            font-size: 16px;
+            font-size: min(4vw, clamp(calc(100vh / 60), calc((100vw + 100vh) / 130), 2vh));
+            font-size: min(4vw, clamp(calc(100svh / 60), calc((100vw + 100svh) / 130), 2svh));
         }
         body {
             font-family: Arial, sans-serif;
@@ -27,13 +29,13 @@
         }
         .login-container {
             width: 90%;
-            max-width: 500px;
-            min-height: 300px;
-            margin: 50px auto;
+            max-width: 31.25rem;
+            min-height: 18.75rem;
+            margin: 3.125rem auto;
             background-color: white;
-            padding: 40px;
-            border-radius: 8px;
-            box-shadow: 0 0 10px rgba(0,0,0,0.1);
+            padding: 2.5rem;
+            border-radius: 0.5rem;
+            box-shadow: 0 0 0.625rem rgba(0,0,0,0.1);
             text-align: center;
             display: flex;
             flex-direction: column;
@@ -42,57 +44,57 @@
         h1 {
             text-align: center;
             color: #1976D2;
-            margin: 0 0 20px 0;
+            margin: 0 0 1.25rem 0;
             font-size: 2rem;
             width: 100%;
         }
         h2 {
             color: #1976D2;
             margin-top: 0;
-            margin-bottom: 15px;
-            border-bottom: 1px solid #bbdefb;
-            padding-bottom: 8px;
+            margin-bottom: 0.9375rem;
+            border-bottom: 0.0625rem solid #bbdefb;
+            padding-bottom: 0.5rem;
             font-size: 1.2rem;
         }
         .section {
-            padding: 15px;
-            border: 2px solid #1976D2;
-            border-radius: 8px;
+            padding: 0.9375rem;
+            border: 0.125rem solid #1976D2;
+            border-radius: 0.5rem;
             background-color: #f5f9ff;
-            min-height: 100px;
+            min-height: 6.25rem;
             display: flex;
             flex-direction: column;
-            margin-bottom: 15px;
+            margin-bottom: 0.9375rem;
         }
         .form-group {
-            margin-bottom: 12px;
+            margin-bottom: 0.75rem;
         }
         .form-group:last-child {
             margin-bottom: 0;
         }
         label {
             display: block;
-            margin-bottom: 5px;
+            margin-bottom: 0.3125rem;
             font-weight: bold;
             color: #333;
             font-size: 0.9rem;
         }
         input[type="text"], input[type="password"], select {
             width: 100%;
-            padding: 8px;
-            border: 1px solid #bbdefb;
-            border-radius: 4px;
+            padding: 0.5rem;
+            border: 0.0625rem solid #bbdefb;
+            border-radius: 0.25rem;
             font-size: 0.9rem;
         }
         .button {
             background-color: #1976D2;
             color: white;
-            padding: 8px 15px;
+            padding: 0.5rem 0.9375rem;
             border: none;
-            border-radius: 4px;
+            border-radius: 0.25rem;
             cursor: pointer;
-            margin-right: 8px;
-            margin-bottom: 8px;
+            margin-right: 0.5rem;
+            margin-bottom: 0.5rem;
             font-size: 0.9rem;
         }
         .button:hover {
@@ -123,38 +125,38 @@
         .button-row {
             display: flex;
             flex-wrap: wrap;
-            gap: 5px;
-            margin-top: 15px;
+            gap: 0.3125rem;
+            margin-top: 0.9375rem;
         }
         .hidden {
             display: none;
         }
         .error-message {
             color: red;
-            margin-top: 10px;
+            margin-top: 0.625rem;
             font-size: 0.9rem;
         }
         .success-message {
             color: green;
-            margin-top: 10px;
+            margin-top: 0.625rem;
             font-size: 0.9rem;
         }
         .control-panel {
             background-color: #f0f8ff;
-            border: 2px solid #1976D2;
-            border-radius: 8px;
-            padding: 15px;
-            margin-bottom: 15px;
+            border: 0.125rem solid #1976D2;
+            border-radius: 0.5rem;
+            padding: 0.9375rem;
+            margin-bottom: 0.9375rem;
         }
         .mobile-nav-btn {
-            padding: 10px 16px;
+            padding: 0.625rem 1rem;
             border: none;
             background: none;
             cursor: pointer;
-            font-size: 14px;
+            font-size: 0.875rem;
             color: #666;
-            border-bottom: 2px solid transparent;
-            margin-right: 8px;
+            border-bottom: 0.125rem solid transparent;
+            margin-right: 0.5rem;
             font-weight: 500;
         }
         .mobile-nav-btn:hover {
@@ -168,38 +170,38 @@
             background-color: white;
         }
         .mobile-tab-content {
-            min-height: 150px;
-            padding: 10px;
+            min-height: 9.375rem;
+            padding: 0.625rem;
             background-color: white;
-            border: 1px solid #bbdefb;
+            border: 0.0625rem solid #bbdefb;
             border-top: none;
-            border-radius: 0 0 4px 4px;
+            border-radius: 0 0 0.25rem 0.25rem;
         }
         .mobile-tab-content.hidden {
             display: none;
         }
         .rooms-container {
-            max-height: 560px;
+            max-height: 35rem;
             overflow-y: auto;
         }
         .points-ranking-container {
-            max-height: 560px;
+            max-height: 35rem;
             overflow-y: auto;
         }
         .connection-selector {
-            margin-bottom: 15px;
+            margin-bottom: 0.9375rem;
         }
         .connection-list {
-            max-height: 150px;
+            max-height: 9.375rem;
             overflow-y: auto;
-            border: 1px solid #bbdefb;
-            border-radius: 4px;
+            border: 0.0625rem solid #bbdefb;
+            border-radius: 0.25rem;
             background-color: white;
-            margin-top: 10px;
+            margin-top: 0.625rem;
         }
         .connection-item {
-            padding: 8px 10px;
-            border-bottom: 1px solid #e3f2fd;
+            padding: 0.5rem 0.625rem;
+            border-bottom: 0.0625rem solid #e3f2fd;
             cursor: pointer;
             display: flex;
             justify-content: space-between;
@@ -222,8 +224,8 @@
             background-color: #bbdefb;
         }
         .schedule-item {
-            padding: 10px;
-            border-bottom: 1px solid #e0e0e0;
+            padding: 0.625rem;
+            border-bottom: 0.0625rem solid #e0e0e0;
             cursor: pointer;
         }
         .schedule-item:last-child {
@@ -231,13 +233,13 @@
         }
         .nav-tabs {
             display: flex;
-            border-bottom: 1px solid #bbdefb;
-            margin-bottom: 15px;
+            border-bottom: 0.0625rem solid #bbdefb;
+            margin-bottom: 0.9375rem;
         }
         .nav-tab {
-            padding: 10px 15px;
+            padding: 0.625rem 0.9375rem;
             cursor: pointer;
-            border-bottom: 2px solid transparent;
+            border-bottom: 0.125rem solid transparent;
             font-size: 0.9rem;
         }
         .nav-tab:hover {
@@ -249,27 +251,27 @@
             font-weight: bold;
         }
         .command-panel {
-            min-height: 200px;
+            min-height: 12.5rem;
         }
         .checkbox-group {
             display: flex;
             align-items: center;
-            margin-top: 5px;
+            margin-top: 0.3125rem;
         }
         .checkbox-group input[type="checkbox"] {
-            margin-right: 8px;
+            margin-right: 0.5rem;
         }
         .online-user-list {
-            max-height: 150px;
+            max-height: 9.375rem;
             overflow-y: auto;
-            border: 1px solid #bbdefb;
-            border-radius: 4px;
+            border: 0.0625rem solid #bbdefb;
+            border-radius: 0.25rem;
             background-color: white;
-            margin-top: 10px;
+            margin-top: 0.625rem;
         }
         .online-user-item {
-            padding: 8px 10px;
-            border-bottom: 1px solid #e3f2fd;
+            padding: 0.5rem 0.625rem;
+            border-bottom: 0.0625rem solid #e3f2fd;
             cursor: pointer;
             display: flex;
             justify-content: space-between;
@@ -287,22 +289,22 @@
         }
         .mobile-container {
             width: 90%;
-            max-width: 600px;
-            margin: 20px auto;
-            padding: 20px;
+            max-width: 37.5rem;
+            margin: 1.25rem auto;
+            padding: 1.25rem;
         }
         .loading {
             text-align: center;
-            padding: 20px;
+            padding: 1.25rem;
         }
         .spinner {
-            width: 30px;
-            height: 30px;
-            border: 3px solid #f3f3f3;
-            border-top: 3px solid #1976D2;
+            width: 1.875rem;
+            height: 1.875rem;
+            border: 0.1875rem solid #f3f3f3;
+            border-top: 0.1875rem solid #1976D2;
             border-radius: 50%;
             animation: spin 1s linear infinite;
-            margin: 0 auto 10px;
+            margin: 0 auto 0.625rem;
         }
         @keyframes spin {
             0% { transform: rotate(0deg); }
@@ -310,7 +312,7 @@
         }
         .no-connection {
             text-align: center;
-            padding: 20px;
+            padding: 1.25rem;
             color: #999;
         }
 
@@ -325,7 +327,7 @@
             --mobile-primary: #358dca;
             --mobile-primary-light: #6bb5df;
             --mobile-danger: #dc2626;
-            --mobile-radius: 14px;
+            --mobile-radius: 0.875rem;
         }
 
         html {
@@ -344,21 +346,21 @@
 
         .login-container,
         .mobile-container {
-            width: min(100%, 620px);
-            max-width: 620px;
+            width: min(100%, 38.75rem);
+            max-width: 38.75rem;
             margin: 0 auto;
         }
 
         .login-container {
             min-height: 0;
-            margin-top: clamp(28px, 10vh, 96px);
-            margin-bottom: 24px;
-            padding: 26px 20px 22px;
+            margin-top: clamp(1.75rem, 10vh, 6rem);
+            margin-bottom: 1.5rem;
+            padding: 1.625rem 1.25rem 1.375rem;
             background: linear-gradient(145deg, #ffffff 0%, #e6f4fd 100%);
-            border: 1px solid var(--mobile-border);
-            border-top: 4px solid #60a5fa;
-            border-radius: 18px;
-            box-shadow: 0 16px 36px rgba(44, 104, 145, 0.16);
+            border: 0.0625rem solid var(--mobile-border);
+            border-top: 0.25rem solid #60a5fa;
+            border-radius: 1.125rem;
+            box-shadow: 0 1rem 2.25rem rgba(44, 104, 145, 0.16);
         }
 
         h1 {
@@ -369,9 +371,9 @@
 
         h2 {
             color: #164e79;
-            margin-bottom: 14px;
-            padding-bottom: 8px;
-            border-bottom: 1px solid var(--mobile-border);
+            margin-bottom: 0.875rem;
+            padding-bottom: 0.5rem;
+            border-bottom: 0.0625rem solid var(--mobile-border);
             font-size: 1.14rem;
         }
 
@@ -384,12 +386,12 @@
         input[type="number"],
         input[type="date"],
         select {
-            min-height: 44px;
-            padding: 10px 12px !important;
+            min-height: 2.75rem;
+            padding: 0.625rem 0.75rem !important;
             color: var(--mobile-text);
             background: linear-gradient(180deg, #ffffff 0%, #eaf6fd 100%);
-            border: 1px solid #b9d3ea !important;
-            border-radius: 9px !important;
+            border: 0.0625rem solid #b9d3ea !important;
+            border-radius: 0.5625rem !important;
             font-size: 0.95rem;
             outline: none;
         }
@@ -397,31 +399,31 @@
         input:focus,
         select:focus {
             border-color: var(--mobile-primary) !important;
-            box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+            box-shadow: 0 0 0 0.1875rem rgba(37, 99, 235, 0.12);
         }
 
         input[type="checkbox"] {
-            width: 18px;
-            height: 18px;
+            width: 1.125rem;
+            height: 1.125rem;
             accent-color: #3f8fd0;
         }
 
         .button {
-            min-height: 44px;
-            padding: 10px 15px;
+            min-height: 2.75rem;
+            padding: 0.625rem 0.9375rem;
             margin: 0;
             color: #fff;
             background: linear-gradient(135deg, #69b8e3 0%, #358dca 100%);
-            border-radius: 9px;
+            border-radius: 0.5625rem;
             font-size: 0.92rem;
             font-weight: 700;
-            box-shadow: 0 4px 10px rgba(37, 99, 235, 0.18);
+            box-shadow: 0 0.25rem 0.625rem rgba(37, 99, 235, 0.18);
             transition: transform 0.18s ease, box-shadow 0.18s ease;
         }
 
         .button:hover {
             background: linear-gradient(135deg, #4b9fd0 0%, #2f76a8 100%);
-            transform: translateY(-1px);
+            transform: translateY(-0.0625rem);
         }
 
         .button-secondary,
@@ -445,36 +447,36 @@
         .section,
         .control-panel {
             min-height: 0;
-            padding: 16px 14px;
+            padding: 1rem 0.875rem;
             background: linear-gradient(145deg, #ffffff 0%, #e5f3fc 100%);
-            border: 1px solid var(--mobile-border);
+            border: 0.0625rem solid var(--mobile-border);
             border-radius: var(--mobile-radius);
-            box-shadow: 0 10px 24px rgba(44, 104, 145, 0.12);
+            box-shadow: 0 0.625rem 1.5rem rgba(44, 104, 145, 0.12);
         }
 
         .control-panel {
-            padding: 14px;
+            padding: 0.875rem;
         }
 
         .connection-selector {
-            margin-bottom: 18px;
+            margin-bottom: 1.125rem;
         }
 
         .connection-list,
         .online-user-list {
             max-height: 42vh;
-            margin-top: 10px;
+            margin-top: 0.625rem;
             overflow-y: auto;
             background: linear-gradient(145deg, #ffffff 0%, #e8f5fd 100%);
-            border: 1px solid var(--mobile-border);
-            border-radius: 10px;
+            border: 0.0625rem solid var(--mobile-border);
+            border-radius: 0.625rem;
         }
 
         .connection-item,
         .online-user-item {
-            min-height: 56px;
-            padding: 10px 12px;
-            gap: 8px;
+            min-height: 3.5rem;
+            padding: 0.625rem 0.75rem;
+            gap: 0.5rem;
             border-bottom-color: #e3eef8;
         }
 
@@ -493,8 +495,8 @@
         .button-row {
             display: grid;
             grid-template-columns: 1fr;
-            gap: 8px;
-            margin-top: 14px;
+            gap: 0.5rem;
+            margin-top: 0.875rem;
         }
 
         .button-row .button {
@@ -504,22 +506,22 @@
         .nav-tabs {
             display: grid;
             grid-template-columns: repeat(2, minmax(0, 1fr));
-            gap: 7px;
-            margin: 0 0 16px;
-            padding-bottom: 10px;
-            border-bottom: 1px solid var(--mobile-border);
+            gap: 0.4375rem;
+            margin: 0 0 1rem;
+            padding-bottom: 0.625rem;
+            border-bottom: 0.0625rem solid var(--mobile-border);
         }
 
         .nav-tab {
-            min-height: 44px;
+            min-height: 2.75rem;
             display: flex;
             align-items: center;
             justify-content: center;
-            padding: 9px 8px;
+            padding: 0.5625rem 0.5rem;
             color: var(--mobile-muted);
             background: #f5faff;
-            border: 1px solid #d8e8f7;
-            border-radius: 8px;
+            border: 0.0625rem solid #d8e8f7;
+            border-radius: 0.5rem;
             font-size: 0.86rem;
             text-align: center;
         }
@@ -537,18 +539,18 @@
         .mobile-integrated-header {
             display: grid !important;
             grid-template-columns: minmax(0, 1fr) auto;
-            gap: 8px;
+            gap: 0.5rem;
             align-items: center !important;
-            margin: -4px -4px 12px !important;
-            padding: 0 0 10px !important;
+            margin: -0.25rem -0.25rem 0.75rem !important;
+            padding: 0 0 0.625rem !important;
             background: transparent !important;
-            border-bottom: 1px solid var(--mobile-border) !important;
+            border-bottom: 0.0625rem solid var(--mobile-border) !important;
         }
 
         .mobile-integrated-tabs {
             display: flex !important;
             min-width: 0;
-            gap: 4px;
+            gap: 0.25rem;
             overflow-x: auto;
             scrollbar-width: none;
         }
@@ -559,11 +561,11 @@
 
         .mobile-nav-btn {
             flex: 0 0 auto;
-            min-height: 42px;
-            padding: 9px 12px !important;
+            min-height: 2.625rem;
+            padding: 0.5625rem 0.75rem !important;
             margin: 0 !important;
-            border: 1px solid transparent !important;
-            border-radius: 8px;
+            border: 0.0625rem solid transparent !important;
+            border-radius: 0.5rem;
             white-space: nowrap;
         }
 
@@ -574,8 +576,8 @@
         }
 
         .mobile-refresh-wrap .button {
-            min-width: 62px;
-            padding: 9px 10px;
+            min-width: 3.875rem;
+            padding: 0.5625rem 0.625rem;
         }
 
         .mobile-tab-content {
@@ -589,11 +591,11 @@
         #mobile-ride-records-container,
         #mobile-gain-records-container {
             max-height: 58vh !important;
-            padding: 10px !important;
+            padding: 0.625rem !important;
             overflow-y: auto;
             background: linear-gradient(145deg, #ffffff 0%, #e8f5fd 100%) !important;
-            border: 1px solid var(--mobile-border) !important;
-            border-radius: 10px !important;
+            border: 0.0625rem solid var(--mobile-border) !important;
+            border-radius: 0.625rem !important;
         }
 
         #mobile-my-ride-records-container {
@@ -602,17 +604,17 @@
         }
 
         #mobile-my-ride-records-container > div {
-            padding: 13px !important;
-            margin-bottom: 10px !important;
+            padding: 0.8125rem !important;
+            margin-bottom: 0.625rem !important;
             background: linear-gradient(145deg, #ffffff 0%, #e8f5fd 100%) !important;
-            border: 1px solid var(--mobile-border) !important;
-            border-radius: 10px !important;
-            box-shadow: 0 3px 9px rgba(30, 64, 90, 0.05);
+            border: 0.0625rem solid var(--mobile-border) !important;
+            border-radius: 0.625rem !important;
+            box-shadow: 0 0.1875rem 0.5625rem rgba(30, 64, 90, 0.05);
         }
 
         #mobile-my-ride-records-container > div > div:first-child {
             flex-wrap: wrap;
-            gap: 6px;
+            gap: 0.375rem;
         }
 
         #mobile-my-ride-records-container > div > div:first-child > span,
@@ -623,11 +625,11 @@
 
         #mobile-points-ranking-container > div {
             display: grid !important;
-            grid-template-columns: 34px minmax(0, 1fr) auto;
-            gap: 8px;
+            grid-template-columns: 2.125rem minmax(0, 1fr) auto;
+            gap: 0.5rem;
             align-items: center;
-            min-height: 48px;
-            padding: 9px 4px !important;
+            min-height: 3rem;
+            padding: 0.5625rem 0.25rem !important;
             border-bottom-color: #e3eef8 !important;
         }
 
@@ -643,8 +645,8 @@
         .mobile-ride-filters {
             display: grid !important;
             grid-template-columns: repeat(2, minmax(0, 1fr));
-            gap: 8px !important;
-            margin-bottom: 10px !important;
+            gap: 0.5rem !important;
+            margin-bottom: 0.625rem !important;
         }
 
         .mobile-ride-filters select {
@@ -653,26 +655,26 @@
         }
 
         .mobile-gain-toolbar {
-            margin-bottom: 10px;
+            margin-bottom: 0.625rem;
         }
 
         .mobile-gain-tabs {
             display: grid !important;
             grid-template-columns: repeat(3, minmax(0, 1fr));
-            gap: 6px !important;
-            margin-bottom: 8px !important;
+            gap: 0.375rem !important;
+            margin-bottom: 0.5rem !important;
         }
 
         .mobile-gain-tabs .button {
             width: 100%;
             min-width: 0;
-            padding: 9px 4px;
+            padding: 0.5625rem 0.25rem;
         }
 
         .mobile-gain-date {
-            display: grid !important;
+            display: grid;
             grid-template-columns: minmax(0, 1fr) auto;
-            gap: 8px !important;
+            gap: 0.5rem !important;
         }
 
         .mobile-gain-date input {
@@ -698,31 +700,31 @@
         #mobile-gain-records-container td {
             width: auto !important;
             min-width: 0 !important;
-            padding: 9px 5px !important;
+            padding: 0.5625rem 0.3125rem !important;
             overflow-wrap: anywhere;
             white-space: normal !important;
         }
 
         #mobile-gain-records-container th:nth-child(1),
         #mobile-gain-records-container td:nth-child(1) {
-            width: 40px !important;
+            width: 2.5rem !important;
         }
 
         #mobile-gain-records-container th:nth-child(3),
         #mobile-gain-records-container td:nth-child(3),
         #mobile-gain-records-container th:nth-child(4),
         #mobile-gain-records-container td:nth-child(4) {
-            width: 64px !important;
+            width: 4rem !important;
         }
 
         .no-connection,
         .loading {
-            padding: 18px 10px;
+            padding: 1.125rem 0.625rem;
         }
 
         .spinner {
-            width: 28px;
-            height: 28px;
+            width: 1.75rem;
+            height: 1.75rem;
             border-top-color: #3b82f6;
         }
 
@@ -731,7 +733,7 @@
             overflow-wrap: anywhere;
         }
 
-        @media (max-width: 360px) {
+        @media (aspect-ratio <= 3/7) {
             .login-container,
             .mobile-container {
                 width: 100%;
@@ -739,8 +741,8 @@
 
             .section,
             .control-panel {
-                padding: 13px 11px;
-                border-radius: 12px;
+                padding: 0.8125rem 0.6875rem;
+                border-radius: 0.75rem;
             }
 
             .nav-tabs {
@@ -773,49 +775,50 @@
             --mobile-text: #173b57;
             --mobile-muted: #5f7d94;
             --mobile-danger: #dc3f4c;
-            --mobile-radius: 14px;
+            --mobile-radius: 0.875rem;
         }
 
         html { background: var(--mobile-bg); }
 
         body {
-            min-width: 320px;
+            min-width: min(20rem, 100%);
             color: var(--mobile-text);
             background: linear-gradient(145deg, #d2eafa 0%, #c0ddf2 52%, #eaf6fe 100%);
             font-family: "Microsoft YaHei", "Segoe UI", Arial, sans-serif;
         }
 
         .login-container {
-            width: min(92vw, 410px);
-            margin: max(28px, 10vh) auto 24px;
-            padding: 30px 24px 24px;
+            width: min(92vw, 25.625rem);
+            margin: max(1.75rem, 10vh) auto 1.5rem;
+            padding: 1.875rem 1.5rem 1.5rem;
             background: var(--mobile-surface-strong);
-            border: 1px solid var(--mobile-border-strong);
-            border-top: 5px solid #398cc5;
-            border-radius: 20px;
-            box-shadow: 0 18px 40px rgba(28, 85, 125, .18);
+            border: 0.0625rem solid var(--mobile-border-strong);
+            border-top: 0.3125rem solid #398cc5;
+            border-radius: 1.25rem;
+            box-shadow: 0 1.125rem 2.5rem rgba(28, 85, 125, .18);
         }
 
         .login-container h1 {
-            margin-bottom: 8px;
+            margin-bottom: 0.5rem;
             color: var(--mobile-primary-dark);
             font-size: 1.7rem;
         }
 
-        .login-container::after {
+        .login-container h1::after {
             content: "移动控制台";
             display: block;
-            margin-bottom: 22px;
+            margin: 0.3125rem 0 0.875rem;
+            font-weight: 500;
             color: var(--mobile-muted);
             font-size: .82rem;
             letter-spacing: 0;
         }
 
         .mobile-container {
-            width: min(100%, 720px);
-            max-width: 720px;
+            width: min(100%, 45rem);
+            max-width: 45rem;
             margin: 0 auto;
-            padding: 12px 12px calc(28px + env(safe-area-inset-bottom));
+            padding: 0.75rem 0.75rem calc(1.75rem + env(safe-area-inset-bottom));
         }
 
         .mobile-container::before { content: none; }
@@ -824,20 +827,20 @@
             display: flex;
             align-items: center;
             justify-content: space-between;
-            gap: 12px;
-            margin: 0 2px 12px;
-            padding: 12px 14px;
+            gap: 0.75rem;
+            margin: 0 0.125rem 0.75rem;
+            padding: 0.75rem 0.875rem;
             background: rgba(250, 253, 255, .84);
-            border: 1px solid #9fc8e6;
-            border-radius: 12px;
-            box-shadow: 0 5px 14px rgba(36, 92, 130, .1);
+            border: 0.0625rem solid #9fc8e6;
+            border-radius: 0.75rem;
+            box-shadow: 0 0.3125rem 0.875rem rgba(36, 92, 130, .1);
         }
 
         .mobile-appbar-connection { min-width: 0; }
-        .mobile-appbar-connection-label { display: block; margin-bottom: 3px; color: var(--mobile-muted); font-size: .72rem; }
+        .mobile-appbar-connection-label { display: block; margin-bottom: 0.1875rem; color: var(--mobile-muted); font-size: .72rem; }
         .current-connection-button {
             display: block;
-            max-width: min(72vw, 470px);
+            max-width: min(72vw, 29.375rem);
             padding: 0;
             overflow: hidden;
             color: var(--mobile-primary-dark);
@@ -861,64 +864,64 @@
             display: flex;
             align-items: flex-start;
             justify-content: center;
-            padding: max(16px, 7vh) 12px 20px;
+            padding: max(1rem, 7vh) 0.75rem 1.25rem;
             background: rgba(19, 57, 82, .38);
-            backdrop-filter: blur(3px);
+            backdrop-filter: blur(0.1875rem);
         }
         .connection-modal.hidden { display: none; }
         body.connection-modal-open { overflow: hidden; }
         .connection-dialog {
-            width: min(100%, 520px);
-            max-height: min(86vh, 680px);
+            width: min(100%, 32.5rem);
+            max-height: min(86vh, 42.5rem);
             overflow: hidden;
             background: var(--mobile-surface-strong);
-            border: 1px solid var(--mobile-border-strong);
-            border-radius: 16px;
-            box-shadow: 0 18px 48px rgba(22, 67, 98, .28);
+            border: 0.0625rem solid var(--mobile-border-strong);
+            border-radius: 1rem;
+            box-shadow: 0 1.125rem 3rem rgba(22, 67, 98, .28);
         }
         .connection-dialog-header {
             display: flex;
             align-items: center;
             justify-content: space-between;
-            gap: 12px;
-            padding: 15px 16px 12px;
+            gap: 0.75rem;
+            padding: 0.9375rem 1rem 0.75rem;
             background: linear-gradient(145deg, #fafdff, #e5f3fc);
-            border-bottom: 1px solid #b7d8ed;
+            border-bottom: 0.0625rem solid #b7d8ed;
         }
         .connection-dialog-header h2 { margin: 0; padding: 0; border: 0; font-size: 1.05rem; }
-        .connection-dialog-close { min-height: 36px !important; padding: 7px 11px !important; }
-        .connection-dialog-body { padding: 13px; overflow-y: auto; }
-        .connection-dialog-body .connection-list { max-height: min(48vh, 360px); margin-top: 0; }
-        .connection-dialog-body .button-row { margin-top: 12px; }
-        .connection-dialog-hint { margin: 0 0 10px; color: var(--mobile-muted); font-size: .78rem; }
+        .connection-dialog-close { min-height: 2.25rem !important; padding: 0.4375rem 0.6875rem !important; }
+        .connection-dialog-body { padding: 0.8125rem; overflow-y: auto; }
+        .connection-dialog-body .connection-list { max-height: min(48vh, 22.5rem); margin-top: 0; }
+        .connection-dialog-body .button-row { margin-top: 0.75rem; }
+        .connection-dialog-hint { margin: 0 0 0.625rem; color: var(--mobile-muted); font-size: .78rem; }
 
         .feature-nav {
             display: grid;
             grid-template-columns: repeat(4, minmax(0, 1fr));
-            gap: 7px;
-            margin: 0 0 12px;
-            padding: 5px;
+            gap: 0.4375rem;
+            margin: 0 0 0.75rem;
+            padding: 0.3125rem;
             background: rgba(239, 248, 255, .9);
-            border: 1px solid #9fc8e6;
-            border-radius: 13px;
-            box-shadow: 0 6px 16px rgba(36, 92, 130, .1);
+            border: 0.0625rem solid #9fc8e6;
+            border-radius: 0.8125rem;
+            box-shadow: 0 0.375rem 1rem rgba(36, 92, 130, .1);
         }
 
         .feature-nav button {
-            min-height: 47px;
-            padding: 7px 5px;
+            min-height: 2.9375rem;
+            padding: 0.4375rem 0.3125rem;
             color: var(--mobile-muted);
             background: transparent;
-            border: 1px solid transparent;
-            border-radius: 9px;
+            border: 0.0625rem solid transparent;
+            border-radius: 0.5625rem;
             font: inherit;
             font-size: .79rem;
             font-weight: 700;
             cursor: pointer;
         }
 
-        .feature-nav button span { display: block; margin-bottom: 2px; color: #6da7ce; font-size: 1rem; }
-        .feature-nav button.active { color: var(--mobile-primary-dark); background: #d8edfb; border-color: #94c3e1; box-shadow: inset 0 -2px 0 var(--mobile-primary); }
+        .feature-nav button span { display: block; margin-bottom: 0.125rem; color: #6da7ce; font-size: 1rem; }
+        .feature-nav button.active { color: var(--mobile-primary-dark); background: #d8edfb; border-color: #94c3e1; box-shadow: inset 0 -0.125rem 0 var(--mobile-primary); }
 
         #main-container.feature-info .control-panel,
         #main-container.feature-remote .integrated-section,
@@ -951,38 +954,38 @@
 
         #main-container.feature-info .integrated-section { display: block !important; }
 
-        @media (max-width: 380px) {
-            .feature-nav { gap: 4px; padding: 4px; }
-            .feature-nav button { min-height: 44px; font-size: .72rem; }
+        @media (aspect-ratio <= 9/20) {
+            .feature-nav { gap: 0.25rem; padding: 0.25rem; }
+            .feature-nav button { min-height: 2.75rem; font-size: .72rem; }
             .feature-nav button span { font-size: .9rem; }
         }
 
         .section,
         .control-panel,
         .integrated-section {
-            margin-bottom: 12px;
-            padding: 15px;
+            margin-bottom: 0.75rem;
+            padding: 0.9375rem;
             background: linear-gradient(145deg, rgba(255,255,255,.98), rgba(232,245,253,.98));
-            border: 1px solid var(--mobile-border);
+            border: 0.0625rem solid var(--mobile-border);
             border-radius: var(--mobile-radius);
-            box-shadow: 0 8px 20px rgba(36, 92, 130, .12);
+            box-shadow: 0 0.5rem 1.25rem rgba(36, 92, 130, .12);
         }
 
-        .control-panel { padding: 12px; }
+        .control-panel { padding: 0.75rem; }
 
         .connection-selector {
-            margin: -1px -1px 14px;
-            padding: 13px;
+            margin: -0.0625rem -0.0625rem 0.875rem;
+            padding: 0.8125rem;
             background: var(--mobile-surface-blue);
-            border: 1px solid #b7d8ed;
-            border-radius: 11px;
+            border: 0.0625rem solid #b7d8ed;
+            border-radius: 0.6875rem;
         }
 
         .connection-selector h2 {
             display: flex;
             align-items: center;
             justify-content: space-between;
-            margin-bottom: 10px;
+            margin-bottom: 0.625rem;
             border: 0;
             padding: 0;
             font-size: 1rem;
@@ -990,46 +993,46 @@
 
         .connection-selector h2::after {
             content: "在线控制";
-            padding: 4px 8px;
+            padding: 0.25rem 0.5rem;
             color: #22618d;
             background: #d3eafa;
-            border: 1px solid #a7cde7;
-            border-radius: 999px;
+            border: 0.0625rem solid #a7cde7;
+            border-radius: 62.4375rem;
             font-size: .7rem;
             font-weight: 700;
         }
 
         .connection-list,
         .online-user-list {
-            max-height: 220px;
-            margin-top: 8px;
+            max-height: 13.75rem;
+            margin-top: 0.5rem;
             background: var(--mobile-surface-strong);
-            border: 1px solid var(--mobile-border);
-            border-radius: 10px;
+            border: 0.0625rem solid var(--mobile-border);
+            border-radius: 0.625rem;
         }
 
         .connection-item,
         .online-user-item {
-            min-height: 58px;
-            padding: 11px 12px;
+            min-height: 3.625rem;
+            padding: 0.6875rem 0.75rem;
             color: var(--mobile-text);
-            border-bottom: 1px solid #d5e7f4;
+            border-bottom: 0.0625rem solid #d5e7f4;
         }
 
         .connection-item.selected,
         .online-user-item.selected,
         .schedule-item.selected {
             background: #d6ebfa;
-            box-shadow: inset 3px 0 0 var(--mobile-primary);
+            box-shadow: inset 0.1875rem 0 0 var(--mobile-primary);
         }
 
         .nav-tabs.command-tabs {
             display: flex;
-            gap: 7px;
-            margin: 0 -1px 14px;
-            padding: 2px 1px 9px;
+            gap: 0.4375rem;
+            margin: 0 -0.0625rem 0.875rem;
+            padding: 0.125rem 0.0625rem 0.5625rem;
             overflow-x: auto;
-            border-bottom: 1px solid var(--mobile-border);
+            border-bottom: 0.0625rem solid var(--mobile-border);
             scrollbar-width: none;
         }
 
@@ -1037,12 +1040,12 @@
 
         .command-tabs .nav-tab {
             flex: 0 0 auto;
-            min-height: 39px;
-            padding: 9px 13px;
+            min-height: 2.4375rem;
+            padding: 0.5625rem 0.8125rem;
             color: var(--mobile-muted);
             background: #f4faff;
-            border: 1px solid #c9e1f1;
-            border-radius: 999px;
+            border: 0.0625rem solid #c9e1f1;
+            border-radius: 62.4375rem;
             font-size: .83rem;
             white-space: nowrap;
         }
@@ -1051,12 +1054,12 @@
             color: #fff;
             background: linear-gradient(135deg, #4d9fd0, #267ab6);
             border-color: #267ab6;
-            box-shadow: 0 4px 9px rgba(40, 127, 187, .2);
+            box-shadow: 0 0.25rem 0.5625rem rgba(40, 127, 187, .2);
         }
 
         .command-panel { min-height: 0; }
         .command-panel > div:not(.hidden) { animation: panel-in .18s ease-out; }
-        @keyframes panel-in { from { opacity: .5; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
+        @keyframes panel-in { from { opacity: .5; transform: translateY(0.1875rem); } to { opacity: 1; transform: translateY(0); } }
 
         h2 {
             color: var(--mobile-primary-dark);
@@ -1067,87 +1070,87 @@
         label { color: var(--mobile-text); font-size: .84rem; }
 
         input[type="text"], input[type="password"], input[type="number"], input[type="date"], select {
-            min-height: 45px;
+            min-height: 2.8125rem;
             color: var(--mobile-text);
             background: #fff;
-            border: 1px solid #a9cce5 !important;
-            border-radius: 9px !important;
+            border: 0.0625rem solid #a9cce5 !important;
+            border-radius: 0.5625rem !important;
         }
 
         input:focus, select:focus {
             border-color: var(--mobile-primary) !important;
-            box-shadow: 0 0 0 3px rgba(40, 127, 187, .14);
+            box-shadow: 0 0 0 0.1875rem rgba(40, 127, 187, .14);
         }
 
         .button {
-            min-height: 44px;
-            padding: 10px 14px;
+            min-height: 2.75rem;
+            padding: 0.625rem 0.875rem;
             color: #fff;
             background: linear-gradient(135deg, #5da9d6, #287fbb);
-            border: 1px solid #287fbb;
-            border-radius: 9px;
-            box-shadow: 0 4px 9px rgba(40, 127, 187, .17);
+            border: 0.0625rem solid #287fbb;
+            border-radius: 0.5625rem;
+            box-shadow: 0 0.25rem 0.5625rem rgba(40, 127, 187, .17);
             font-weight: 700;
         }
 
         .button-secondary,
         .button-success { color: #18527d; background: #d9edfb; border-color: #98c5e3; }
         .button-danger { color: #fff; background: linear-gradient(135deg, #ef6a73, #d93645); border-color: #ca3340; }
-        .button-row { gap: 8px; margin-top: 13px; }
-        .button-row .button { flex: 1 1 140px; }
+        .button-row { gap: 0.5rem; margin-top: 0.8125rem; }
+        .button-row .button { flex: 1 1 8.75rem; }
 
         .remote-panel {
-            margin-top: 16px !important;
-            padding: 14px !important;
+            margin-top: 1rem !important;
+            padding: 0.875rem !important;
             background: linear-gradient(150deg, #edf8ff, #dceefa) !important;
-            border: 1px solid #91bfdf !important;
-            border-radius: 12px !important;
+            border: 0.0625rem solid #91bfdf !important;
+            border-radius: 0.75rem !important;
         }
 
-        .remote-panel h2 { margin-bottom: 12px; }
+        .remote-panel h2 { margin-bottom: 0.75rem; }
         .remote-panel .button-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
         .remote-panel .button-row .button { min-width: 0; }
-        .remote-panel .form-group { margin-bottom: 10px; }
-        .remote-panel pre { margin: 10px 0 0; color: #214b68; background: #f8fcff !important; border-color: #a7cde7 !important; border-radius: 9px; }
+        .remote-panel .form-group { margin-bottom: 0.625rem; }
+        .remote-panel pre { margin: 0.625rem 0 0; color: #214b68; background: #f8fcff !important; border-color: #a7cde7 !important; border-radius: 0.5625rem; }
 
-        .integrated-section { padding: 12px; }
+        .integrated-section { padding: 0.75rem; }
         .mobile-integrated-header {
             position: sticky;
             top: env(safe-area-inset-top);
             z-index: 3;
             display: grid !important;
             grid-template-columns: minmax(0, 1fr) auto;
-            gap: 8px;
-            margin: -2px -2px 12px !important;
-            padding: 2px 0 10px !important;
+            gap: 0.5rem;
+            margin: -0.125rem -0.125rem 0.75rem !important;
+            padding: 0.125rem 0 0.625rem !important;
             background: rgba(250, 253, 255, .96) !important;
-            border-bottom: 1px solid var(--mobile-border) !important;
-            backdrop-filter: blur(8px);
+            border-bottom: 0.0625rem solid var(--mobile-border) !important;
+            backdrop-filter: blur(0.5rem);
         }
 
-        .mobile-integrated-tabs { gap: 5px; overflow-x: auto; scrollbar-width: none; }
-        .mobile-nav-btn { min-height: 40px; padding: 8px 11px !important; color: var(--mobile-muted) !important; border: 1px solid transparent !important; border-radius: 8px; white-space: nowrap; }
+        .mobile-integrated-tabs { gap: 0.3125rem; overflow-x: auto; scrollbar-width: none; }
+        .mobile-nav-btn { min-height: 2.5rem; padding: 0.5rem 0.6875rem !important; color: var(--mobile-muted) !important; border: 0.0625rem solid transparent !important; border-radius: 0.5rem; white-space: nowrap; }
         .mobile-nav-btn.active { color: var(--mobile-primary-dark) !important; background: #d9edfb !important; border-color: #9fc8e6 !important; }
-        .mobile-refresh-wrap .button { min-width: 62px; padding: 8px 10px; }
+        .mobile-refresh-wrap .button { min-width: 3.875rem; padding: 0.5rem 0.625rem; }
 
         .mobile-tab-content { padding: 0; background: transparent; border: 0; }
         .mobile-tab-content > .points-ranking-container,
         #mobile-ride-records-container,
         #mobile-gain-records-container {
-            height: clamp(280px, 58vh, 560px) !important;
-            min-height: 280px !important;
-            max-height: 560px !important;
-            padding: 10px !important;
+            height: clamp(17.5rem, 58vh, 35rem) !important;
+            min-height: 17.5rem !important;
+            max-height: 35rem !important;
+            padding: 0.625rem !important;
             background: var(--mobile-surface-strong) !important;
-            border: 1px solid var(--mobile-border) !important;
-            border-radius: 10px !important;
+            border: 0.0625rem solid var(--mobile-border) !important;
+            border-radius: 0.625rem !important;
         }
 
         #mobile-points-ranking-container > div {
-            grid-template-columns: 32px minmax(0, 1fr) auto;
-            min-height: 58px;
-            gap: 10px;
-            padding: 8px 10px !important;
+            grid-template-columns: 2rem minmax(0, 1fr) auto;
+            min-height: 3.625rem;
+            gap: 0.625rem;
+            padding: 0.5rem 0.625rem !important;
             background: #ffffff;
             border-bottom-color: #d6e7f3 !important;
         }
@@ -1157,12 +1160,12 @@
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            width: 30px;
-            height: 30px;
+            width: 1.875rem;
+            height: 1.875rem;
             color: #2b75a7;
             background: #e3f2fc;
-            border: 1px solid #b5d8ed;
-            border-radius: 9px;
+            border: 0.0625rem solid #b5d8ed;
+            border-radius: 0.5625rem;
             font-size: .82rem;
             font-weight: 800;
         }
@@ -1170,7 +1173,7 @@
             display: flex;
             align-items: center;
             min-width: 0;
-            gap: 7px;
+            gap: 0.4375rem;
         }
         .points-ranking-account-name {
             min-width: 0;
@@ -1183,11 +1186,11 @@
         }
         .points-ranking-self {
             flex: 0 0 auto;
-            padding: 3px 6px;
+            padding: 0.1875rem 0.375rem;
             color: #2a6f9e;
             background: #e7f4fd;
-            border: 1px solid #b8d9ed;
-            border-radius: 999px;
+            border: 0.0625rem solid #b8d9ed;
+            border-radius: 62.4375rem;
             font-size: .67rem;
             font-weight: 700;
         }
@@ -1195,8 +1198,8 @@
             display: inline-flex;
             align-items: baseline;
             justify-content: flex-end;
-            gap: 4px;
-            min-width: 68px;
+            gap: 0.25rem;
+            min-width: 4.25rem;
             color: var(--mobile-primary-dark) !important;
             white-space: nowrap;
         }
@@ -1204,64 +1207,64 @@
         .points-ranking-points small { color: #6388a3; font-size: .7rem; font-weight: 700; }
         .points-ranking-empty {
             margin: 0;
-            padding: 72px 16px;
+            padding: 4.5rem 1rem;
             color: var(--mobile-muted);
             font-size: .86rem;
             text-align: center;
         }
-        .mobile-ride-filters { gap: 8px !important; }
-        .mobile-gain-tabs .button { min-height: 40px; }
+        .mobile-ride-filters { gap: 0.5rem !important; }
+        .mobile-gain-tabs .button { min-height: 2.5rem; }
 
         #mobile-my-ride-records-container {
-            min-height: 280px !important;
-            max-height: 560px !important;
+            min-height: 17.5rem !important;
+            max-height: 35rem !important;
         }
 
         #connection-list,
         #online-user-list,
         #schedule-list {
-            min-height: 120px;
-            max-height: min(38vh, 300px) !important;
+            min-height: 7.5rem;
+            max-height: min(38vh, 18.75rem) !important;
         }
 
         #remote-output {
-            min-height: 96px;
-            max-height: min(34vh, 280px) !important;
+            min-height: 6rem;
+            max-height: min(34vh, 17.5rem) !important;
         }
 
-        #cmd-message { position: sticky; bottom: 10px; z-index: 5; padding: 10px 12px; background: rgba(255,255,255,.94); border: 1px solid var(--mobile-border); border-radius: 9px; box-shadow: 0 8px 18px rgba(30,70,100,.14); }
+        #cmd-message { position: sticky; bottom: 0.625rem; z-index: 5; padding: 0.625rem 0.75rem; background: rgba(255,255,255,.94); border: 0.0625rem solid var(--mobile-border); border-radius: 0.5625rem; box-shadow: 0 0.5rem 1.125rem rgba(30,70,100,.14); }
 
-        @media (min-width: 560px) {
-            .mobile-container { padding: 18px 20px 32px; }
+        @media (aspect-ratio > 5/8) {
+            .mobile-container { padding: 1.125rem 1.25rem 2rem; }
             .mobile-container::before { font-size: 1.45rem; }
             .remote-panel .button-row { grid-template-columns: repeat(4, minmax(0, 1fr)); }
             .button-row { display: flex; }
         }
 
-        @media (max-width: 380px) {
-            .mobile-container { padding-left: 8px; padding-right: 8px; }
-            .section, .control-panel, .integrated-section { padding: 11px; border-radius: 12px; }
+        @media (aspect-ratio <= 9/20) {
+            .mobile-container { padding-left: 0.5rem; padding-right: 0.5rem; }
+            .section, .control-panel, .integrated-section { padding: 0.6875rem; border-radius: 0.75rem; }
             .remote-panel .button-row { grid-template-columns: 1fr 1fr; }
-            .mobile-nav-btn { padding-left: 9px !important; padding-right: 9px !important; font-size: .78rem; }
-            .mobile-refresh-wrap .button { min-width: 56px; }
+            .mobile-nav-btn { padding-left: 0.5625rem !important; padding-right: 0.5625rem !important; font-size: .78rem; }
+            .mobile-refresh-wrap .button { min-width: 3.5rem; }
         }
 
-        @media (max-width: 560px) {
+        @media (aspect-ratio <= 5/8) {
             .mobile-integrated-header {
                 display: grid !important;
                 grid-template-columns: minmax(0, 1fr);
-                gap: 8px;
+                gap: 0.5rem;
             }
             .mobile-integrated-tabs {
                 width: 100%;
                 display: grid !important;
                 grid-template-columns: repeat(4, minmax(0, 1fr));
-                gap: 3px;
+                gap: 0.1875rem;
                 overflow: visible;
             }
             .mobile-nav-btn {
                 min-width: 0;
-                padding: 8px 3px !important;
+                padding: 0.5rem 0.1875rem !important;
                 font-size: .74rem;
             }
             .mobile-refresh-wrap { width: 100%; justify-content: flex-end; }
@@ -1269,10 +1272,10 @@
 
         /* 远程控制工作台：截图为主视图，工具通过二级菜单切换。 */
         .remote-panel {
-            padding: 15px !important;
+            padding: 0.9375rem !important;
             background: linear-gradient(145deg, #fafdff 0%, #e4f2fc 100%) !important;
-            border: 1px solid #8fbddd !important;
-            border-radius: 15px !important;
+            border: 0.0625rem solid #8fbddd !important;
+            border-radius: 0.9375rem !important;
         }
 
         .remote-panel-heading,
@@ -1281,10 +1284,10 @@
             display: flex;
             align-items: center;
             justify-content: space-between;
-            gap: 10px;
+            gap: 0.625rem;
         }
 
-        .remote-panel-heading h2 { margin: 2px 0 0; padding: 0; border: 0; }
+        .remote-panel-heading h2 { margin: 0.125rem 0 0; padding: 0; border: 0; }
         .remote-kicker { display: block; color: #6a91aa; font-size: .72rem; font-weight: 700; }
         .remote-hint { color: #4d82a8; font-size: .75rem; font-weight: 700; white-space: nowrap; }
 
@@ -1292,75 +1295,79 @@
             display: grid;
             place-items: center;
             width: 100%;
-            min-height: 190px;
-            margin: 12px 0 10px;
+            min-height: 11.875rem;
+            margin: 0.75rem 0 0.625rem;
             overflow: hidden;
             background: #dceefa;
-            border: 1px solid #8fbddd;
-            border-radius: 11px;
+            border: 0.0625rem solid #8fbddd;
+            border-radius: 0.6875rem;
         }
 
         .remote-preview img { display: block; width: 100%; height: auto; max-height: 58vh; object-fit: contain; }
-        .remote-preview-caption { margin-top: 4px; color: #64748b; font-size: 12px; }
-        .remote-preview-empty { padding: 35px 16px; color: #62829a; font-size: .84rem; text-align: center; }
+        .remote-preview-caption { margin-top: 0.25rem; color: #64748b; font-size: 0.75rem; }
+        .remote-preview-empty { padding: 2.1875rem 1rem; color: #62829a; font-size: .84rem; text-align: center; }
         .remote-preview-toolbar { align-items: end; }
+        .remote-auto-refresh { display: inline-flex; align-items: center; gap: 0.375rem; margin: 0; font-size: .84rem; color: #336a95; }
+        .remote-auto-refresh input { margin: 0; }
+        .remote-screenshot-status { color: #4d7494; margin: 0.5625rem 0 0; font-size: .78rem; line-height: 1.5; overflow-wrap: anywhere; }
+        #remote-screenshot-refresh:disabled { opacity: .65; }
         .remote-resolution { flex: 1; min-width: 0; }
-        .remote-resolution label { margin-bottom: 5px; }
-        .remote-resolution input { width: 100%; min-height: 42px; }
-        .remote-preview-toolbar > .button { flex: 0 0 auto; min-width: 112px; }
+        .remote-resolution label { margin-bottom: 0.3125rem; }
+        .remote-resolution input { width: 100%; min-height: 2.625rem; }
+        .remote-preview-toolbar > .button { flex: 0 0 auto; min-width: 7rem; }
 
         .remote-subnav {
             display: grid;
             grid-template-columns: repeat(3, minmax(0, 1fr));
-            gap: 6px;
-            margin: 16px 0 12px;
-            padding: 4px;
+            gap: 0.375rem;
+            margin: 1rem 0 0.75rem;
+            padding: 0.25rem;
             background: #d7ebf8;
-            border: 1px solid #a5cbe5;
-            border-radius: 10px;
+            border: 0.0625rem solid #a5cbe5;
+            border-radius: 0.625rem;
         }
 
         .remote-subnav button {
-            min-height: 42px;
-            padding: 7px 5px;
+            min-height: 2.625rem;
+            padding: 0.4375rem 0.3125rem;
             color: #4f738d;
             background: transparent;
-            border: 1px solid transparent;
-            border-radius: 8px;
+            border: 0.0625rem solid transparent;
+            border-radius: 0.5rem;
             font: inherit;
             font-size: .82rem;
             font-weight: 700;
         }
 
-        .remote-subnav button span { margin-right: 4px; color: #6e9fc0; }
-        .remote-subnav button.active { color: #205d89; background: #fafdff; border-color: #91bfdf; box-shadow: 0 2px 6px rgba(44, 104, 145, .12); }
+        .remote-subnav button span { margin-right: 0.25rem; color: #6e9fc0; }
+        .remote-subnav button.active { color: #205d89; background: #fafdff; border-color: #91bfdf; box-shadow: 0 0.125rem 0.375rem rgba(44, 104, 145, .12); }
         .remote-tool-panel { animation: panel-in .18s ease-out; }
-        .remote-tool-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 10px; }
+        .remote-tool-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.5rem; margin-bottom: 0.625rem; }
         .remote-tool-actions .button { min-width: 0; }
         .remote-tool-actions .button[aria-pressed="true"] { color: #ffffff; background: #2f8bd1; border-color: #2375b4; }
         .remote-action-button { width: 100%; }
-        .remote-tool-title { margin-bottom: 10px; }
+        .remote-tool-title { margin-bottom: 0.625rem; }
         .remote-tool-title strong { color: #255c84; font-size: .92rem; }
-        .remote-tool-title .button { min-height: 38px; padding: 7px 10px; }
-        .remote-tool-panel .connection-list { min-height: 120px; max-height: min(38vh, 300px) !important; }
-        .remote-tool-panel pre { min-height: 100px; max-height: min(34vh, 280px) !important; margin: 10px 0 0; padding: 10px; color: #214b68; background: #f8fcff !important; border: 1px solid #a7cde7; border-radius: 9px; white-space: pre-wrap; overflow: auto; }
-        .remote-log-viewer { margin-top: 10px; overflow: hidden; background: #f8fcff; border: 1px solid #a7cde7; border-radius: 9px; }
-        .remote-log-viewer-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 10px; background: #e7f4fc; border-bottom: 1px solid #b8d8ec; }
+        .remote-tool-title .button { min-height: 2.375rem; padding: 0.4375rem 0.625rem; }
+        .remote-tool-panel .connection-list { min-height: 7.5rem; max-height: min(38vh, 18.75rem) !important; }
+        .remote-tool-panel pre { min-height: 6.25rem; max-height: min(34vh, 17.5rem) !important; margin: 0.625rem 0 0; padding: 0.625rem; color: #214b68; background: #f8fcff !important; border: 0.0625rem solid #a7cde7; border-radius: 0.5625rem; white-space: pre-wrap; overflow: auto; }
+        .remote-log-viewer { margin-top: 0.625rem; overflow: hidden; background: #f8fcff; border: 0.0625rem solid #a7cde7; border-radius: 0.5625rem; }
+        .remote-log-viewer-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 0.625rem; padding: 0.5625rem 0.625rem; background: #e7f4fc; border-bottom: 0.0625rem solid #b8d8ec; }
         .remote-log-viewer-toolbar strong { min-width: 0; overflow: hidden; color: #255c84; font-size: .8rem; text-overflow: ellipsis; white-space: nowrap; }
-        .remote-log-viewer-toolbar .button { flex: 0 0 auto; min-height: 36px; padding: 7px 10px; }
-        .remote-log-viewer pre { min-height: 180px; max-height: min(44vh, 380px) !important; margin: 0; padding: 11px; color: #214b68; background: #fafdff !important; border: 0; border-radius: 0; font-family: "Cascadia Mono", "Consolas", monospace; font-size: .76rem; line-height: 1.55; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
-        .remote-cmd-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 9px; }
+        .remote-log-viewer-toolbar .button { flex: 0 0 auto; min-height: 2.25rem; padding: 0.4375rem 0.625rem; }
+        .remote-log-viewer pre { min-height: 11.25rem; max-height: min(44vh, 23.75rem) !important; margin: 0; padding: 0.6875rem; color: #214b68; background: #fafdff !important; border: 0; border-radius: 0; font-family: "Cascadia Mono", "Consolas", monospace; font-size: .76rem; line-height: 1.55; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
+        .remote-cmd-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 0.625rem; margin-bottom: 0.5625rem; }
         .remote-cmd-toolbar strong { color: #255c84; font-size: .92rem; }
-        .remote-cmd-toolbar .button { min-height: 38px; padding: 7px 10px; }
+        .remote-cmd-toolbar .button { min-height: 2.375rem; padding: 0.4375rem 0.625rem; }
         .remote-tool-panel .remote-cmd-terminal {
-            min-height: 190px;
-            max-height: min(42vh, 360px) !important;
-            margin: 0 0 10px;
-            padding: 12px;
+            min-height: 11.875rem;
+            max-height: min(42vh, 22.5rem) !important;
+            margin: 0 0 0.625rem;
+            padding: 0.75rem;
             color: #eaf6ff;
             background: #173c55 !important;
-            border: 1px solid #2f6e98;
-            border-radius: 9px;
+            border: 0.0625rem solid #2f6e98;
+            border-radius: 0.5625rem;
             font-family: "Cascadia Mono", "Consolas", monospace;
             font-size: .78rem;
             line-height: 1.55;
@@ -1368,45 +1375,45 @@
             overflow: auto;
             overflow-wrap: anywhere;
         }
-        .remote-cmd-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+        .remote-cmd-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.5rem; }
         .remote-cmd-entry input { min-width: 0; }
-        .remote-cmd-entry .button { min-width: 82px; }
-        .remote-program-status { min-height: 42px; margin-top: 10px; padding: 10px; color: var(--mobile-muted); background: #f8fcff; border: 1px solid #a7cde7; border-radius: 9px; font-size: .8rem; }
+        .remote-cmd-entry .button { min-width: 5.125rem; }
+        .remote-program-status { min-height: 2.625rem; margin-top: 0.625rem; padding: 0.625rem; color: var(--mobile-muted); background: #f8fcff; border: 0.0625rem solid #a7cde7; border-radius: 0.5625rem; font-size: .8rem; }
         .remote-tool-title-copy { min-width: 0; }
-        .remote-tool-title-copy span { display: block; margin-top: 3px; color: #6388a3; font-size: .72rem; }
+        .remote-tool-title-copy span { display: block; margin-top: 0.1875rem; color: #6388a3; font-size: .72rem; }
         .remote-icon-button {
-            flex: 0 0 40px;
-            width: 40px;
-            height: 40px;
+            flex: 0 0 2.5rem;
+            width: 2.5rem;
+            height: 2.5rem;
             padding: 0 !important;
             display: inline-grid;
             place-items: center;
             color: #286b99;
             background: #f8fcff;
-            border: 1px solid #9fc7e2;
-            border-radius: 9px;
+            border: 0.0625rem solid #9fc7e2;
+            border-radius: 0.5625rem;
             font-size: 1.25rem;
             line-height: 1;
         }
         .remote-icon-button:active { background: #dceefa; }
         .remote-file-search {
-            min-height: 44px;
+            min-height: 2.75rem;
             display: grid;
-            grid-template-columns: minmax(0, 1fr) 38px;
+            grid-template-columns: minmax(0, 1fr) 2.375rem;
             align-items: center;
-            margin-bottom: 9px;
+            margin-bottom: 0.5625rem;
             overflow: hidden;
             background: #fafdff;
-            border: 1px solid #9fc7e2;
-            border-radius: 10px;
-            box-shadow: inset 0 1px 2px rgba(30, 88, 126, .06);
+            border: 0.0625rem solid #9fc7e2;
+            border-radius: 0.625rem;
+            box-shadow: inset 0 0.0625rem 0.125rem rgba(30, 88, 126, .06);
         }
-        .remote-file-search:focus-within { border-color: #4d9bd0; box-shadow: 0 0 0 3px rgba(69, 151, 207, .14); }
+        .remote-file-search:focus-within { border-color: #4d9bd0; box-shadow: 0 0 0 0.1875rem rgba(69, 151, 207, .14); }
         .remote-file-search input {
             width: 100%;
             min-width: 0;
-            height: 42px;
-            padding: 0 12px;
+            height: 2.625rem;
+            padding: 0 0.75rem;
             color: var(--mobile-text);
             background: transparent;
             border: 0;
@@ -1417,8 +1424,8 @@
         }
         .remote-file-search input:focus { border: 0; box-shadow: none; }
         .remote-file-search-clear {
-            width: 38px;
-            height: 42px;
+            width: 2.375rem;
+            height: 2.625rem;
             padding: 0;
             color: #5d819a;
             background: transparent;
@@ -1427,27 +1434,27 @@
             line-height: 1;
         }
         .remote-file-breadcrumb {
-            min-height: 39px;
+            min-height: 2.4375rem;
             display: flex;
             align-items: center;
-            gap: 2px;
-            margin-bottom: 8px;
-            padding: 4px;
+            gap: 0.125rem;
+            margin-bottom: 0.5rem;
+            padding: 0.25rem;
             overflow-x: auto;
             background: #e5f2fb;
-            border: 1px solid #b1d3e9;
-            border-radius: 9px;
+            border: 0.0625rem solid #b1d3e9;
+            border-radius: 0.5625rem;
             scrollbar-width: none;
         }
         .remote-file-breadcrumb::-webkit-scrollbar { display: none; }
         .remote-file-breadcrumb button {
             flex: 0 0 auto;
-            min-height: 29px;
-            padding: 4px 8px;
+            min-height: 1.8125rem;
+            padding: 0.25rem 0.5rem;
             color: #376f96;
             background: transparent;
             border: 0;
-            border-radius: 6px;
+            border-radius: 0.375rem;
             font: inherit;
             font-size: .75rem;
             font-weight: 700;
@@ -1457,25 +1464,25 @@
         .remote-file-breadcrumb button[aria-current="page"] { color: #1f5f8c; background: #fafdff; }
         .remote-file-breadcrumb-separator { flex: 0 0 auto; color: #78a0bc; font-size: .8rem; }
         .remote-file-browser {
-            min-height: 232px;
-            max-height: min(48vh, 420px);
+            min-height: 14.5rem;
+            max-height: min(48vh, 26.25rem);
             overflow-y: auto;
             background: #fafdff;
-            border: 1px solid #9fc7e2;
-            border-radius: 10px;
+            border: 0.0625rem solid #9fc7e2;
+            border-radius: 0.625rem;
         }
         .remote-file-row {
             width: 100%;
-            min-height: 62px;
-            padding: 9px 10px;
+            min-height: 3.875rem;
+            padding: 0.5625rem 0.625rem;
             display: grid;
-            grid-template-columns: 42px minmax(0, 1fr) auto;
+            grid-template-columns: 2.125rem minmax(0, 1fr) auto;
             align-items: center;
-            gap: 9px;
+            gap: 0.5625rem;
             color: var(--mobile-text);
             background: #ffffff;
             border: 0;
-            border-bottom: 1px solid #d6e7f3;
+            border-bottom: 0.0625rem solid #d6e7f3;
             border-radius: 0;
             font: inherit;
             text-align: left;
@@ -1483,14 +1490,14 @@
         .remote-file-row:last-child { border-bottom: 0; }
         button.remote-file-row:active { background: #e5f3fc; }
         .remote-file-kind {
-            width: 42px;
-            height: 34px;
+            width: 2.125rem;
+            aspect-ratio: 1;
             display: grid;
             place-items: center;
             color: #2b6d9a;
             background: #dceefa;
-            border: 1px solid #a6cde6;
-            border-radius: 7px;
+            border: 0.0625rem solid #a6cde6;
+            border-radius: 0.4375rem;
             font-size: .62rem;
             font-weight: 800;
         }
@@ -1507,33 +1514,268 @@
         }
         .remote-file-path {
             display: block;
-            margin-top: 3px;
+            margin-top: 0.1875rem;
             overflow: hidden;
             color: #688aa1;
             font-size: .68rem;
             text-overflow: ellipsis;
             white-space: nowrap;
         }
-        .remote-file-chevron { padding: 0 3px; color: #5f91b3; font-size: 1.25rem; }
+        .remote-file-chevron { padding: 0 0.1875rem; color: #5f91b3; font-size: 1.25rem; }
         .remote-file-run {
-            min-width: 62px;
-            min-height: 38px;
-            padding: 7px 10px;
+            min-width: 3.875rem;
+            min-height: 2.375rem;
+            padding: 0.4375rem 0.625rem;
             font-size: .78rem;
         }
-        .remote-file-empty { min-height: 230px; padding: 28px 18px; display: grid; place-content: center; gap: 5px; color: #66899f; text-align: center; }
+        .remote-file-empty { min-height: 14.375rem; padding: 1.75rem 1.125rem; display: grid; place-content: center; gap: 0.3125rem; color: #66899f; text-align: center; }
         .remote-file-empty strong { color: #315f7d; font-size: .86rem; }
         .remote-file-empty span { font-size: .72rem; }
 
-        @media (max-width: 380px) {
-            .remote-panel { padding: 12px !important; }
-            .remote-preview { min-height: 160px; }
-            .remote-preview-toolbar > .button { min-width: 96px; padding-left: 8px; padding-right: 8px; }
+        @media (aspect-ratio <= 9/20) {
+            .remote-panel { padding: 0.75rem !important; }
+            .remote-preview { min-height: 10rem; }
+            .remote-preview-toolbar > .button { min-width: 6rem; padding-left: 0.5rem; padding-right: 0.5rem; }
             .remote-subnav button { font-size: .76rem; }
-            .remote-file-row { grid-template-columns: 38px minmax(0, 1fr) auto; padding-left: 8px; padding-right: 8px; gap: 7px; }
-            .remote-file-kind { width: 38px; }
-            .remote-file-run { min-width: 56px; padding-left: 8px; padding-right: 8px; }
+            .remote-subnav { gap: 0.1875rem; }
+            .remote-subnav button span { display: none; }
+            .remote-resolution input { padding: 0.375rem 0.5rem; }
+            .remote-file-row { padding-left: 0.5rem; padding-right: 0.5rem; gap: 0.4375rem; }
+            .remote-file-run { min-width: 3.5rem; padding-left: 0.5rem; padding-right: 0.5rem; }
         }
+        .point-tabs { display: flex; gap: 0.375rem; margin-bottom: 0.5625rem; }
+        .point-tabs button, #more-points { padding: 0.4375rem 0.875rem; border: 0.0625rem solid #c6deef; border-radius: 0.4375rem; background: #fff; font: inherit; font-size: 0.875rem; color: #476681; cursor: pointer; }
+        .point-tabs button[aria-pressed="true"] { background: #e1f1ff; color: #155fa1; border-color: #98c4e7; font-weight: 700; }
+        #my-point-history { padding: 0.75rem; overflow-y: auto; }
+        #my-point-history.hidden, #mobile-points-ranking-container.hidden { display: none !important; }
+        #my-point-balance { color: #185887; font-size: 1rem; }
+        .point-note { margin: 0.375rem 0; font-size: 0.75rem; color: #53718a; }
+        .point-row { display: flex; justify-content: space-between; gap: 0.625rem; padding: 0.625rem 0.125rem; border-top: 0.0625rem solid #deebf5; color: #284961; font-size: 0.875rem; line-height: 1.55; }
+        .point-row > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+        .point-row > div:last-child { flex: none; text-align: right; max-width: 45%; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+        /* 流水按阅读顺序横向排布，原因与金额靠近，不把两列拉到超宽窗口的两端。 */
+        #my-point-rows { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(24rem, 100%), 1fr)); column-gap: 1.25rem; }
+        .ride-points .point-row { max-width: 36rem; }
+        .point-row small { display: block; font-size: 0.75rem; color: #52718a; }
+        .points-plus { color: #167253; }
+        .points-minus { color: #bc3e30; }
+        .ride-verdict { margin-top: 0.5rem; color: #315b78; font-size: 0.8125rem; line-height: 1.6; font-weight: 600; overflow-wrap: anywhere; }
+        .ride-points { margin-top: 0.5rem; color: #175a90; font-size: 0.8125rem; }
+        .ride-points summary { cursor: pointer; font-weight: 600; line-height: 1.65; }
+        .point-tabs { flex-wrap: wrap; }
+        #new-points { margin-left: auto; color: #12609a; background: #e4f3ff; font-weight: 600; }
+        #new-points[hidden], #more-points[hidden] { display: none !important; }
+        .ride-card { background: #fff; border: 0.0625rem solid #bfdcf1; border-radius: 0.625rem; padding: 0.8125rem 0.9375rem; margin-bottom: 0.75rem; overflow-wrap: anywhere; color: #284b65; font-size: 0.8125rem; line-height: 1.6; }
+        .ride-card:last-child { margin-bottom: 0; }
+        .ride-top, .ride-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.1875rem 0.75rem; justify-content: space-between; }
+        .ride-top strong { flex: 1; min-width: 0; color: #174e74; font-size: 1rem; }
+        .ride-badge { border-radius: 0.4375rem; background: #e9f4ff; color: #165886; padding: 0.0625rem 0.5625rem; font-size: 0.75rem; font-weight: 600; white-space: nowrap; }
+        .ride-badge.crashed { color: #ab3528; background: #ffefec; }
+        .ride-badge.cancelled { color: #52697b; background: #edf2f6; }
+        .ride-badge.collecting { color: #945809; background: #fff3dd; }
+        .ride-meta { color: #205e8e; margin-top: 0.25rem; }
+        .ride-meta time { font-size: 0.75rem; color: #567189; white-space: nowrap; }
+        .ride-team { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(14.6875rem,100%),1fr)); gap: 0.1875rem 0.875rem; margin-top: 0.5rem; color: #46637b; font-size: 0.75rem; }
+        .ride-person { display: flex; align-items: baseline; gap: 0.375rem; min-width: 0; }
+        .ride-person > span { min-width: 0; }
+        .ride-person > b { color: #20638f; font-weight: 600; white-space: nowrap; }
+        .ride-person > small { color: #5a7890; white-space: nowrap; font-size: 0.75rem; }
+        .ride-actions { border-top: 0.0625rem solid #deecf7; padding-top: 0.125rem; margin-top: 0.5625rem; display: flex; flex-direction: column; }
+        .ride-verdict { order: -1; }
+        .ride-shared { display: inline-block; white-space: nowrap; }
+        .ride-actions details { min-width: 0; }
+        .ride-actions summary { user-select: none; }
+        .ride-actions details[open] summary { margin-bottom: 0.375rem; }
+        .ride-crash { color: #355269; }
+        .ride-crash-body { padding: 0.5625rem 0.6875rem; background: #f5faff; border-radius: 0.4375rem; }
+        .ride-card .point-row:last-child { padding-bottom: 0.1875rem; }
+        .mobile-ride-filters { grid-template-columns: minmax(0,1fr) minmax(0,1fr) auto !important; gap: 0.375rem !important; }
+        .mobile-ride-filters .button { padding: 0.4375rem 0.625rem; }
+        .mobile-ride-filters select { padding-left: 0.4375rem !important; padding-right: 0.125rem !important; font-size: 0.8125rem; }
+        .mobile-integrated-header.ride-active .mobile-refresh-wrap,
+        .mobile-integrated-header.points-active .mobile-refresh-wrap { display: none !important; }
+        .mobile-integrated-header.ride-active .mobile-integrated-tabs { flex: 1; }
+        .ride-card { padding: 0.6875rem; }
+        .ride-meta { display: grid; gap: 0.0625rem; }
+        .ride-team { grid-template-columns: 1fr; gap: 0.25rem; }
+        .ride-person > small { margin-left: auto; }
+        .ride-actions summary { padding: 0.1875rem 0; font-size: 0.875rem; }
+        .point-tabs button, #more-points { min-height: 2.5rem; }
+        .point-refresh { margin-left: auto; }
+        #new-points:not([hidden]) + .point-refresh { display: none; }
+        @media (aspect-ratio <= 9/20) {
+            .mobile-ride-filters select { font-size: 0.75rem; }
+            .ride-card { padding: 0.5625rem; }
+            .ride-person { gap: 0.25rem; }
+            .ride-person > small { font-size: 0.6875rem; }
+            .point-tabs button { font-size: 0.8125rem; padding: 0.4375rem 0.5625rem; }
+            .point-row { gap: 0.375rem; font-size: 0.8125rem; }
+        }
+
+        /* 小屏保持连接入口、分区导航和当前操作的对齐。 */
+        body:has(#login-box:not(.hidden)) { display: grid; align-items: center; min-height: 100dvh; }
+        #login-box { width: min(25.625rem, calc(100% - 1.75rem)); margin: 1.5rem auto; text-align: left; }
+        #login-box h1 { text-align: center; margin-top: 0; }
+        #login-box .checkbox-group { display: inline-flex; margin: 0; }
+        #login-box .checkbox-group label, .command-panel .checkbox-group label { cursor: pointer; margin: 0; }
+        .login-options { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.375rem 0.9375rem; margin: 0.1875rem 0 0.375rem; }
+        #login-box .button { min-height: 2.875rem; }
+        #message:empty { display: none; }
+        .mobile-appbar { padding: 0.25rem 0.8125rem; margin: 0 0 0.625rem; }
+        /* 控制电脑时保留设备选择入口，团购信息页仍只吸顶自己的筛选栏。 */
+        #main-container:is(.feature-online,.feature-desktop,.feature-remote) > .mobile-appbar {
+            position: sticky;
+            top: env(safe-area-inset-top, 0);
+            z-index: 6;
+            background: #fafdff;
+        }
+        .mobile-appbar-connection { width: 100%; display: flex; align-items: center; gap: 0.625rem; }
+        .mobile-appbar-connection-label { margin: 0; white-space: nowrap; font-size: 0.75rem; }
+        .current-connection-button { flex: 1; min-width: 0; max-width: none; min-height: 2.75rem; text-align: right; font-size: 0.9375rem; }
+        .current-connection-button::after { content: " ›"; color: #4585b3; }
+        .connection-dialog { display: flex; flex-direction: column; max-height: min(86dvh, 42.5rem); }
+        .connection-dialog-body { min-height: 0; }
+        .connection-item > div:last-child { flex: none; white-space: nowrap; }
+        .connection-item, .online-user-item, .schedule-item { line-height: 1.5; overflow-wrap: anywhere; }
+        .schedule-item { padding: 0.75rem; }
+        .schedule-item > div { min-width: 0; }
+        .schedule-item > div > div:first-child { font-size: 0.9375rem; }
+        #online-user-list, #connection-list, #schedule-list { min-height: 0; }
+        .feature-nav { gap: 0.25rem; margin-bottom: 0.625rem; }
+        .feature-nav button { padding-inline: 0.125rem; white-space: nowrap; }
+        .nav-tabs.command-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .feature-desktop .nav-tabs.command-tabs { grid-template-columns: 1fr 1.18fr 1fr; }
+        .command-tabs .nav-tab { padding: 0 0.1875rem; min-height: 2.625rem; display: grid; place-items: center; }
+        .command-panel h2 { margin: 0 0 0.9375rem; padding-bottom: 0.5625rem; }
+        .command-panel .form-group { margin-bottom: 0.75rem; }
+        .command-panel .checkbox-group { min-height: 1.75rem; align-items: center; }
+        .command-panel .checkbox-group input, .login-options input { margin: 0 0.5rem 0 0; }
+        .command-panel .button-row { margin: 0.75rem 0 0; }
+        .command-panel .button-row .button { font-size: 0.9375rem; }
+        .command-panel .button-success { background: linear-gradient(135deg, #4d9fd0, #287fbb); color: #fff; border-color: #287fbb; }
+        #main-container .mobile-integrated-header { grid-template-columns: minmax(0, 1fr) auto; gap: 0.375rem; margin-bottom: 0.625rem !important; padding-bottom: 0.5rem !important; }
+        #main-container .mobile-integrated-header:is(.ride-active,.points-active) { grid-template-columns: minmax(0, 1fr); }
+        #main-container .mobile-integrated-tabs { display: grid !important; grid-template-columns: 1fr .66fr 1fr 1fr; gap: 0.1875rem; }
+        .mobile-integrated-tabs .mobile-nav-btn { min-width: 0; padding: 0.5rem 0.125rem !important; font-size: 0.875rem; }
+        .mobile-refresh-wrap .button { min-width: 3.125rem; min-height: 2.5rem; padding: 0.4375rem 0.5625rem; font-size: 0.8125rem; }
+        #mobile-my-ride-records-container > div { overflow-wrap: anywhere; }
+        #mobile-my-ride-records-container > div > div:first-child > div { flex-wrap: wrap; gap: 0.3125rem 0.5625rem !important; }
+        #mobile-my-ride-records-container > div > div:first-child span { white-space: nowrap; }
+        #mobile-my-ride-records-container > div > :nth-child(2) { background: #bfdaee !important; }
+        #mobile-my-ride-records-container > div > :last-child { font-size: 0.8125rem !important; line-height: 1.6; }
+        #mobile-my-ride-records-container > div:last-child { margin-bottom: 0 !important; }
+        #mobile-points-ranking-container .points-ranking-account-name { white-space: normal; overflow-wrap: anywhere; }
+        #mobile-ride-records-container, #mobile-points-ranking-container { padding: 0.4375rem !important; }
+        .point-note, .ride-verdict { word-break: keep-all; overflow-wrap: anywhere; }
+        .mobile-gain-date { grid-template-columns: minmax(0, 1fr) auto; }
+        #mobile-gain-records-container { padding: 0 !important; container-type: inline-size; }
+        #mobile-gain-records-container table { table-layout: auto !important; }
+        #mobile-gain-records-container thead { position: sticky; top: 0; background: #e3f2fd; }
+        #mobile-gain-records-container :is(th,td) { padding: 0.625rem 0.3125rem !important; line-height: 1.5; }
+        #mobile-gain-records-container :is(th,td):not(:nth-child(2)) { width: 1% !important; white-space: nowrap !important; font-variant-numeric: tabular-nums; }
+        #mobile-gain-records-container :is(th,td):nth-child(2) { overflow-wrap: anywhere; }
+        /* 窄表内账号单独一行，经验和摩拉保持完整数值。 */
+        @container (max-width: 19.125rem) {
+            #mobile-gain-records-container :is(tbody,table) { display: block; }
+            #mobile-gain-records-container thead { display: none; }
+            #mobile-gain-records-container tr { display: grid; grid-template-columns: 1.75rem minmax(0, 1fr) minmax(0, 1fr); gap: 0.25rem; align-items: center; padding: 0.5625rem 0.5rem; border-bottom: 0.0625rem solid #dcebf6; }
+            #mobile-gain-records-container tr td:nth-child(n) { width: auto !important; padding: 0 !important; text-align: left !important; border: none !important; }
+            #mobile-gain-records-container tr td:first-child { grid-row: 1 / 3; text-align: center !important; }
+            #mobile-gain-records-container td:nth-child(2) { grid-column: 2 / -1; font-weight: 700; }
+            #mobile-gain-records-container td:nth-child(3)::before { content: "经验 "; }
+            #mobile-gain-records-container td:nth-child(4)::before { content: "摩拉 "; }
+            #mobile-gain-records-container td:nth-child(n+3) { font-size: 0.75rem; color: #416b89; }
+        }
+
+        /* 截图和远程工具共用同一层面板，长文件名与路径可以完整换行。 */
+        #main-container.feature-remote .control-panel { padding: 0; border: none; background: none; box-shadow: none; }
+        #main-container.feature-remote .remote-panel { margin-top: 0 !important; }
+        .remote-auto-refresh { min-height: 2.5rem; cursor: pointer; white-space: nowrap; }
+        .remote-preview { min-height: 0; }
+        .remote-preview-caption { padding: 0.1875rem 0.375rem 0.375rem; margin: 0; text-align: center; line-height: 1.5; }
+        .remote-preview-empty { padding: 2.5rem 0.75rem; }
+        .remote-subnav { grid-template-columns: 1.24fr 1fr 1fr; gap: 0.25rem; }
+        .remote-subnav button, .remote-file-run, .remote-tool-actions .button { white-space: nowrap; padding-inline: 0.3125rem; }
+        #remote-tool-logs .form-group { display: grid; grid-template-columns: minmax(0, 1fr) 5.75rem; align-items: center; gap: 0.5rem; }
+        #remote-tool-logs .form-group label { margin: 0; }
+        #remote-log-kb { min-width: 0; width: 100%; padding: 0.375rem 0.5625rem; min-height: 2.5rem; }
+        .remote-file-browser, .remote-file-empty { min-height: 0; }
+        .remote-file-name, .remote-file-path, .remote-program-status, .remote-log-viewer-toolbar strong { white-space: normal; overflow-wrap: anywhere; line-height: 1.45; }
+        .remote-file-name { font-size: 0.8125rem; }
+        .remote-file-path { font-size: 0.75rem; }
+        .remote-log-viewer pre { min-height: 5.75rem; }
+        .remote-cmd-entry .button { min-width: 4.5rem; }
+        @media (aspect-ratio <= 12/25) {
+            .mobile-integrated-tabs .mobile-nav-btn { font-size: 0.8125rem; }
+            .remote-subnav button span { display: none; }
+            .remote-file-row { gap: 0.4375rem; padding: 0.5625rem 0.5rem; }
+        }
+        @media (aspect-ratio <= 3/7) {
+            #login-box { padding: 1.5rem 1.1875rem; }
+            .mobile-integrated-tabs .mobile-nav-btn { font-size: 0.75rem; padding-inline: 0 !important; }
+            .mobile-refresh-wrap .button { min-width: 2.75rem; padding-inline: 0.4375rem; }
+            .command-tabs .nav-tab { font-size: 0.75rem; }
+            .mobile-ride-filters select { min-width: 0 !important; }
+            .remote-tool-actions .button { font-size: 0.8125rem; }
+            .remote-subnav button { font-size: 0.75rem; }
+            .remote-preview-caption { font-size: 0.6875rem; }
+        }
+
+        /* 以同一套视口比例扩展可用区域。连接栏和团购筛选栏仍各自负责原有的吸顶范围。 */
+        .mobile-container, .mobile-container > *, .remote-tool-panel, .command-panel { min-width: 0; }
+        .current-connection-button { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; max-height: 4.25rem; overflow-y: auto; text-overflow: clip; }
+        .remote-icon-button, .remote-file-kind, .spinner, .points-ranking-rank { flex-shrink: 0; }
+        #main-container .command-panel .button-row { display: flex; justify-content: center; }
+        #main-container .command-panel .button-row .button { flex: 0 1 17rem; }
+        #main-container .mobile-tab-content > .points-ranking-container,
+        #main-container :is(#mobile-ride-records-container,#mobile-gain-records-container,#mobile-my-ride-records-container) { max-height: none !important; height: calc(100svh - 21rem) !important; }
+        #main-container .mobile-tab-content > #mobile-my-ride-records-container { height: calc(100svh - 16rem) !important; }
+        @media (aspect-ratio > 2/3) {
+            #main-container { width: 100%; max-width: none; }
+            .feature-nav button span { display: inline; margin: 0 .4rem 0 0; }
+            #mobile-my-ride-records-container { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr)); gap: .625rem; align-items: start; align-content: start; }
+            #mobile-my-ride-records-container > div { margin: 0 !important; }
+            #main-container .command-panel > div:not(.hidden) { width: min(100%, 37rem); margin: 0 auto; }
+            .mobile-ride-filters, .mobile-gain-toolbar, .point-tabs { max-width: 43rem; }
+        }
+        @media (aspect-ratio >= 1/1) {
+            #main-container:not(.hidden) {
+                display: grid;
+                grid-template-columns: clamp(8.5rem, 13vw, 12rem) minmax(0, 1fr);
+                gap: .75rem;
+                align-items: start;
+                align-content: start;
+                padding: .85rem;
+            }
+            #main-container > .mobile-appbar { grid-column: 1 / -1; margin: 0; }
+            #main-container > .feature-nav { grid-column: 1; grid-template-columns: minmax(0, 1fr); margin: 0; }
+            #main-container > .feature-nav button { padding: .6rem; min-height: 3rem; text-align: left; }
+            #main-container > :is(.integrated-section,.control-panel,#cmd-message) { grid-column: 2; margin: 0; }
+            #main-container .nav-tabs.command-tabs { width: min(100%, 37rem); margin-inline: auto; }
+            #main-container.feature-desktop .nav-tabs.command-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+            #main-container .mobile-integrated-tabs { max-width: 40rem; }
+            #main-container .mobile-tab-content > .points-ranking-container,
+            #main-container :is(#mobile-ride-records-container,#mobile-gain-records-container,#mobile-my-ride-records-container) { height: calc(100svh - 17.5rem) !important; }
+            #main-container .mobile-tab-content > #mobile-my-ride-records-container { height: calc(100svh - 11.25rem) !important; }
+            #main-container.feature-remote .remote-panel {
+                display: grid !important;
+                grid-template-columns: minmax(0, 1.25fr) minmax(20rem, 1fr);
+                grid-template-rows: auto auto auto auto 1fr;
+                gap: .625rem 1rem;
+                align-items: start;
+            }
+            .remote-panel > :is(.remote-panel-heading,.remote-preview,.remote-preview-toolbar,.remote-screenshot-status) { grid-column: 1; margin: 0; }
+            .remote-panel > .remote-subnav { grid-column: 2; grid-row: 1; margin: 0; }
+            .remote-panel > .remote-tool-panel { grid-column: 2; grid-row: 2 / 6; }
+            #main-container .remote-preview img { max-height: 59svh; }
+            .remote-panel .remote-file-browser { max-height: 42svh; }
+            .remote-panel .remote-preview-empty { padding: 14svh 1rem; }
+        }
+        /* 滚动条也随文字缩放，避免不同缩放倍率下为同一列表留出不同宽度。 */
+        ::-webkit-scrollbar { width: .5625rem; height: .5625rem; }
+        ::-webkit-scrollbar-track { background: #eaf4ff; border-radius: 1rem; }
+        ::-webkit-scrollbar-thumb { background: #9bc9f2; border: .125rem solid #eaf4ff; border-radius: 1rem; }
+        ::-webkit-scrollbar-thumb:hover { background: #6daee8; }
     </style>
 </head>
 <body>
@@ -1548,13 +1790,15 @@
             <label>密码</label>
             <input type="password" id="login-password" placeholder="请输入密码">
         </div>
-        <div class="checkbox-group">
-            <input type="checkbox" id="remember-password">
-            <label for="remember-password">记住密码</label>
-        </div>
-        <div class="checkbox-group">
-            <input type="checkbox" id="auto-login">
-            <label for="auto-login">自动登录</label>
+        <div class="login-options">
+            <div class="checkbox-group">
+                <input type="checkbox" id="remember-password">
+                <label for="remember-password">记住密码</label>
+            </div>
+            <div class="checkbox-group">
+                <input type="checkbox" id="auto-login">
+                <label for="auto-login">自动登录</label>
+            </div>
         </div>
         <div class="button-row">
             <button class="button button-primary" id="login-btn" onclick="startConnection()">连接</button>
@@ -1649,7 +1893,7 @@
                     暂无已上线用户
                 </div>
                 <div class="button-row">
-                    <button class="button button-danger" onclick="sendOfflineCommand()">下线</button>
+                    <button class="button button-danger" id="offline-action" onclick="sendOfflineCommand()">下线</button>
                 </div>
             </div>
 
@@ -1706,18 +1950,19 @@
             </div>
             </div>
 
-            <div class="remote-panel" style="margin-top:16px; border-top:1px solid #bfdbfe; padding-top:14px;">
+            <div class="remote-panel" style="margin-top:1rem; border-top:0.0625rem solid #bfdbfe; padding-top:0.875rem;">
                 <div class="remote-panel-heading">
                     <div><span class="remote-kicker">远程工作台</span><h2>桌面预览</h2></div>
-                    <span class="remote-hint">按需刷新</span>
+                    <label class="remote-auto-refresh"><input type="checkbox" id="remote-screenshot-auto" autocomplete="off" onchange="toggleScreenshotRefresh()">自动刷新</label>
                 </div>
                 <div class="remote-preview" id="remote-screenshot-result">
                     <div class="remote-preview-empty">点击刷新获取桌面截图</div>
                 </div>
                 <div class="remote-preview-toolbar">
                     <div class="remote-resolution"><label for="remote-screenshot-width">截图宽度（px）</label><input id="remote-screenshot-width" type="number" inputmode="numeric" min="360" max="3840" step="1" value="480"></div>
-                    <button class="button button-primary" onclick="requestRemoteScreenshot()">刷新截图</button>
+                    <button class="button button-primary" id="remote-screenshot-refresh" onclick="requestRemoteScreenshot()">刷新截图</button>
                 </div>
+                <p id="remote-screenshot-status" class="remote-screenshot-status">开启后，每张显示完成再等 1 秒刷新</p>
                 <div class="remote-subnav" role="tablist" aria-label="远程功能">
                     <button class="active" data-remote-tool="logs" onclick="switchRemoteTool('logs', this)"><span>▤</span>下载日志</button>
                     <button data-remote-tool="cmd" onclick="switchRemoteTool('cmd', this)"><span>⌘</span>CMD</button>
@@ -1765,14 +2010,14 @@
         <!-- 集成功能面板 -->
         <div class="section integrated-section">
             <!-- 导航栏 -->
-            <div class="mobile-integrated-header" style="display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #1976D2; margin-bottom: 10px; background-color: #f0f8ff; padding: 0 10px;">
-                <div class="mobile-integrated-tabs" style="display: flex;">
-                    <button onclick="mobileShowTab('rooms', this)" style="padding: 10px 16px; border: none; background: none; cursor: pointer; font-size: 14px; color: #1976D2; border-bottom: 2px solid #1976D2; margin-right: 8px; font-weight: bold;" class="mobile-nav-btn active">房间信息</button>
-                    <button onclick="mobileShowTab('points', this)" style="padding: 10px 16px; border: none; background: none; cursor: pointer; font-size: 14px; color: #666; border-bottom: 2px solid transparent; margin-right: 8px; font-weight: 500;" class="mobile-nav-btn">积分排行榜</button>
-                    <button onclick="mobileShowTab('ride', this)" style="padding: 10px 16px; border: none; background: none; cursor: pointer; font-size: 14px; color: #666; border-bottom: 2px solid transparent; margin-right: 8px; font-weight: 500;" class="mobile-nav-btn">发车记录</button>
-                    <button onclick="mobileShowTab('gain', this)" style="padding: 10px 16px; border: none; background: none; cursor: pointer; font-size: 14px; color: #666; border-bottom: 2px solid transparent; margin-right: 8px; font-weight: 500;" class="mobile-nav-btn">收益排行</button>
+            <div class="mobile-integrated-header">
+                <div class="mobile-integrated-tabs">
+                    <button onclick="mobileShowTab('rooms', this)" class="mobile-nav-btn active">房间信息</button>
+                    <button onclick="mobileShowTab('points', this)" class="mobile-nav-btn">积分</button>
+                    <button onclick="mobileShowTab('ride', this)" class="mobile-nav-btn">发车记录</button>
+                    <button onclick="mobileShowTab('gain', this)" class="mobile-nav-btn">收益排行</button>
                 </div>
-                <div class="mobile-refresh-wrap" style="display: flex; gap: 10px;">
+                <div class="mobile-refresh-wrap" style="display: flex; gap: 0.25rem;">
                     <button class="button button-secondary" onclick="mobileRefreshCurrentTab()">刷新</button>
                 </div>
             </div>
@@ -1780,12 +2025,24 @@
             <!-- 房间信息 -->
             <div id="mobile-rooms" class="mobile-tab-content">
                 <div class="rooms-container" id="mobile-my-ride-records-container">
-                    <p style="color: #999; text-align: center; margin-top: 30px;">暂无数据</p>
+                    <p style="color: #999; text-align: center; margin-top: 1.875rem;">暂无数据</p>
                 </div>
             </div>
 
             <!-- 积分排行榜 -->
             <div id="mobile-points" class="mobile-tab-content hidden">
+                <div class="point-tabs" role="group" aria-label="积分视图">
+                    <button id="point-ranking-tab" type="button" aria-pressed="true" onclick="switchPointView('ranking')">排行榜</button>
+                    <button id="point-history-tab" type="button" aria-pressed="false" onclick="switchPointView('history')">我的明细</button>
+                    <button type="button" id="new-points" onclick="loadPointHistory()" hidden>有新变动</button>
+                    <button type="button" class="point-refresh" onclick="mobileRefreshCurrentTab()">刷新</button>
+                </div>
+                <div id="my-point-history" class="points-ranking-container hidden">
+                    <strong id="my-point-balance"></strong>
+                    <div class="point-note">近 42 天 · 仅显示启用明细后实际记录的变动</div>
+                    <div id="my-point-rows"></div>
+                    <button id="more-points" type="button" onclick="loadPointHistory(nextPointBefore)" hidden>加载更多</button>
+                </div>
                 <div class="points-ranking-container" id="mobile-points-ranking-container">
                     <p class="points-ranking-empty">暂无积分数据</p>
                 </div>
@@ -1793,38 +2050,40 @@
 
             <!-- 发车记录 -->
             <div id="mobile-ride" class="mobile-tab-content hidden">
-                <div class="mobile-ride-filters" style="margin-bottom: 10px; display: flex; gap: 10px; flex-wrap: nowrap;">
-                    <select id="mobile-my-ride-filter-status" style="padding: 5px; flex: 1; min-width: 100px;" onchange="filterMyRideRecords()">
+                <div class="mobile-ride-filters" style="margin-bottom: 0.625rem; display: flex; gap: 0.625rem; flex-wrap: nowrap;">
+                    <select id="mobile-my-ride-filter-status" style="padding: 0.3125rem; flex: 1; min-width: 6.25rem;" onchange="filterMyRideRecords()">
                         <option value="all">所有状态</option>
                         <option value="completed">已完成</option>
+                        <option value="collecting">炸车收证中</option>
                         <option value="waiting_for_ready">等待中</option>
                         <option value="crashed">已炸车</option>
                         <option value="cancelled">已取消</option>
                     </select>
-                    <select id="mobile-my-ride-filter-room" style="padding: 5px; flex: 1; min-width: 100px;" onchange="filterMyRideRecords()">
+                    <select id="mobile-my-ride-filter-room" style="padding: 0.3125rem; flex: 1; min-width: 6.25rem;" onchange="filterMyRideRecords()">
                         <option value="all">所有房间</option>
                     </select>
+                    <button class="button button-secondary" onclick="loadMobileMyRideRecords()">刷新</button>
                 </div>
-                <div id="mobile-ride-records-container" style="overflow-y: auto; border: 1px solid #bbdefb; border-radius: 4px; background-color: white; padding: 10px;">
-                    <p style="color: #999; text-align: center; margin-top: 30px;">暂无发车记录</p>
+                <div id="mobile-ride-records-container" style="overflow-y: auto; border: 0.0625rem solid #bbdefb; border-radius: 0.25rem; background-color: white; padding: 0.625rem;">
+                    <p style="color: #999; text-align: center; margin-top: 1.875rem;">暂无发车记录</p>
                 </div>
             </div>
 
             <!-- 收益排行 -->
             <div id="mobile-gain" class="mobile-tab-content hidden">
-                <div class="mobile-gain-toolbar" style="margin-bottom: 10px;">
-                    <div class="mobile-gain-tabs" style="display: flex; gap: 5px; margin-bottom: 10px;">
+                <div class="mobile-gain-toolbar" style="margin-bottom: 0.625rem;">
+                    <div class="mobile-gain-tabs" style="display: flex; gap: 0.3125rem; margin-bottom: 0.625rem;">
                         <button class="button button-secondary" id="mobile-gain-tab-day" onclick="switchMobileGainTab('day')" style="background-color: #1976D2; color: white; flex: 1;">日榜</button>
                         <button class="button button-secondary" id="mobile-gain-tab-week" onclick="switchMobileGainTab('week')" style="flex: 1;">周榜</button>
                         <button class="button button-secondary" id="mobile-gain-tab-version" onclick="switchMobileGainTab('version')" style="flex: 1;">版榜</button>
                     </div>
-                    <div id="mobile-gain-date-section" class="mobile-gain-date" style="display: flex; gap: 10px;">
-                        <input type="date" id="mobile-gain-date-input" style="padding: 5px; flex: 1; min-width: 120px;">
+                    <div id="mobile-gain-date-section" class="mobile-gain-date">
+                        <input type="date" id="mobile-gain-date-input" style="padding: 0.3125rem; flex: 1; min-width: 7.5rem;">
                         <button class="button button-secondary" onclick="loadMobileGainRecords()">查询</button>
                     </div>
                 </div>
-                <div id="mobile-gain-records-container" style="overflow-y: auto; border: 1px solid #bbdefb; border-radius: 4px; background-color: white; padding: 10px;">
-                    <p style="color: #999; text-align: center; margin-top: 30px;">请选择日期查询收益排行榜</p>
+                <div id="mobile-gain-records-container" style="overflow-y: auto; border: 0.0625rem solid #bbdefb; border-radius: 0.25rem; background-color: white; padding: 0.625rem;">
+                    <p style="color: #999; text-align: center; margin-top: 1.875rem;">请选择日期查询收益排行榜</p>
                 </div>
             </div>
         </div>
@@ -1834,6 +2093,79 @@
     </div>
 
     <script>
+        // 用内容和相对位置恢复阅读进度。页面切走后保留锚点，等列表再次显示才测量。
+        function followViewport() {
+            if (typeof ResizeObserver !== 'function' || !document.scrollingElement) return;
+            const page = document.scrollingElement;
+            const lists = '#mobile-my-ride-records-container,#mobile-points-ranking-container,#my-point-history,#mobile-ride-records-container,#mobile-gain-records-container,.connection-list,.remote-file-browser,.remote-cmd-terminal,#online-user-list';
+            const positions = new WeakMap();
+            let width = innerWidth, height = innerHeight;
+            const topOf = box => box === page ? 0 : box.getBoundingClientRect().top;
+
+            function remember(box) {
+                if (width !== innerWidth || height !== innerHeight || !box.clientHeight) return;
+                const state = positions.get(box);
+                if (state?.waiting) return;
+                const max = box.scrollHeight - box.clientHeight;
+                if (box.scrollTop <= 0 || max <= 0) {
+                    positions.delete(box);
+                    return;
+                }
+                const top = topOf(box);
+                const point = Math.max(0, top) + Math.min(height, box.clientHeight) * .28;
+                const left = box === page ? width * .4 : box.getBoundingClientRect().left + box.clientWidth * .35;
+                let anchor = document.elementFromPoint(left, point);
+                if (anchor) anchor = anchor.closest('tr,.ride-card,.ride-record-item,.point-row,.schedule-item,.room-card,.user-item,.points-ranking-item,.remote-file-row,.online-user-item,.remote-whitelist-item,.log-entry') || anchor;
+                if (!box.contains(anchor) || anchor === box) anchor = null;
+                const relative = anchor ? (anchor.getBoundingClientRect().top - top) / box.clientHeight : 0;
+                positions.set(box, { anchor, relative, progress: box.scrollTop / max, bottom: max - box.scrollTop < 1 });
+            }
+
+            function restore(box) {
+                const state = positions.get(box);
+                if (!state || state.waiting) return;
+                if (!box.clientHeight) {
+                    state.waiting = new ResizeObserver(() => {
+                        if (!box.clientHeight && box.isConnected) return;
+                        state.waiting.disconnect();
+                        state.waiting = null;
+                        if (box.isConnected) restore(box);
+                    });
+                    state.waiting.observe(box);
+                    return;
+                }
+                if (state.anchor && (!box.contains(state.anchor) || !state.anchor.getClientRects().length)) {
+                    // 同一列表刷新可能替换整批卡片。仅在仍有滚动位置时按进度恢复，切页或重置列表不跳转。
+                    if (box === page || box.scrollTop <= 0) {
+                        positions.delete(box);
+                        return;
+                    }
+                    state.anchor = null;
+                }
+                const max = box.scrollHeight - box.clientHeight;
+                if (state.bottom) box.scrollTop = max;
+                else if (state.anchor) {
+                    box.scrollTop += state.anchor.getBoundingClientRect().top - topOf(box) - state.relative * box.clientHeight;
+                } else box.scrollTop = state.progress * max;
+            }
+            document.addEventListener('scroll', event => {
+                const box = event.target === document ? page : event.target;
+                if (box === page || box.matches?.(lists)) remember(box);
+            }, { capture: true, passive: true });
+            window.addEventListener('resize', () => {
+                if (width === innerWidth && height === innerHeight) return;
+                width = innerWidth;
+                height = innerHeight;
+                for (const box of document.querySelectorAll(lists)) restore(box);
+                restore(page);
+            });
+            // 滚动事件可能在切页后才派发，隐藏前先同步记下最后可见的位置。
+            return (scope = document) => {
+                for (const box of scope.querySelectorAll(lists)) remember(box);
+            };
+        }
+        const rememberVisibleLists = followViewport();
+
         const SERVER_URL = 'http://121.41.2.163:41013';
         let socket = null;
         let savedPassword = '';
@@ -1858,6 +2190,8 @@
         let remoteLogPreviewUrl = '';
         let remoteLogPreviewName = '';
         let remoteScreenshotUrl = '';
+        let activeScreenshotId = null;
+        let screenshotRefreshTimer = null;
         let remoteLogPayload = null;
         let remoteLogKind = 'client';
         let remoteLogPath = [];
@@ -1868,7 +2202,9 @@
             const cutoff = Date.now() - 2 * 60 * 1000;
             for (const [id, request] of remoteRequests.entries()) {
                 if (request.createdAt < cutoff) {
-                    if (id === activeRemoteCmdRequestId) {
+                    if (id === activeScreenshotId) {
+                        stopScreenshotRefresh('截图请求超时，请手动重试');
+                    } else if (id === activeRemoteCmdRequestId) {
                         finishRemoteCmdRequest(id, { success: false, output: '命令执行超时' });
                     } else {
                         if (id === scheduleRequestId) {
@@ -1898,12 +2234,13 @@
             const randomBytes = new Uint8Array(12);
             crypto.getRandomValues(randomBytes);
             const requestId = `remote-${Date.now()}-${Array.from(randomBytes, value => value.toString(16).padStart(2, '0')).join('')}`;
-            remoteRequests.set(requestId, { command, createdAt: Date.now() });
+            remoteRequests.set(requestId, { command, targetConnectionId: selectedConnectionId, createdAt: Date.now() });
             socket.emit('message', { type: 'mobile-command', data: { targetConnectionId: selectedConnectionId, command, requestId, params } });
             return requestId;
         }
 
         function switchRemoteTool(tool, button) {
+            rememberVisibleLists?.();
             document.querySelectorAll('.remote-tool-panel').forEach(panel => {
                 panel.classList.toggle('hidden', panel.id !== `remote-tool-${tool}`);
             });
@@ -1911,11 +2248,83 @@
             if (tool === 'executables' && remoteExecutablePayload === null) requestRemoteExecutables();
         }
 
+        function stopScreenshotRefresh(message = '') {
+            clearTimeout(screenshotRefreshTimer);
+            screenshotRefreshTimer = null;
+            const pending = remoteRequests.get(activeScreenshotId);
+            // 切换目标时仍按原桌面名和原请求编号停止，已传完等待解码的图片只需本机释放。
+            if (!message && pending?.command === 'get-screenshot' && !pending.imageUrl && socket?.connected && isLoggedIn) {
+                socket.emit('message', { type: 'mobile-command', data: {
+                    targetConnectionId: pending.targetConnectionId, command: 'cancel-screenshot', requestId: activeScreenshotId
+                } });
+            }
+            if (pending?.imageUrl) URL.revokeObjectURL(pending.imageUrl);
+            remoteRequests.delete(activeScreenshotId);
+            remoteTransfers.delete(activeScreenshotId);
+            activeScreenshotId = null;
+            document.getElementById('remote-screenshot-auto').checked = false;
+            document.getElementById('remote-screenshot-refresh').disabled = false;
+            const status = document.getElementById('remote-screenshot-status');
+            status.textContent = remoteScreenshotUrl
+                ? (message ? message + ' · ' : '') + '已停止，当前为上次截图'
+                : message || '开启后，每张显示完成再等 1 秒刷新';
+        }
+
+        function toggleScreenshotRefresh() {
+            if (document.getElementById('remote-screenshot-auto').checked) requestRemoteScreenshot();
+            else stopScreenshotRefresh();
+        }
+
         function requestRemoteScreenshot() {
+            if (document.hidden || !document.getElementById('main-container').classList.contains('feature-remote')) {
+                return stopScreenshotRefresh();
+            }
+            if (activeScreenshotId) return;
+            clearTimeout(screenshotRefreshTimer);
+            screenshotRefreshTimer = null;
             const input = document.getElementById('remote-screenshot-width');
             const maxWidth = Math.max(360, Math.min(3840, Math.round(Number(input.value) || 480)));
             input.value = String(maxWidth);
-            remoteRequest('get-screenshot', { maxWidth });
+            activeScreenshotId = remoteRequest('get-screenshot', { maxWidth });
+            if (!activeScreenshotId) return stopScreenshotRefresh('请先登录并选择控制连接');
+            document.getElementById('remote-screenshot-refresh').disabled = true;
+            document.getElementById('remote-screenshot-status').textContent = '正在获取截图…';
+        }
+
+        function displayRemoteScreenshot(requestId, request, blob) {
+            const image = document.createElement('img');
+            const caption = document.createElement('div');
+            const width = Number(request.screenshotMeta?.width);
+            const height = Number(request.screenshotMeta?.height);
+            caption.className = 'remote-preview-caption';
+            caption.textContent = Number.isFinite(width) && Number.isFinite(height) ? `${width} × ${height}` : '';
+            image.alt = '桌面截图';
+            image.onerror = () => {
+                if (activeScreenshotId === requestId) stopScreenshotRefresh('截图加载失败，请手动重试');
+            };
+            // 收齐分片后仍需等图片加载完。连接切换或关闭时丢弃旧回调，保留上一张可用图片。
+            image.onload = () => {
+                if (activeScreenshotId !== requestId) return;
+                const updated = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+                caption.textContent = [caption.textContent, '上次更新 ' + updated].filter(Boolean).join(' · ');
+                document.getElementById('remote-screenshot-result').replaceChildren(image, caption);
+                if (remoteScreenshotUrl) URL.revokeObjectURL(remoteScreenshotUrl);
+                remoteScreenshotUrl = request.imageUrl;
+                remoteRequests.delete(requestId);
+                activeScreenshotId = null;
+                document.getElementById('remote-screenshot-refresh').disabled = false;
+                const auto = document.getElementById('remote-screenshot-auto');
+                document.getElementById('remote-screenshot-status').textContent = auto.checked
+                    ? '已更新，1 秒后获取下一张' : '已更新 · 开启自动刷新后，每张显示完成再等 1 秒';
+                if (auto.checked) {
+                    screenshotRefreshTimer = setTimeout(() => {
+                        screenshotRefreshTimer = null;
+                        if (auto.checked) requestRemoteScreenshot();
+                    }, 1000);
+                }
+            };
+            request.imageUrl = URL.createObjectURL(blob);
+            image.src = request.imageUrl;
         }
 
         function requestRemoteLogFiles(kind = remoteLogKind) {
@@ -2010,6 +2419,7 @@
         }
 
         function resetRemoteControlState(clearResults = false) {
+            stopScreenshotRefresh();
             clearSchedules();
             selectedUser = null;
             onlineUsers = [];
@@ -2021,6 +2431,7 @@
             if (!clearResults) return;
             if (remoteScreenshotUrl) URL.revokeObjectURL(remoteScreenshotUrl);
             remoteScreenshotUrl = '';
+            document.getElementById('remote-screenshot-status').textContent = '开启后，每张显示完成再等 1 秒刷新';
             if (remoteLogPreviewUrl) URL.revokeObjectURL(remoteLogPreviewUrl);
             remoteLogPreviewUrl = '';
             remoteLogPreviewName = '';
@@ -2085,7 +2496,12 @@
             const requestId = data.requestId;
             if (!requestId) return;
             const request = remoteRequests.get(requestId);
-            if (!request) return;
+            if (!request || request.imageUrl) return;
+            if (request.command === 'get-screenshot') {
+                if (requestId !== activeScreenshotId) return;
+                if (data.dataType === 'error') return stopScreenshotRefresh(data.payload?.message || '截图获取失败，请手动重试');
+                if (data.dataType !== 'screenshot-meta' && data.dataType !== 'image') return;
+            } else if (data.dataType === 'image' || data.dataType === 'screenshot-meta') return;
             if (data.payload !== undefined) {
                 const payload = data.payload || {};
                 if (data.dataType === 'screenshot-meta') request.screenshotMeta = payload;
@@ -2129,7 +2545,8 @@
                 }
                 return;
             }
-            if (!data.chunk) return;
+            if (!data.chunk || !Number.isInteger(data.sequence) || data.sequence < 0 ||
+                !Number.isInteger(data.totalChunks) || data.sequence >= data.totalChunks) return;
             const bytes = data.chunk instanceof ArrayBuffer ? new Uint8Array(data.chunk) : (data.chunk instanceof Uint8Array ? data.chunk : new Uint8Array(data.chunk.data || data.chunk));
             let transfer = remoteTransfers.get(requestId);
             if (!transfer) {
@@ -2147,19 +2564,8 @@
             if (transfer.received < transfer.total) return;
             const blob = new Blob(transfer.chunks, { type: transfer.type === 'image' ? 'image/jpeg' : 'text/plain;charset=utf-8' });
             if (transfer.type === 'image') {
-                if (remoteScreenshotUrl) URL.revokeObjectURL(remoteScreenshotUrl);
-                remoteScreenshotUrl = URL.createObjectURL(blob);
-                const container = document.getElementById('remote-screenshot-result');
-                const screenshotMeta = request.screenshotMeta;
-                const image = document.createElement('img');
-                image.src = remoteScreenshotUrl;
-                image.alt = '桌面截图';
-                const caption = document.createElement('div');
-                caption.className = 'remote-preview-caption';
-                const width = Number(screenshotMeta?.width);
-                const height = Number(screenshotMeta?.height);
-                caption.textContent = Number.isFinite(width) && Number.isFinite(height) ? `${width} × ${height}` : '';
-                container.replaceChildren(image, caption);
+                remoteTransfers.delete(requestId);
+                return displayRemoteScreenshot(requestId, request, blob);
             } else if (transfer.type === 'log-tail') {
                 const fileName = (remoteRequests.get(requestId)?.filePath || 'remote-log.txt').split(/[\\/]/).pop();
                 showRemoteLogPreview(blob, fileName);
@@ -2574,7 +2980,11 @@
         }
 
         // 页面加载时检查自动登录
+        window.addEventListener('pagehide', () => stopScreenshotRefresh());
         window.addEventListener('load', function() {
+            document.addEventListener('visibilitychange', () => {
+                if (document.hidden) stopScreenshotRefresh();
+            });
             const savedAccount = localStorage.getItem('mobileAccount');
             const savedPassword = localStorage.getItem('mobilePassword');
             const autoLogin = localStorage.getItem('mobileAutoLogin') === 'true';
@@ -2622,6 +3032,7 @@
             }
             isLoggedIn = false;
             isLoggingIn = false;
+            clearPersonalRecords();
             loggedInAccountId = '';
             selectedConnectionId = null;
             connections = [];
@@ -2782,7 +3193,6 @@
         }
 
         function handleMessage(data) {
-            console.log('收到消息:', data);
 
             if (!data || !data.type) return;
 
@@ -2792,8 +3202,16 @@
                 renderConnections();
             } else if (data.type === 'mobile-command-result') {
                 const result = data.data || {};
+                // 切换连接或退出登录会清空请求，旧连接的迟到结果不能刷新新页面。
+                if (result.targetConnectionId && result.targetConnectionId !== selectedConnectionId) return;
+                if (result.requestId && !remoteRequests.has(result.requestId)) return;
+                if (result.requestId && result.requestId === activeScreenshotId) {
+                    if (!result.success) stopScreenshotRefresh(result.message || '截图获取失败，请手动重试');
+                    return;
+                }
                 if (result.success) {
-                    showCmdMessage(result.message || '命令已发送', 'success');
+                    if (result.requestId) remoteRequests.delete(result.requestId);
+                    showCmdMessage(result.message || '命令已发送', result.executed === false ? 'info' : 'success');
                     loadConnections();
                     if (selectedConnectionId) {
                         loadOnlineUsers();
@@ -2819,13 +3237,15 @@
                 });
             } else if (data.type === 'rooms-status') {
                 const rooms = data.data || {};
-                const allOnlineItems = data.allOnlineItems || [];
+                const allOnlineItems = [...(data.allOnlineItems || []), ...(data.pendingRequeues || [])];
                 if (selectedConnectionId) {
-                    onlineUsers = allOnlineItems.filter(user => user.connectionId === selectedConnectionId);
+                    onlineUsers = allOnlineItems.filter(user =>
+                        user.accountId === loggedInAccountId && user.connectionId === selectedConnectionId);
                 } else {
                     onlineUsers = [];
                 }
-                selectedUser = onlineUsers.find(user => selectedUser && user.uid === selectedUser.uid && user.room === selectedUser.room) || null;
+                selectedUser = onlineUsers.find(user => selectedUser && user.uid === selectedUser.uid &&
+                    user.room === selectedUser.room && user.cancelledRideId === selectedUser.cancelledRideId) || null;
                 renderOnlineUsers();
                 updateMobileRoomsDisplay(rooms);
             } else if (data.type === 'available-rooms') {
@@ -2842,8 +3262,14 @@
                 if (selectedConnectionId) {
                     loadOnlineUsers();
                 }
+            } else if (data.type === 'account-state') {
+                if (data.data?.account !== loggedInAccountId) return;
+                if (!document.getElementById('mobile-points').classList.contains('hidden')) onBackgroundPoints(data.data);
+                if (!document.getElementById('mobile-ride').classList.contains('hidden')) loadMobileMyRideRecords();
             } else if (data.type === 'points-ranking') {
                 updateMobilePointsRanking(data.data || []);
+            } else if (data.type === 'my-point-history') {
+                handlePointHistory(data);
             } else if (data.type === 'my-ride-records') {
                 handleMyRideRecords(data);
             } else if (data.type === 'gain-records') {
@@ -2872,7 +3298,7 @@
             if (!container) return;
 
             if (Object.keys(rooms).length === 0) {
-                container.innerHTML = '<p style="color: #999; text-align: center; margin-top: 30px;">暂无在线用户</p>';
+                container.innerHTML = '<p style="color: #999; text-align: center; margin-top: 1.875rem;">暂无在线用户</p>';
                 return;
             }
 
@@ -2887,25 +3313,25 @@
             container.innerHTML = '';
             for (const [roomName, roomInfo] of sortedRooms) {
                 const card = document.createElement('div');
-                card.style.cssText = 'border: 1px solid #bbdefb; border-radius: 4px; padding: 10px; margin-bottom: 10px; background-color: white;';
+                card.style.cssText = 'border: 0.0625rem solid #bbdefb; border-radius: 0.25rem; padding: 0.625rem; margin-bottom: 0.625rem; background-color: white;';
 
                 const roomHeader = document.createElement('div');
                 roomHeader.style.display = 'flex';
                 roomHeader.style.justifyContent = 'space-between';
                 roomHeader.style.alignItems = 'center';
-                roomHeader.style.marginBottom = '10px';
+                roomHeader.style.marginBottom = '0.625rem';
 
                 const roomTitle = document.createElement('h3');
                 roomTitle.textContent = roomName;
                 roomTitle.style.margin = '0';
-                roomTitle.style.fontSize = '16px';
+                roomTitle.style.fontSize = '1rem';
                 roomHeader.appendChild(roomTitle);
 
                 const roomProperties = document.createElement('div');
                 roomProperties.style.display = 'flex';
-                roomProperties.style.gap = '10px';
+                roomProperties.style.gap = '0.625rem';
                 roomProperties.style.color = '#1976d2';
-                roomProperties.style.fontSize = '12px';
+                roomProperties.style.fontSize = '0.75rem';
 
                 const modeText = {
                     'random': '顺序发车',
@@ -2929,20 +3355,20 @@
                 card.appendChild(roomHeader);
 
                 const divider = document.createElement('div');
-                divider.style.height = '1px';
+                divider.style.height = '0.0625rem';
                 divider.style.backgroundColor = '#1976d2';
-                divider.style.margin = '8px 0';
+                divider.style.margin = '0.5rem 0';
                 card.appendChild(divider);
 
                 const usersDiv = document.createElement('div');
-                usersDiv.style.fontSize = '12px';
+                usersDiv.style.fontSize = '0.75rem';
 
                 if (!roomInfo.users || roomInfo.users.length === 0) {
                     usersDiv.innerHTML = '<div style="color: #999;">暂无用户</div>';
                 } else {
                     roomInfo.users.forEach(user => {
                         const item = document.createElement('div');
-                        item.style.marginBottom = '4px';
+                        item.style.marginBottom = '0.25rem';
 
                         const hostIcon = user.notHost ? '' : ' 👑';
                         const maskedUid = maskUid(user.uid);
@@ -2958,6 +3384,7 @@
         }
 
         function maskUid(uid) {
+            uid = String(uid ?? '');
             if (!uid || uid.length <= 6) {
                 return uid;
             }
@@ -3022,7 +3449,10 @@
         function closeConnectionSelector(event) {
             if (event && event.target !== event.currentTarget) return;
             const modal = document.getElementById('connection-modal');
-            if (modal) modal.classList.add('hidden');
+            if (modal) {
+                rememberVisibleLists?.(modal);
+                modal.classList.add('hidden');
+            }
             document.body.classList.remove('connection-modal-open');
         }
 
@@ -3160,10 +3590,10 @@
                     item.addEventListener('click', () => selectSchedule(scheduleIdValue));
                     const content = document.createElement('div');
                     const name = document.createElement('div');
-                    name.style.cssText = 'font-weight:bold;margin-bottom:5px';
+                    name.style.cssText = 'font-weight:bold;margin-bottom:0.3125rem';
                     name.textContent = String(schedule.name || '未命名调度');
                     const triggerElement = document.createElement('div');
-                    triggerElement.style.cssText = 'font-size:0.8rem;color:#666;margin-bottom:3px';
+                    triggerElement.style.cssText = 'font-size:0.8rem;color:#666;margin-bottom:0.1875rem';
                     triggerElement.textContent = triggerDesc;
                     const actionElement = document.createElement('div');
                     actionElement.style.cssText = 'font-size:0.8rem;color:#666';
@@ -3215,6 +3645,8 @@
         }
 
         function switchMobileFeature(feature, button) {
+            rememberVisibleLists?.();
+            if (feature !== 'remote') stopScreenshotRefresh();
             const main = document.getElementById('main-container');
             if (!main) return;
             main.classList.remove('feature-online', 'feature-info', 'feature-desktop', 'feature-remote');
@@ -3232,6 +3664,7 @@
         }
 
         function switchTab(tabName) {
+            rememberVisibleLists?.();
             document.querySelectorAll('.nav-tab').forEach(tab => {
                 tab.classList.remove('active');
             });
@@ -3250,6 +3683,10 @@
         }
 
         function mobileShowTab(tabId, button) {
+            rememberVisibleLists?.();
+            const header = document.querySelector('.mobile-integrated-header');
+            header.classList.toggle('ride-active', tabId === 'ride');
+            header.classList.toggle('points-active', tabId === 'points');
             // 隐藏所有标签内容
             document.querySelectorAll('.mobile-tab-content').forEach(content => {
                 content.classList.add('hidden');
@@ -3305,7 +3742,110 @@
             });
         }
 
+        let pointView = 'ranking';
+        let nextPointBefore = null;
+        let latestPointSequence = null;
+        let readingOlderPoints = false;
+
+        function onBackgroundPoints(data) {
+            if (pointView !== 'history') return loadMobilePointsRanking();
+            if (data.pointSequence != null && data.pointSequence === latestPointSequence) return;
+            if (readingOlderPoints || document.getElementById('my-point-history').scrollTop > 0) {
+                document.getElementById('my-point-balance').textContent = '当前积分 ' + data.points;
+                document.getElementById('new-points').hidden = false;
+                return;
+            }
+            loadPointHistory();
+        }
+
+        function switchPointView(view) {
+            rememberVisibleLists?.();
+            pointView = view;
+            const history = view === 'history';
+            document.getElementById('mobile-points-ranking-container').classList.toggle('hidden', history);
+            document.getElementById('my-point-history').classList.toggle('hidden', !history);
+            document.getElementById('point-ranking-tab').setAttribute('aria-pressed', String(!history));
+            document.getElementById('point-history-tab').setAttribute('aria-pressed', String(history));
+            loadMobilePointsRanking();
+        }
+
+        function clearPersonalRecords() {
+            nextPointBefore = null;
+            latestPointSequence = null;
+            readingOlderPoints = false;
+            document.getElementById('new-points').hidden = true;
+            window.myRideRecordsData = [];
+            for (const id of ['my-point-rows', 'my-point-balance', 'mobile-ride-records-container']) {
+                const node = document.getElementById(id);
+                if (node) node.textContent = '';
+            }
+            document.getElementById('more-points').hidden = true;
+            switchPointView('ranking');
+        }
+
+        function loadPointHistory(before = null) {
+            if (!socket?.connected || !isLoggedIn) return;
+            nextPointBefore = before;
+            if (before != null) readingOlderPoints = true;
+            document.getElementById('more-points').disabled = true;
+            socket.emit('message', { type: 'get-my-point-history', before });
+        }
+
+        function signedPoints(value) {
+            return value > 0 ? '+' + value : String(value);
+        }
+
+        function pointRow(entry, showRide) {
+            const delta = entry.after - entry.before;
+            const refund = delta < 0 ? '撤回基础加分' : delta > 0 ? '返还基础扣分' : '基础分冲回';
+            const labels = { ride: '发车结算', refund, compensation: '非过错方补偿', penalty: '过错方扣分', admin: '管理员调分' };
+            const label = Object.hasOwn(labels, entry.kind) ? labels[entry.kind] : '积分变动';
+            const time = new Date(entry.at).toLocaleString('zh-CN', { hour12: false });
+            const split = entry.kind === 'ride' ? '基础 ' + signedPoints(entry.base) + '，首程奖励 ' + signedPoints(entry.bonus) :
+                entry.kind === 'refund' ? '只调整基础分，已获首程奖励保留' : '';
+            const extra = [showRide && entry.rideId, split].filter(Boolean).join(' · ');
+            return '<div class="point-row"><div><b>' + label + '</b><small>' + escapeRemoteText(time) + '</small>' +
+                (extra ? '<small>' + escapeRemoteText(extra) + '</small>' : '') + '</div><div><b class="' +
+                (delta < 0 ? 'points-minus' : 'points-plus') + '">' + escapeRemoteText(signedPoints(delta)) +
+                '</b><small>' + escapeRemoteText(entry.before) + ' → ' + escapeRemoteText(entry.after) + '</small></div></div>';
+        }
+
+        function handlePointHistory(message) {
+            if (!isLoggedIn || message.accountId !== loggedInAccountId || pointView !== 'history' ||
+                message.before !== nextPointBefore || !Array.isArray(message.data)) return;
+            document.getElementById('my-point-balance').textContent = '当前积分 ' + message.points;
+            const rows = document.getElementById('my-point-rows');
+            if (message.before === null) {
+                latestPointSequence = message.pointSequence ?? message.data[0]?.serial ?? 0;
+                readingOlderPoints = false;
+                document.getElementById('new-points').hidden = true;
+                rows.innerHTML = '';
+                document.getElementById('my-point-history').scrollTop = 0;
+            }
+            for (const entry of message.data) rows.insertAdjacentHTML('beforeend', pointRow(entry, true));
+            if (!rows.children.length) rows.textContent = '暂无积分明细';
+            nextPointBefore = message.nextBefore;
+            const more = document.getElementById('more-points');
+            more.hidden = nextPointBefore == null;
+            more.disabled = false;
+        }
+
+        function renderRidePointDetails(record) {
+            if (record.status === 'cancelled') return '<div class="point-note">已取消，未结算发车积分</div>';
+            if (!['completed', 'crashed'].includes(record.status)) return '';
+            const entries = record.myPointChanges;
+            if (!Array.isArray(entries) || !entries.length) return '<div class="point-note">未记录本车积分明细</div>';
+            // 期间可能有管理调分或其他车次，只合计本车实际提交的各笔变动。
+            const net = entries.reduce((sum, row) => sum + (row.after - row.before), 0);
+            const complete = entries.some(row => row.kind === 'ride');
+            const label = complete ? '本车净变动 ' : '已记录变动（缺发车明细） ';
+            const pending = rideDisplayStatus(record) === 'collecting' ? ' · 待归责' : '';
+            return '<details class="ride-points"><summary>' + label + escapeRemoteText(signedPoints(net)) + ' 分' + pending +
+                '</summary>' + entries.map(entry => pointRow(entry, false)).join('') + '</details>';
+        }
+
         function loadMobilePointsRanking() {
+            if (pointView === 'history') return loadPointHistory();
             if (!socket || !socket.connected) return;
             socket.emit('message', {
                 type: 'get-points-ranking'
@@ -3337,7 +3877,7 @@
             // 显示/隐藏日期选择
             const dateSection = document.getElementById('mobile-gain-date-section');
             if (dateSection) {
-                dateSection.style.display = tab === 'day' ? 'flex' : 'none';
+                dateSection.style.display = tab === 'day' ? 'grid' : 'none';
             }
 
             // 加载对应标签的数据
@@ -3369,24 +3909,23 @@
         }
 
         function handleMobileGainRecords(data) {
-            console.log('收到收益记录数据:', data);
 
             const container = document.getElementById('mobile-gain-records-container');
             if (!container) return;
 
             if (!data.data || data.data.length === 0) {
-                container.innerHTML = '<p style="color: #999; text-align: center; margin-top: 30px;">暂无收益排行榜</p>';
+                container.innerHTML = '<p style="color: #999; text-align: center; margin-top: 1.875rem;">暂无收益排行榜</p>';
                 return;
             }
 
             let html = `
-                <table style="width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed;">
+                <table style="width: 100%; border-collapse: collapse; font-size: 0.8125rem; table-layout: fixed;">
                     <thead>
                         <tr style="background-color: #e3f2fd;">
-                            <th style="width: 45px; padding: 6px; text-align: center; border-bottom: 1px solid #bbdefb; font-size: 12px;">排行</th>
-                            <th style="flex: 1; padding: 6px; text-align: left; border-bottom: 1px solid #bbdefb; font-size: 12px;">用户-游戏账户</th>
-                            <th style="width: 75px; padding: 6px; text-align: right; border-bottom: 1px solid #bbdefb; font-size: 12px;">经验</th>
-                            <th style="width: 75px; padding: 6px; text-align: right; border-bottom: 1px solid #bbdefb; font-size: 12px;">摩拉</th>
+                            <th style="width: 2.8125rem; padding: 0.375rem; text-align: center; border-bottom: 0.0625rem solid #bbdefb; font-size: 0.75rem;">排行</th>
+                            <th style="flex: 1; padding: 0.375rem; text-align: left; border-bottom: 0.0625rem solid #bbdefb; font-size: 0.75rem;">用户-游戏账户</th>
+                            <th style="width: 4.6875rem; padding: 0.375rem; text-align: right; border-bottom: 0.0625rem solid #bbdefb; font-size: 0.75rem;">经验</th>
+                            <th style="width: 4.6875rem; padding: 0.375rem; text-align: right; border-bottom: 0.0625rem solid #bbdefb; font-size: 0.75rem;">摩拉</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -3396,10 +3935,10 @@
                 const rowStyle = item.isSelf ? 'background-color: #fff9c4;' : '';
                 html += `
                     <tr style="${rowStyle}">
-                        <td style="width: 45px; padding: 6px; text-align: center; border-bottom: 1px solid #e0e0e0; font-weight: bold; color: #1976D2;">${index + 1}</td>
-                        <td style="flex: 1; padding: 6px; text-align: left; border-bottom: 1px solid #e0e0e0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeRemoteText(item.displayName)}</td>
-                        <td style="width: 75px; padding: 6px; text-align: right; border-bottom: 1px solid #e0e0e0;">${escapeRemoteText(item.expGain.toLocaleString())}</td>
-                        <td style="width: 75px; padding: 6px; text-align: right; border-bottom: 1px solid #e0e0e0;">${escapeRemoteText(item.moraGain.toLocaleString())}</td>
+                        <td style="width: 2.8125rem; padding: 0.375rem; text-align: center; border-bottom: 0.0625rem solid #e0e0e0; font-weight: bold; color: #1976D2;">${index + 1}</td>
+                        <td style="flex: 1; padding: 0.375rem; text-align: left; border-bottom: 0.0625rem solid #e0e0e0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeRemoteText(item.displayName)}</td>
+                        <td style="width: 4.6875rem; padding: 0.375rem; text-align: right; border-bottom: 0.0625rem solid #e0e0e0;">${escapeRemoteText(item.expGain.toLocaleString())}</td>
+                        <td style="width: 4.6875rem; padding: 0.375rem; text-align: right; border-bottom: 0.0625rem solid #e0e0e0;">${escapeRemoteText(item.moraGain.toLocaleString())}</td>
                     </tr>
                 `;
             });
@@ -3427,6 +3966,7 @@
         }
 
         function renderOnlineUsers() {
+            document.getElementById('offline-action').textContent = selectedUser?.cancelledRideId ? '取消自动上线' : '下线';
             const loadingEl = document.getElementById('offline-loading');
             const listEl = document.getElementById('online-user-list');
             const noUserEl = document.getElementById('no-online-user');
@@ -3450,7 +3990,7 @@
                     item.onclick = () => selectOnlineUser(user.uid, user.room);
                     const info = document.createElement('div');
                     const name = document.createElement('div');
-                    name.textContent = user.username;
+                    name.textContent = user.username + (user.cancelledRideId ? ' · 待自动重排' : '');
                     const detail = document.createElement('div');
                     detail.style.cssText = 'font-size: 0.8rem; color: #666;';
                     detail.textContent = `UID: ${user.uid} - 房间: ${user.room}`;
@@ -3463,6 +4003,7 @@
 
         function selectOnlineUser(uid, room) {
             selectedUser = onlineUsers.find(user => user.uid === uid && user.room === room);
+            document.getElementById('offline-action').textContent = selectedUser?.cancelledRideId ? '取消自动上线' : '下线';
             document.querySelectorAll('.online-user-item').forEach(item => {
                 if (item.dataset.id === uid && item.dataset.room === room) {
                     item.classList.add('selected');
@@ -3473,16 +4014,16 @@
         }
 
         function handleMyRideRecords(data) {
-            console.log('收到我的发车记录数据:', data);
+            if (data.accountId != null && data.accountId !== loggedInAccountId) return;
 
             if (data.data && Array.isArray(data.data)) {
                 window.myRideRecordsData = data.data;
                 updateMyRideRoomFilter(window.myRideRecordsData);
-                filterMyRideRecords();
+                filterMyRideRecords(true);
             } else {
                 const container = document.getElementById('mobile-ride-records-container');
                 if (container) {
-                    container.innerHTML = '<p style="color: #999; text-align: center; margin-top: 30px;">暂无发车记录</p>';
+                    container.innerHTML = '<p style="color: #999; text-align: center; margin-top: 1.875rem;">暂无发车记录</p>';
                 }
             }
         }
@@ -3508,12 +4049,97 @@
             }
         }
 
-        function filterMyRideRecords() {
+        function rideDisplayStatus(record) {
+            return record.status === 'completed' && record.pendingCrashReports?.length ? 'collecting' : record.status;
+        }
+
+        // 只展示服务端已保存的结论。报告、旧名单和同账号的其他席位都不能替代最终判责。
+        function renderRideCrashDetails(record, ownAccount) {
+            const collecting = rideDisplayStatus(record) === 'collecting';
+            if (record.status !== 'crashed' && !collecting) return '';
+            const riders = record.riders || [];
+            const participant = uid => {
+                const index = riders.findIndex(r => uid != null && String(r.uid) === String(uid));
+                const seat = index === -1 ? '未知席位' : (index + 1) + '号 ' + (riders[index].username || '未知');
+                return seat + ' (UID ' + maskUid(uid) + ')';
+            };
+            const reasons = {
+                'verified-missing': '房主确认的缺席席位',
+                'all-guests-failed': '全部队员均报告入场失败',
+                'reported-failures': '队员报告入场失败，排除已确认入场的席位'
+            };
+            const types = {
+                playerTimeoutEnterWorld: '超时未能进入房主世界', waitForExpectedPlayers: '等待预期人数超时',
+                hostTimeoutEnterWorld: '房主超时未进入世界', playerDisconnected: '队员断开连接',
+                hostDisconnected: '房主断开连接', unknown: '未知原因'
+            };
+            const verdict = record.crashVerdict;
+            const reports = collecting ? record.pendingCrashReports : record.crashReports;
+            const lines = ['车次：' + (record.rideId || '未知')];
+            let sharedAccount = false;
+            let summary = collecting ? '收证中，尚未判责' :
+                verdict?.status === 'unresolved' ? '证据不足，未判责' : '历史记录未保存归责结论';
+            if (collecting) {
+                lines.push('正在收集炸车报告，等待服务端归责');
+            } else if (verdict?.status === 'attributed' && Array.isArray(verdict.atFaultUids) && verdict.atFaultUids.length) {
+                lines.push('最终过错方：' + verdict.atFaultUids.map(participant).join('、'));
+                lines.push('归责依据：' + (Object.hasOwn(reasons, verdict.reason) ? reasons[verdict.reason] : '未记录'));
+                const mine = riders.flatMap((r, i) => r.accountId === ownAccount ? [i + 1] : []);
+                const faults = new Set(verdict.atFaultUids.map(String));
+                summary = mine.length ? '我的席位：' + mine.map(seat => {
+                    const uid = riders[seat - 1].uid;
+                    return seat + ' 号' + (uid == null ? '无法核对' : faults.has(String(uid)) ? '判责' : '未判责');
+                }).join('，') : '未找到我的席位';
+                if (mine.length > 1) {
+                    sharedAccount = true;
+                    lines.push('我的席位 ' + mine.join('、') + ' 共用账号，积分与冻结按账号计算，责任以过错席位为准。');
+                }
+            } else {
+                lines.push(verdict?.status === 'unresolved' ? '证据不足，无法确定过错方' : '历史记录未保存归责结论');
+            }
+            for (const report of Array.isArray(reports) ? reports : []) {
+                if (!report) continue;
+                const type = report.crashType || 'unknown';
+                lines.push('', '报告人：' + (report.uid != null ? participant(report.uid) : report.reporter?.username || '未知'),
+                    '报告原因：' + (Object.hasOwn(types, type) ? types[type] : type));
+                for (const [label, uids, names] of [['已进入', report.enteredUids, report.enteredPlayers], ['未进入', report.missingUids, report.notEnteredPlayers]]) {
+                    if (Array.isArray(uids)) lines.push(label + '：' + (uids.map(participant).join('、') || '无'));
+                    else if (Array.isArray(names) && names.length) lines.push(label + '（旧版报告）：' + names.join('、'));
+                }
+                if (report.description) lines.push('说明：' + report.description);
+            }
+            return '<div class="ride-verdict">' + escapeRemoteText(summary) + (sharedAccount ? '<span class="ride-shared"> · 同账号结算</span>' : '') + '</div>' +
+                '<details class="ride-crash" style="margin-top:0.5rem;font-size:0.8125rem;line-height:1.65;overflow-wrap:anywhere">' +
+                '<summary style="cursor:pointer;color:#a73324;font-weight:600">炸车详情</summary>' +
+                '<div class="ride-crash-body">' + lines.map(line => escapeRemoteText(line)).join('<br>') + '</div></details>';
+        }
+
+        // 后台刷新时按车次恢复展开项与首个可见卡片的位置。主动更换筛选条件时从头展示。
+        function rideReadingPosition(container) {
+            if (!container.children?.length) return null;
+            const top = container.getBoundingClientRect().top;
+            const state = { opened: new Map(), scroll: container.scrollTop };
+            for (const card of container.children) {
+                const id = card.dataset.rideId;
+                if (!id) continue;
+                const opened = [...card.querySelectorAll('details[open]')].map(node => node.className);
+                if (opened.length) state.opened.set(id, opened);
+                if (state.anchor || !container.clientHeight) continue;
+                const rect = card.getBoundingClientRect();
+                if (rect.bottom > top && (state.scroll > 0 || opened.length)) {
+                    state.anchor = id;
+                    state.offset = rect.top - top;
+                }
+            }
+            return state;
+        }
+
+        function filterMyRideRecords(preserve = false) {
             const container = document.getElementById('mobile-ride-records-container');
             if (!container) return;
 
             if (!window.myRideRecordsData || !Array.isArray(window.myRideRecordsData)) {
-                container.innerHTML = '<p style="color: #999; text-align: center; margin-top: 30px;">暂无发车记录</p>';
+                container.innerHTML = '<p style="color: #999; text-align: center; margin-top: 1.875rem;">暂无发车记录</p>';
                 return;
             }
 
@@ -3521,7 +4147,7 @@
             const roomFilter = document.getElementById('mobile-my-ride-filter-room').value;
 
             let filteredRecords = window.myRideRecordsData.filter(record => {
-                if (statusFilter !== 'all' && record.status !== statusFilter) {
+                if (statusFilter !== 'all' && rideDisplayStatus(record) !== statusFilter) {
                     return false;
                 }
                 if (roomFilter !== 'all' && record.roomName !== roomFilter) {
@@ -3531,52 +4157,53 @@
             });
 
             if (filteredRecords.length === 0) {
-                container.innerHTML = '<p style="color: #999; text-align: center; margin-top: 30px;">暂无发车记录</p>';
+                container.innerHTML = '<p style="color: #999; text-align: center; margin-top: 1.875rem;">暂无发车记录</p>';
                 return;
             }
 
+            const state = preserve ? rideReadingPosition(container) : null;
+            let anchor = null;
             container.innerHTML = '';
             filteredRecords.forEach(record => {
                 const recordDiv = document.createElement('div');
-                recordDiv.style.cssText = 'border: 2px solid #bbdefb; border-radius: 8px; padding: 12px; margin-bottom: 15px; background-color: #ffffff;';
-
-                if (record.status === 'completed') {
-                    recordDiv.style.borderColor = '#1976D2';
-                } else if (record.status === 'crashed' || record.status === 'cancelled') {
-                    recordDiv.style.borderColor = '#f44336';
-                } else if (record.status === 'waiting_for_ready') {
-                    recordDiv.style.borderColor = '#4CAF50';
-                }
-
+                recordDiv.className = 'ride-card';
+                const status = rideDisplayStatus(record);
+                const statusMap = { completed: '已完成', collecting: '炸车收证中', crashed: '已炸车', cancelled: '已取消', waiting_for_ready: '等待中', waiting_for_launch: '等待启动确认', starting: '启动中' };
+                const knownStatus = Object.hasOwn(statusMap, status);
                 const startTime = new Date(record.createdAt).toLocaleString('zh-CN', {
-                    year: 'numeric',
-                    month: '2-digit',
-                    day: '2-digit',
-                    hour: '2-digit',
-                    minute: '2-digit',
-                    second: '2-digit'
+                    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit',
+                    minute: '2-digit', second: '2-digit', hour12: false
                 });
-
-                const host = record.riders && record.riders.length > 0 ? record.riders[0] : null;
-                const members = record.riders && record.riders.length > 1 ? record.riders.slice(1) : [];
-                const isHost = host && host.accountId === loggedInAccountId;
-
+                const riders = record.riders || [];
+                const roles = riders.flatMap((rider, index) =>
+                    rider.accountId === loggedInAccountId ? [index === 0 ? '房主' : '队员' + (index + 1)] : []);
+                const members = riders.map((rider, index) =>
+                    '<div class="ride-person"><b>' + (index ? '队员' + (index + 1) : '房主') + '</b><span>' +
+                    escapeRemoteText(rider.accountId || '未知') + ' · ' + escapeRemoteText(rider.username || '未知') +
+                    '</span><small>UID ' + escapeRemoteText(maskUid(rider.uid)) + '</small></div>').join('');
                 recordDiv.innerHTML = `
-                    <div style="display: flex; justify-content: space-between; align-items: center;">
-                        <div>
-                            <strong>${escapeRemoteText(record.roomName || '未知房间')}</strong>
-                            ${isHost ? '<span style="color: #f44336; margin-left: 8px;">[房主]</span>' : '<span style="color: #4CAF50; margin-left: 8px;">[队员]</span>'}
-                        </div>
-                        <span style="color: #666; font-size: 12px;">${startTime}</span>
+                    <div class="ride-top">
+                        <strong>${escapeRemoteText(record.roomName || '未知房间')}</strong>
+                        <span class="ride-badge ${knownStatus ? status : ''}">${knownStatus ? statusMap[status] : escapeRemoteText(status || '未知')}</span>
                     </div>
-                    <div style="margin-top: 8px; font-size: 13px; color: #666;">
-                        <div>房主: ${host ? `${escapeRemoteText(host.accountId || '未知')}-${escapeRemoteText(host.username)} (UID: ${escapeRemoteText(maskUid(host.uid))})` : '无'}</div>
-                        <div>队员: ${members.length > 0 ? members.map(m => `${escapeRemoteText(m.accountId || '未知')}-${escapeRemoteText(m.username)} (UID: ${escapeRemoteText(maskUid(m.uid))})`).join(', ') : '无'}</div>
-                        <div>状态: ${record.status === 'completed' ? '已完成' : record.status === 'crashed' ? '已炸车' : record.status === 'cancelled' ? '已取消' : record.status === 'waiting_for_ready' ? '等待中' : escapeRemoteText(record.status)}</div>
+                    <div class="ride-meta"><span>我的身份 · ${roles.join('、') || '未知席位'}</span><time>${startTime}</time></div>
+                    <div class="ride-team">${members}</div>
+                    <div class="ride-actions">
+                        ${renderRidePointDetails(record)}
+                        ${renderRideCrashDetails(record, loggedInAccountId)}
                     </div>
                 `;
+                recordDiv.dataset.rideId = record.rideId || '';
+                const opened = state?.opened.get(record.rideId);
+                if (opened) {
+                    for (const node of recordDiv.querySelectorAll('details')) node.open = opened.includes(node.className);
+                }
+                if (state?.anchor && state.anchor === record.rideId) anchor = recordDiv;
                 container.appendChild(recordDiv);
             });
+            if (anchor) {
+                container.scrollTop += anchor.getBoundingClientRect().top - container.getBoundingClientRect().top - state.offset;
+            } else container.scrollTop = state?.scroll || 0;
         }
 
         function sendOnlineCommand() {
@@ -3599,19 +4226,11 @@
                 return;
             }
 
-            socket.emit('message', {
-                type: 'mobile-command',
-                data: {
-                    targetConnectionId: selectedConnectionId,
-                    command: 'online',
-                    params: {
-                        uid: uid,
-                        roomName: roomName,
-                        username: username,
-                        notHost: notHost
-                    }
-                }
-            });
+            if (!roomName) {
+                showCmdMessage('请选择上线房间');
+                return;
+            }
+            remoteRequest('online', { uid, roomName, username, notHost });
         }
 
         function sendOfflineCommand() {
@@ -3629,17 +4248,9 @@
                 return;
             }
 
-            socket.emit('message', {
-                type: 'mobile-command',
-                data: {
-                    targetConnectionId: selectedConnectionId,
-                    command: 'offline',
-                    params: {
-                        uid: selectedUser.uid,
-                        roomName: selectedUser.room,
-                        username: selectedUser.username
-                    }
-                }
+            remoteRequest('offline', {
+                uid: selectedUser.uid, roomName: selectedUser.room, username: selectedUser.username,
+                cancelledRideId: selectedUser.cancelledRideId
             });
         }
 
