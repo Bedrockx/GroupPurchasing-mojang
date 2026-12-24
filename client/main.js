@@ -638,6 +638,14 @@ ipcMain.handle('save-image-file', async (_event, { filePath, base64 }) => {
 const releaseOrigin = 'http://121.41.2.163:41013';
 let activeUpdate = null;
 
+// 路径只通过参数传递。重启的新客户端必须按正常 Electron 模式启动。
+const updaterHost = `
+  delete process.env.ELECTRON_RUN_AS_NODE;
+  const result = require('node:child_process').spawnSync('powershell.exe',
+    [...process.argv.slice(1), String(process.pid)], { windowsHide: true, stdio: 'ignore' });
+  process.exitCode = result.status ?? 1;
+`;
+
 ipcMain.handle('cancel-update', (_event, id) => {
   if (activeUpdate?.id === id && !activeUpdate.committed) activeUpdate.controller.abort();
 });
@@ -673,9 +681,15 @@ ipcMain.handle('install-update', async (event, { id, kind, folder }) => {
     progress({ phase: '正在解压并校验更新包…' });
     await new Promise((resolve, reject) => {
       controller.signal.throwIfAborted();
-      const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-File', path.join(installDir, 'updater.ps1'), archive, target, kind, String(isMain), 'handshake'],
-        { detached: isMain, stdio: 'ignore', windowsHide: true });
+      const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', path.join(installDir, 'updater.ps1'), archive, target, kind, String(isMain), 'handshake'];
+      // Windows PowerShell 直接脱离控制台可能在执行脚本前退出。桌面自更新由独立的
+      // Electron Node 进程等待安装结束，避免客户端退出时带走更新器或占用 app.asar。
+      const child = isMain
+        ? spawn(process.execPath, ['-e', updaterHost, '--', ...args], {
+          detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+        })
+        : spawn('powershell.exe', args, { stdio: 'ignore', windowsHide: true });
       let timer;
       const stop = () => { clearInterval(timer); controller.signal.removeEventListener('abort', cancel); };
       const cancel = () => {

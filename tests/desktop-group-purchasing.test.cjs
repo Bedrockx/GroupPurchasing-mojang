@@ -1169,3 +1169,68 @@ for (const change of ['删除', '改路径', '回执前改路径', '原样重读
         assert.equal(d.run('pendingFileControls.size'),0);
     });
 }
+
+// 仅在指定了本次打包的 upload 目录时运行。更新器会删除 ZIP，因此只传入临时副本。
+if (process.env.MOJANG_UPDATE_DIR) {
+    const { spawnSync } = require('node:child_process');
+    const os = require('node:os');
+    const upload = path.resolve(process.env.MOJANG_UPDATE_DIR);
+    const root = path.resolve(__dirname, '..');
+
+    function updateFixture(t, file) {
+        const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'mojang-zip-'));
+        t.after(() => {
+            if (path.dirname(parent) === path.resolve(os.tmpdir()) && path.basename(parent).startsWith('mojang-zip-')) {
+                fs.rmSync(parent, { recursive: true, force: true, maxRetries: 3 });
+            }
+        });
+        const dir = path.join(parent, '更新测试 [含空格] ');
+        const target = dir + '长'.repeat(Math.max(1, 160 - dir.length));
+        fs.mkdirSync(target);
+        const archive = path.join(parent, 'package.zip');
+        fs.copyFileSync(path.join(upload, file), archive);
+        function install(kind, mode) {
+            const result = spawnSync('powershell.exe', [
+                '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', path.join(root, 'client/updater.ps1'), archive, target, kind, 'false', mode
+            ], { windowsHide: true, timeout: 90000, stdio: 'ignore' });
+            if (result.error) throw result.error;
+            assert.equal(fs.existsSync(archive + '.ready'), false);
+            return { status: result.status, log: fs.readFileSync(path.join(target, 'updater.log'), 'utf8') };
+        }
+        return { target, archive, install };
+    }
+
+    test('桌面 ZIP 可由 Windows 更新器解压并进入握手，安装前取消保留原文件', t => {
+        const { target, archive, install } = updateFixture(t, 'mojang.zip');
+        fs.mkdirSync(path.join(target, 'resources'));
+        const asar = path.join(target, 'resources', 'app.asar');
+        fs.writeFileSync(asar, '原始客户端');
+        fs.writeFileSync(archive + '.cancel', 'cancel');
+        const result = install('main', 'handshake');
+        assert.equal(result.status, 1);
+        assert.match(result.log, /Updater ready marker created/);
+        assert.match(result.log, /Update cancelled before installation/);
+        assert.equal(fs.readFileSync(asar, 'utf8'), '原始客户端');
+    });
+
+    test('团购 ZIP 在长中文目录可更新，保留运行记录、命令和自定义图片', t => {
+        const { target, install } = updateFixture(t, 'ArtifactsGroupPurchasing.zip');
+        const group = path.join(root, 'js/ArtifactsGroupPurchasing');
+        const saved = ['匹配信息.json', '运行结果.txt', 'command.json', 'records/测试.json', 'targets/测试.png',
+            'assets/targetItems/保留/禽肉.png'];
+        for (const name of saved) {
+            fs.mkdirSync(path.dirname(path.join(target, name)), { recursive: true });
+            fs.writeFileSync(path.join(target, name), '用户数据');
+        }
+        const result = install('groupPurchasing', 'standalone');
+        assert.equal(result.status, 0, result.log);
+        assert.match(result.log, /Update completed/);
+        for (const name of saved) assert.equal(fs.readFileSync(path.join(target, name), 'utf8'), '用户数据');
+        for (const name of ['manifest.json', 'main.js', 'settings.json']) {
+            assert.ok(fs.readFileSync(path.join(target, name)).equals(fs.readFileSync(path.join(group, name))), name);
+        }
+        const assets = fs.readdirSync(path.join(target, 'assets'), { recursive: true });
+        assert.ok(assets.some(name => name.includes('[') && name.endsWith('.png')), '缺少含方括号的素材路径');
+    });
+}
