@@ -1453,3 +1453,82 @@ test('持续上传超过十分钟仍可续传，只有真正空闲超时才释�
     assert.equal(send(5),false);
   }
 });
+
+test('一千车淘汰和服务重启后，本人仍能用42天内的流水按需查单车归责，不能跨账号取数',async t=>{
+  const dir=temporaryData(t);
+  let app=await boot(dir);
+  const rideId=await app.openRide();
+  await prepare(app,rideId,[]);
+  app.report('B',rideId);
+  app.get('processCrashReports')(rideId);
+  const day=path.join(app.get('rideRecordsDir'),rideId.slice(0,10)+'.json');
+  const old=JSON.parse(fs.readFileSync(day,'utf8'))[0];
+  const rest=Array.from({length:1000},(_,i)=>({rideId:rideId+'-'+i,createdAt:old.createdAt+i+1,riders:[],status:'completed'}));
+  fs.writeFileSync(day,JSON.stringify([old,...rest]));
+  app=await boot(dir,{now:app.clock.now+10000});
+  assert.equal(app.get('rideRecords').some(r=>r.rideId===rideId),false);
+  await app.send('C',{type:'get-my-point-history'});
+  const history=app.messages.at(-1).data;
+  assert.equal(history.supportsRideDetails,true);
+  assert.equal(history.data.length,3);
+  assert.ok(history.data.every(e=>e.rideId===rideId&&!e.riders&&!e.crashReports&&!e.myPointChanges));
+  const detail=async (uid,serial,extra={})=>{
+    await app.send(uid,{type:'get-my-point-ride',serial,requestId:11,...extra});
+    return JSON.parse(JSON.stringify(app.messages.at(-1).data));
+  };
+  for(const entry of history.data) {
+    const r=await detail('C',entry.serial);
+    assert.equal(r.type,'my-point-ride');
+    assert.equal(r.accountId,'B');
+    assert.equal(r.requestId,11);
+    assert.equal(r.serial,entry.serial);
+    assert.equal(r.data.rideId,rideId);
+    assert.equal(r.data.status,'crashed');
+    assert.deepEqual(r.data.crashVerdict.atFaultUids,['B']);
+    assert.deepEqual(r.data.myPointChanges.map(row=>row.kind),['ride','refund','penalty']);
+    assert.equal(r.data.pointEntries,undefined);
+    assert.equal(r.data.rideInfo,undefined);
+    assert.equal(r.data.myPointChanges.some(row=>row.accountId),false);
+  }
+  for(const extra of [{accountId:'D'},{rideId:'其他车'},{serial:99},{serial:-1},{serial:1.2}]){
+    const rejected=await detail('B',1,extra);
+    assert.equal(rejected.success,false);
+    assert.equal(rejected.data,undefined);
+  }
+  assert.deepEqual((await detail('D',1)).data.myPointChanges.map(row=>row.kind),['ride','refund','compensation']);
+  app.clock.now=history.data[0].at+42*86400000;
+  assert.equal((await detail('B',history.data[0].serial)).success,true);
+  app.clock.now++;
+  assert.equal((await detail('B',history.data[0].serial)).success,false);
+  app.clock.now-=60000;
+  app.get('userAccounts').B={registeredAt:app.clock.now,points:0};
+  assert.equal((await detail('B',1)).success,false);
+});
+
+test('单车详情以待补写账本为准，损坏或缺失的历史文件不返回其他人的记录',async t=>{
+  const app=await boot(temporaryData(t));
+  const rideId=await app.openRide();
+  await prepare(app,rideId,[]);
+  app.report('B',rideId);
+  const rename=app.disk.renameSync;
+  app.disk.renameSync=(from,to)=>{
+    if(path.dirname(to)===app.get('rideRecordsDir')) throw Error('模拟断写');
+    return rename(from,to);
+  };
+  app.get('processCrashReports')(rideId);
+  app.get('rideRecords').length=0;
+  const detail=async()=>{
+    await app.send('B',{type:'get-my-point-ride',serial:1,requestId:1});
+    return app.messages.at(-1).data;
+  };
+  assert.equal((await detail()).data.status,'crashed');
+  app.disk.renameSync=rename;
+  for(const account of Object.values(app.get('userAccounts'))) if(account.pendingRideWrites) app.get('flushAccountRideWrites')(account);
+  const day=path.join(app.get('rideRecordsDir'),rideId.slice(0,10)+'.json');
+  for(const contents of ['{','[]',JSON.stringify([{rideId,createdAt:app.clock.now,riders:[{accountId:'A'}]}])]){
+    fs.writeFileSync(day,contents);
+    const result=await detail();
+    assert.equal(result.success,false);
+    assert.equal(result.data,undefined);
+  }
+});

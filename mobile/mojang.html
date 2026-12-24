@@ -1554,7 +1554,17 @@
         .point-row > div:first-child { min-width: 0; overflow-wrap: anywhere; }
         .point-row > div:last-child { flex: none; text-align: right; max-width: 45%; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
         /* 流水按阅读顺序横向排布，原因与金额靠近，不把两列拉到超宽窗口的两端。 */
-        #my-point-rows { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(24rem, 100%), 1fr)); column-gap: 1.25rem; }
+        #my-point-rows { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(24rem, 100%), 1fr)); column-gap: 1.25rem; align-items: start; }
+        .point-ride { min-width: 0; }
+        .point-ride[open] { grid-column: 1 / -1; }
+        .point-ride > summary { cursor: pointer; list-style: none; }
+        .point-ride > summary::-webkit-details-marker { display: none; }
+        .point-ride > summary:focus-visible { outline: 0.125rem solid #3984c4; border-radius: 0.5625rem; }
+        .point-ride > summary:hover .point-row, .point-ride[open] > summary .point-row { border-color: #77b4df; }
+        .point-ride-link { display: inline-flex; align-items: center; gap: 0.375rem; margin-left: 0.5rem; color: #12609a; font-size: 0.75rem; white-space: nowrap; }
+        .point-ride-link::after { content: ''; width: 0.35rem; height: 0.35rem; border-right: 0.1rem solid; border-bottom: 0.1rem solid; transform: rotate(45deg) translateY(-0.1rem); }
+        .point-ride[open] .point-ride-link::after { transform: rotate(225deg) translateY(-0.05rem); }
+        .point-ride > .point-note { margin: 0 0 0.5rem; }
         .ride-points .point-row { max-width: 36rem; }
         .point-row small { display: block; font-size: 0.75rem; color: #52718a; }
         .points-plus { color: #167253; }
@@ -3764,6 +3774,8 @@ ToiBp8QjHuU3ekE6NQY89tw8N2PGUU8WOs3S2Q3dcWZ8u8MzEBaquNdxHkuDrnU08UnzdmNL86CBEDc+
                 updateMobilePointsRanking(data.data || []);
             } else if (data.type === 'my-point-history') {
                 handlePointHistory(data);
+            } else if (data.type === 'my-point-ride') {
+                handlePointRide(data);
             } else if (data.type === 'my-ride-records') {
                 handleMyRideRecords(data);
             } else if (data.type === 'gain-records') {
@@ -4242,7 +4254,8 @@ ToiBp8QjHuU3ekE6NQY89tw8N2PGUU8WOs3S2Q3dcWZ8u8MzEBaquNdxHkuDrnU08UnzdmNL86CBEDc+
         function onBackgroundPoints(data) {
             if (pointView !== 'history') return loadMobilePointsRanking();
             if (data.pointSequence != null && data.pointSequence === latestPointSequence) return;
-            if (readingOlderPoints || document.getElementById('my-point-history').scrollTop > 0) {
+            if (readingOlderPoints || document.getElementById('my-point-history').scrollTop > 0 ||
+                document.getElementById('my-point-rows').querySelector?.('.point-ride[open]')) {
                 document.getElementById('my-point-balance').textContent = '当前积分 ' + data.points;
                 document.getElementById('new-points').hidden = false;
                 return;
@@ -4288,7 +4301,7 @@ ToiBp8QjHuU3ekE6NQY89tw8N2PGUU8WOs3S2Q3dcWZ8u8MzEBaquNdxHkuDrnU08UnzdmNL86CBEDc+
             return value > 0 ? '+' + value : String(value);
         }
 
-        function pointRow(entry, showRide) {
+        function pointRow(entry, showRide, supportsRideDetails = false) {
             const delta = entry.after - entry.before;
             const refund = delta < 0 ? '撤回基础加分' : delta > 0 ? '返还基础扣分' : '基础分冲回';
             const labels = { ride: '发车结算', refund, compensation: '非过错方补偿', penalty: '过错方扣分', admin: '管理员调分' };
@@ -4297,10 +4310,52 @@ ToiBp8QjHuU3ekE6NQY89tw8N2PGUU8WOs3S2Q3dcWZ8u8MzEBaquNdxHkuDrnU08UnzdmNL86CBEDc+
             const split = entry.kind === 'ride' ? '基础 ' + signedPoints(entry.base) + '，首程奖励 ' + signedPoints(entry.bonus) :
                 entry.kind === 'refund' ? '只调整基础分，已获首程奖励保留' : '';
             const extra = [showRide && entry.rideId, split].filter(Boolean).join(' · ');
-            return '<div class="point-row"><div><b>' + label + '</b><small>' + escapeRemoteText(time) + '</small>' +
+            const expandable = supportsRideDetails && showRide && entry.rideId && entry.kind !== 'admin' &&
+                Number.isSafeInteger(entry.serial) && entry.serial > 0;
+            const link = expandable ? '<span class="point-ride-link">车次详情</span>' : '';
+            const row = '<div class="point-row"><div><b>' + label + '</b>' + link + '<small>' + escapeRemoteText(time) + '</small>' +
                 (extra ? '<small>' + escapeRemoteText(extra) + '</small>' : '') + '</div><div><b class="' +
                 (delta < 0 ? 'points-minus' : 'points-plus') + '">' + escapeRemoteText(signedPoints(delta)) +
                 '</b><small>' + escapeRemoteText(entry.before) + ' → ' + escapeRemoteText(entry.after) + '</small></div></div>';
+            if (!expandable) return row;
+            return '<details class="point-ride" id="point-ride-' + entry.serial + '" data-serial="' + entry.serial +
+                '" ontoggle="togglePointRide(this)"><summary>' + row + '</summary><div class="point-note" aria-live="polite"></div></details>';
+        }
+
+        let pointRideRequestId = 0;
+        function togglePointRide(panel) {
+            if (!panel.isConnected || pointView !== 'history') return;
+            panel.firstElementChild?.scrollIntoView({ block: 'nearest' });
+            if (!panel.open || panel.dataset.pending) return;
+            const output = panel.lastElementChild;
+            if (output.firstElementChild) return;
+            if (!isLoggedIn || !socket?.connected) {
+                output.textContent = '连接已断开，请重新展开';
+                return;
+            }
+            const requestId = ++pointRideRequestId;
+            panel.dataset.pending = String(requestId);
+            output.textContent = '正在加载车次详情…';
+            socket.emit('message', { type: 'get-my-point-ride', serial: Number(panel.dataset.serial), requestId });
+            setTimeout(() => {
+                if (panel.dataset.pending !== String(requestId)) return;
+                delete panel.dataset.pending;
+                output.textContent = '加载超时，请重新展开';
+            }, 15000);
+        }
+
+        function handlePointRide(message) {
+            if (!isLoggedIn || pointView !== 'history' || message.accountId !== loggedInAccountId ||
+                !Number.isSafeInteger(message.serial) || !Number.isSafeInteger(message.requestId)) return;
+            const panel = document.getElementById('point-ride-' + message.serial);
+            if (!panel || panel.dataset.pending !== String(message.requestId)) return;
+            delete panel.dataset.pending;
+            const output = panel.lastElementChild;
+            if (!message.success || !message.data || !message.data.myPointChanges?.some(row => row.serial === message.serial)) {
+                output.textContent = '未找到该车次详情，请刷新后重试';
+                return;
+            }
+            output.replaceChildren(createRideCard(message.data));
         }
 
         function handlePointHistory(message) {
@@ -4315,7 +4370,9 @@ ToiBp8QjHuU3ekE6NQY89tw8N2PGUU8WOs3S2Q3dcWZ8u8MzEBaquNdxHkuDrnU08UnzdmNL86CBEDc+
                 rows.innerHTML = '';
                 document.getElementById('my-point-history').scrollTop = 0;
             }
-            for (const entry of message.data) rows.insertAdjacentHTML('beforeend', pointRow(entry, true));
+            for (const entry of message.data) {
+                rows.insertAdjacentHTML('beforeend', pointRow(entry, true, message.supportsRideDetails === true));
+            }
             if (!rows.children.length) rows.textContent = '暂无积分明细';
             nextPointBefore = message.nextBefore;
             const more = document.getElementById('more-points');
@@ -4628,6 +4685,39 @@ ToiBp8QjHuU3ekE6NQY89tw8N2PGUU8WOs3S2Q3dcWZ8u8MzEBaquNdxHkuDrnU08UnzdmNL86CBEDc+
             return state;
         }
 
+        function createRideCard(record) {
+            const recordDiv = document.createElement('div');
+            recordDiv.className = 'ride-card';
+            const status = rideDisplayStatus(record);
+            const statusMap = { completed: '已完成', collecting: '炸车收证中', crashed: '已炸车', cancelled: '已取消', waiting_for_ready: '等待中', waiting_for_launch: '等待启动确认', starting: '启动中' };
+            const knownStatus = Object.hasOwn(statusMap, status);
+            const startTime = new Date(record.createdAt).toLocaleString('zh-CN', {
+                year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit',
+                minute: '2-digit', second: '2-digit', hour12: false
+            });
+            const riders = record.riders || [];
+            const roles = riders.flatMap((rider, index) =>
+                rider.accountId === loggedInAccountId ? [index === 0 ? '房主' : '队员' + (index + 1)] : []);
+            const members = riders.map((rider, index) =>
+                '<div class="ride-person"><b>' + (index ? '队员' + (index + 1) : '房主') + '</b><span>' +
+                escapeRemoteText(rider.accountId || '未知') + ' · ' + escapeRemoteText(rider.username || '未知') +
+                '</span><small>UID ' + escapeRemoteText(maskUid(rider.uid)) + '</small></div>').join('');
+            recordDiv.innerHTML = `
+                <div class="ride-top">
+                    <strong>${escapeRemoteText(record.roomName || '未知房间')}</strong>
+                    <span class="ride-badge ${knownStatus ? status : ''}">${knownStatus ? statusMap[status] : escapeRemoteText(status || '未知')}</span>
+                </div>
+                <div class="ride-meta"><span>我的身份 · ${roles.join('、') || '未知席位'}</span><time>${startTime}</time></div>
+                <div class="ride-actions">
+                    ${renderRidePointDetails(record)}
+                    ${renderRideCrashDetails(record, loggedInAccountId)}
+                </div>
+                <div class="ride-team">${members}</div>
+            `;
+            recordDiv.dataset.rideId = record.rideId || '';
+            return recordDiv;
+        }
+
         function filterMyRideRecords(preserve = false) {
             const container = document.getElementById('mobile-ride-records-container');
             if (!container) return;
@@ -4659,35 +4749,7 @@ ToiBp8QjHuU3ekE6NQY89tw8N2PGUU8WOs3S2Q3dcWZ8u8MzEBaquNdxHkuDrnU08UnzdmNL86CBEDc+
             let anchor = null;
             container.innerHTML = '';
             filteredRecords.forEach(record => {
-                const recordDiv = document.createElement('div');
-                recordDiv.className = 'ride-card';
-                const status = rideDisplayStatus(record);
-                const statusMap = { completed: '已完成', collecting: '炸车收证中', crashed: '已炸车', cancelled: '已取消', waiting_for_ready: '等待中', waiting_for_launch: '等待启动确认', starting: '启动中' };
-                const knownStatus = Object.hasOwn(statusMap, status);
-                const startTime = new Date(record.createdAt).toLocaleString('zh-CN', {
-                    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit',
-                    minute: '2-digit', second: '2-digit', hour12: false
-                });
-                const riders = record.riders || [];
-                const roles = riders.flatMap((rider, index) =>
-                    rider.accountId === loggedInAccountId ? [index === 0 ? '房主' : '队员' + (index + 1)] : []);
-                const members = riders.map((rider, index) =>
-                    '<div class="ride-person"><b>' + (index ? '队员' + (index + 1) : '房主') + '</b><span>' +
-                    escapeRemoteText(rider.accountId || '未知') + ' · ' + escapeRemoteText(rider.username || '未知') +
-                    '</span><small>UID ' + escapeRemoteText(maskUid(rider.uid)) + '</small></div>').join('');
-                recordDiv.innerHTML = `
-                    <div class="ride-top">
-                        <strong>${escapeRemoteText(record.roomName || '未知房间')}</strong>
-                        <span class="ride-badge ${knownStatus ? status : ''}">${knownStatus ? statusMap[status] : escapeRemoteText(status || '未知')}</span>
-                    </div>
-                    <div class="ride-meta"><span>我的身份 · ${roles.join('、') || '未知席位'}</span><time>${startTime}</time></div>
-                    <div class="ride-actions">
-                        ${renderRidePointDetails(record)}
-                        ${renderRideCrashDetails(record, loggedInAccountId)}
-                    </div>
-                    <div class="ride-team">${members}</div>
-                `;
-                recordDiv.dataset.rideId = record.rideId || '';
+                const recordDiv = createRideCard(record);
                 const opened = state?.opened.get(record.rideId);
                 if (opened) {
                     for (const node of recordDiv.querySelectorAll('details')) node.open = opened.includes(node.className);

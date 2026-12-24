@@ -1123,3 +1123,47 @@ test('日志快照接受正常追加，等长改写和更换文件后拒绝使�
     assert.match((await read({snapshot:newer.snapshot,match:2})).error,/已变更/);
     assert.equal((await read()).total,0);
 });
+
+test('实连桌面和手机仅在展开流水时取得本车详情，其他账号不能代查', async t => {
+    const app = await start(t);
+    const { team: [, b, c], rideId } = await launch(app);
+    const mobile = await app.login('B', { isMobile: true });
+    const outsider = await app.login('E');
+    b.send({ type: 'get-my-point-history' });
+    const history = await b.next('my-point-history');
+    assert.equal(history.supportsRideDetails, true);
+    assert.equal(history.data.length, 1);
+    const [entry] = history.data;
+    assert.equal(entry.rideId, rideId);
+    for (const key of ['riders', 'crashReports', 'pointEntries', 'myPointChanges']) {
+        assert.equal(entry[key], undefined);
+    }
+    assert.equal(b.inbox.some(m => m.type === 'my-point-ride'), false);
+    const request = { type: 'get-my-point-ride', serial: entry.serial, requestId: 3 };
+    for (const person of [b, mobile]) {
+        person.send(request);
+        const detail = await person.next('my-point-ride');
+        assert.equal(detail.requestId, request.requestId);
+        assert.equal(detail.success, true);
+        assert.equal(detail.accountId, 'B');
+        assert.equal(detail.data.rideId, rideId);
+        assert.equal(detail.data.riders.length, 4);
+        assert.equal(detail.data.pointEntries, undefined);
+        assert.equal(detail.data.rideInfo, undefined);
+        const { rideId: id, ...change } = entry;
+        assert.equal(id, rideId);
+        assert.equal(detail.data.myPointChanges.length, 1);
+        assert.deepEqual({ ...detail.data.myPointChanges[0] }, change);
+    }
+    for (const person of [c, outsider]) {
+        person.send({ ...request, accountId: 'B' });
+        const denied = await person.next('my-point-ride');
+        assert.equal(denied.success, false);
+        assert.equal(denied.data, undefined);
+    }
+    outsider.send(request);
+    assert.equal((await outsider.next('my-point-ride')).success, false);
+    for (const person of [b, c, mobile, outsider]) {
+        assert.equal(person.inbox.some(m => m.type === 'my-point-ride'), false);
+    }
+});

@@ -3252,6 +3252,7 @@ function sendAccountState(accountId) {
 
 // 车次明细随账本和待补写的车次一起提交。按账户对象建索引，同名重建不继承旧流水。
 const pointsByAccount = new WeakMap();
+const POINT_HISTORY_MS = 42 * 24 * 60 * 60 * 1000;
 
 function applyPointChange(account, kind, change, extra = {}) {
   const before = account.points ?? 0;
@@ -3285,14 +3286,60 @@ function handleGetMyPointHistory(message, socket) {
   for (const receipt of Object.values(account.pointAdjustments || {})) {
     if (receipt?.kind === 'admin') entries.push(receipt);
   }
-  const cutoff = Date.now() - 42 * 24 * 60 * 60 * 1000;
+  const cutoff = Date.now() - POINT_HISTORY_MS;
   const rows = entries.filter(entry => entry.at >= cutoff && (before == null || entry.serial < before))
     .sort((a, b) => b.serial - a.serial);
   const page = rows.slice(0, 30);
   socket.emit('message', {
     type: 'my-point-history', accountId: sender.accountId, points: account.points ?? 0, pointSequence: account.pointSequence || 0,
-    data: page, before: before ?? null, nextBefore: rows.length > page.length ? page.at(-1).serial : null
+    supportsRideDetails: true, data: page, before: before ?? null, nextBefore: rows.length > page.length ? page.at(-1).serial : null
   });
+}
+
+function myPointChanges(pointEntries, accountId) {
+  return pointEntries.filter(entry => entry.accountId === accountId).map(({ accountId: _, ...entry }) => entry);
+}
+
+// 仅从本人可见的流水定位车次。日文件按需读取，不能使用客户端提供的文件路径。
+async function handleGetMyPointRide(message, socket) {
+  const sender = requireAuthenticated(socket);
+  if (!sender) return;
+  const accountId = sender.accountId;
+  const account = userAccounts[accountId];
+  const serial = Number.isSafeInteger(message.serial) ? message.serial : 0;
+  const requestId = Number.isSafeInteger(message.requestId) ? message.requestId : 0;
+  const respond = data => socket.emit('message', {
+    type: 'my-point-ride', accountId, requestId, serial, success: !!data, ...(data ? { data } : {})
+  });
+  const entry = account && pointsByAccount.get(account)?.get(serial);
+  if (sender.isAdmin || !entry?.rideId || serial <= 0 || requestId <= 0 ||
+      !(entry.at >= Date.now() - POINT_HISTORY_MS) ||
+      (message.accountId != null && message.accountId !== accountId) ||
+      (message.rideId != null && message.rideId !== entry.rideId)) return respond();
+
+  const rideId = entry.rideId;
+  const current = () => pendingCrashRides.get(rideId)?.ride || rideRecords.find(item => item.rideId === rideId) ||
+    Object.values(userAccounts).find(item => Object.hasOwn(item.pendingRideWrites || {}, rideId))?.pendingRideWrites[rideId].ride;
+  try {
+    let ride = current();
+    if (!ride) {
+      const date = rideId.slice(0, 10);
+      if (!isValidDateString(date)) return respond();
+      const rows = JSON.parse(await fs.promises.readFile(path.join(rideRecordsDir, date + '.json'), 'utf8'));
+      // 读文件期间可能已判责，优先使用最新状态。
+      ride = current() || rows.find(row => row.rideId === rideId);
+    }
+    if (userAccounts[accountId] !== account || getConnectionBySocketId(socket.id)?.accountId !== accountId) return;
+    if (!ride || ride.rideId !== rideId || !isOriginalRideAccount(ride, accountId) ||
+        !ride.riders?.some(seat => seat.accountId === accountId) ||
+        !ride.pointEntries?.some(item => item.accountId === accountId && item.serial === serial)) return respond();
+    const { roomName, createdAt, status, riders, crashReports, pendingCrashReports, crashVerdict } = ride;
+    respond({ rideId, roomName, createdAt, status, riders, crashReports, pendingCrashReports, crashVerdict,
+      myPointChanges: myPointChanges(ride.pointEntries, accountId) });
+  } catch (error) {
+    handleError(error, '读取个人车次详情');
+    if (userAccounts[accountId] === account && getConnectionBySocketId(socket.id)?.accountId === accountId) respond();
+  }
 }
 
 function logPointsChange(accountId, before, after, reason, ride) {
@@ -3505,6 +3552,9 @@ async function handleReceivedMessage(socket, message) {
           break;
         case 'get-my-point-history':
           handleGetMyPointHistory(message, socket);
+          break;
+        case 'get-my-point-ride':
+          await handleGetMyPointRide(message, socket);
           break;
         case 'get-my-ride-records':
           handleGetMyRideRecords(message, socket);
@@ -5714,8 +5764,7 @@ function handleGetMyRideRecords(message, socket) {
     isOriginalRideAccount(record, accountId) && record.riders?.some(rider => rider.accountId === accountId)
   ).map(({ pointEntries = [], ...record }) => ({
     ...record,
-    myPointChanges: socketData.isAdmin ? [] : pointEntries.filter(entry => entry.accountId === accountId)
-      .map(({ accountId: _, ...entry }) => entry)
+    myPointChanges: socketData.isAdmin ? [] : myPointChanges(pointEntries, accountId)
   }));
 
   // 按时间倒序排列（最新的在前）
