@@ -2626,6 +2626,8 @@ PhklW1ynvNjOVQij1dQ/KQzoaW3ioqhLI3EOfTvLlUWoxMFT9ejKVZNnkB2BAAAA") format("woff2
         let adminAuthenticated = false;
         let currentUser = null; // 当前操作的用户
         let currentRoom = null; // 当前操作的房间
+        let selectedRoomProperties = null;
+        let editingRoom = null;
         let moveUserInfo = null; // 移动用户的信息
         let roomPermissionView = null;
         let groupPurchasingFrozen = null;
@@ -3025,6 +3027,7 @@ PhklW1ynvNjOVQij1dQ/KQzoaW3ioqhLI3EOfTvLlUWoxMFT9ejKVZNnkB2BAAAA") format("woff2
                 } else if (data.type === 'room-users') {
                     const roomName = data.roomProperties?.name;
                     if (!roomName || roomName !== document.getElementById('admin-room-select').value) return;
+                    selectedRoomProperties = { ...data.roomProperties, count: Number(data.roomProperties.count) };
                     const output = document.getElementById('room-users-output');
                     const propertiesOutput = document.getElementById('room-properties-output');
                     output.innerHTML = '';
@@ -3129,9 +3132,7 @@ PhklW1ynvNjOVQij1dQ/KQzoaW3ioqhLI3EOfTvLlUWoxMFT9ejKVZNnkB2BAAAA") format("woff2
                                 } else if (hasDZT) {
                                     select.value = '大澡堂';
                                 }
-                                if (select.value) {
-                                    loadRoomUsers();
-                                }
+                                loadRoomUsers();
                             }
                         }
                     });
@@ -5084,26 +5085,30 @@ PhklW1ynvNjOVQij1dQ/KQzoaW3ioqhLI3EOfTvLlUWoxMFT9ejKVZNnkB2BAAAA") format("woff2
                 return;
             }
             
-            // 显示模态框
-            document.getElementById('edit-room-modal').style.display = 'flex';
-            
-            // 设置当前房间名称
-            document.getElementById('edit-room-name').value = roomName;
-            
-            // 从roomsData中获取房间属性并填充
-            if (roomsData && roomsData[roomName]) {
-                const roomInfo = roomsData[roomName];
-                document.getElementById('edit-room-mode').value = roomInfo.mode || 'random';
-                document.getElementById('edit-room-count').value = roomInfo.count || '4';
-            } else {
-                // 暂时设置默认值
-                document.getElementById('edit-room-mode').value = 'random';
-                document.getElementById('edit-room-count').value = '4';
+            const details = selectedRoomProperties;
+            if (!details || details.name !== roomName || !['random', 'points', 'vip', 'none'].includes(details.mode) ||
+                !Number.isInteger(details.count) || details.count < 1 || details.count > 20) {
+                showAlertModal('提示', '请等待当前房间属性加载完成');
+                return;
             }
+            editingRoom = details;
+            document.getElementById('edit-room-name').value = roomName;
+            document.getElementById('edit-room-mode').value = details.mode;
+            // 单人房等已有配置也要保留原人数。
+            const count = document.getElementById('edit-room-count');
+            count.replaceChildren();
+            for (const value of [...new Set([2, 3, 4, details.count])].sort((a, b) => a - b)) {
+                const option = document.createElement('option');
+                option.value = option.textContent = String(value);
+                count.appendChild(option);
+            }
+            count.value = String(details.count);
+            document.getElementById('edit-room-modal').style.display = 'flex';
         }
         
         // 关闭编辑房间属性模态框
         function closeEditRoomModal() {
+            editingRoom = null;
             document.getElementById('edit-room-modal').style.display = 'none';
         }
         
@@ -5120,6 +5125,12 @@ PhklW1ynvNjOVQij1dQ/KQzoaW3ioqhLI3EOfTvLlUWoxMFT9ejKVZNnkB2BAAAA") format("woff2
         // 保存房间属性
         function saveRoomProperties() {
             const roomName = document.getElementById('admin-room-select').value;
+            if (!editingRoom || editingRoom.name !== roomName || selectedRoomProperties?.name !== roomName ||
+                editingRoom.mode !== selectedRoomProperties.mode || editingRoom.count !== selectedRoomProperties.count) {
+                closeEditRoomModal();
+                showAlertModal('提示', '房间属性已更新，请重新编辑');
+                return;
+            }
             const newRoomName = document.getElementById('edit-room-name').value.trim();
             const roomMode = document.getElementById('edit-room-mode').value;
             const roomCount = document.getElementById('edit-room-count').value;
@@ -5151,6 +5162,8 @@ PhklW1ynvNjOVQij1dQ/KQzoaW3ioqhLI3EOfTvLlUWoxMFT9ejKVZNnkB2BAAAA") format("woff2
         // 加载房间用户时同时加载房间属性
         function loadRoomUsers() {
             const roomName = document.getElementById('admin-room-select').value;
+            selectedRoomProperties = null;
+            if (editingRoom && editingRoom.name !== roomName) closeEditRoomModal();
             if (!roomName) {
                 document.getElementById('room-users-output').innerHTML = '请选择房间';
                 document.getElementById('room-properties-output').innerHTML = '请选择房间';
