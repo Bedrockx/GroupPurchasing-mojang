@@ -1649,3 +1649,43 @@ test('真实临时进程与指令文件：逐车核对后仅结束本次子进�
     await assert.rejects(invoke('take-placeholder',{...task,channel:next,startedAt:Date.now()-45001}),/交接超时/);
     assert.equal(processes[2].killed,false);
 });
+
+function desktopConnection() {
+    const d = desktop();
+    d.run("socket=null; const hooks={}; io=()=>({connected:true,on:(id,fn)=>{hooks[id]=fn},emit:(_id,msg)=>sent.push(msg)});"+
+        "const getInput=document.getElementById;document.getElementById=id=>{const node=getInput(id);node.value??='';return node};"+
+        "document.getElementById('login-account').value='甲';startConnection();enterMainApp=saveConfig=()=>{};hooks.message({type:'login-success',accountId:'甲'});"+
+        "updateOnlineList=()=>{};updateRoomsDisplay=()=>{};"+
+        "const roomList=['甲房','乙房'].map(room=>({uid:'1',username:'用户',room,isCurrentSocket:true,memberOnly:true,notHost:true}));"+
+        "roomList.push({...roomList[0],uid:'2'},{...roomList[0],uid:'3',isCurrentSocket:false});"+
+        "const snapshotRooms=items=>hooks.message({type:'rooms-status',data:[],allOnlineItems:items});"+
+        "const disconnect=()=>{socket.connected=false;hooks.disconnect('模拟断网')};"+
+        "const recover=()=>{isLoggedIn=socket.connected=true;recoverOnlineUsers()}");
+    return d;
+}
+
+for(const when of ['断网前回执未到','断网期间','收到回执但快照未到']) {
+    test('手工下线只排除所选 UID 和房间，断线重连不反向上线：'+when,async()=>{
+        const d=desktopConnection();
+        await d.run('snapshotRooms(roomList)');
+        if (when==='断网期间') d.run('disconnect()');
+        d.run("goOffline('1','甲房')");
+        if(when==='断网前回执未到') await d.run('snapshotRooms(roomList)');
+        if(when==='收到回执但快照未到') await d.run("hooks.message({type:'user-offline-success',data:{uid:'1',room:'甲房'}})");
+        if(when!=='断网期间') d.run('disconnect()');
+        d.run('recover();recover()');
+        assert.deepEqual(d.sent.filter(m=>m.type==='user-online').map(m=>[m.uid,m.room,m.memberOnly]),[['1','乙房',true],['2','甲房',true]]);
+        assert.equal(d.sent.filter(m=>m.type==='user-offline').length,when==='断网期间'?0:1);
+    });
+}
+
+test('下线后明确再次上线可恢复同一房间，切换账号清空取消意图',async()=>{
+    const d=desktopConnection();
+    await d.run('snapshotRooms(roomList)');
+    d.run("goOffline('1','甲房');sendMessageToServer({type:'user-online',uid:'1',room:'甲房',username:'用户'})");
+    await d.run('snapshotRooms(roomList)');
+    d.run('disconnect();recover()');
+    assert.equal(d.sent.filter(m=>m.type==='user-online'&&m.uid==='1'&&m.room==='甲房').length,2);
+    d.run("goOffline('1','甲房');bindCommandAccount('乙')");
+    assert.equal(d.run('reconnectOnlineUsers.length'),0);
+});

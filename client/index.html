@@ -2153,6 +2153,8 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
         
         // 已上线用户信息，用于断线重连
         let reconnectOnlineUsers = [];
+        // 在下线请求和服务端房间列表更新之间断网，不能从旧列表把同一席位再次上线。
+        const offlineSeats = new Set();
         let loginGeneration = 0;
         
         // 连接状态管理
@@ -2260,7 +2262,8 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                 
                 // 保存当前已上线用户信息
                 if (onlineUsers.length > 0) {
-                        reconnectOnlineUsers = onlineUsers.filter(user => user.isCurrentSocket).map(user => ({
+                        reconnectOnlineUsers = onlineUsers.filter(user => user.isCurrentSocket &&
+                        !offlineSeats.has(autoOnlineKey(user.uid, user.room))).map(user => ({
                             username: user.username,
                             uid: user.uid,
                             room: user.room,
@@ -2403,13 +2406,11 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                             
                             // 同时更新已上线用户列表
                             if (data.allOnlineItems) {
-                                onlineUsers = data.allOnlineItems;
-                                updateOnlineList();
+                                applyOnlineSnapshot(data.allOnlineItems);
                             }
                         } else if (data.type === 'user-status-changed') {
                             if (data.allOnlineItems) {
-                                onlineUsers = data.allOnlineItems;
-                                updateOnlineList();
+                                applyOnlineSnapshot(data.allOnlineItems);
                             }
                         } else if (data.type === 'info') {
                             addLog(data.message, 'info');
@@ -2456,6 +2457,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                             });
                         } else if (data.type === 'user-offline-success') {
                             cancelDeferredOnline(data.data.uid, data.data.room);
+                            excludeOfflineSeat(data.data.uid, data.data.room, true);
                             addLog(`下线成功: UID ${data.data.uid}`, 'success');
                             // 重新获取房间状态以更新显示
                             sendMessageToServer({
@@ -2623,6 +2625,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             }
             try {
                 socket.emit('message', message);
+                if (message.type === 'user-online') offlineSeats.delete(autoOnlineKey(message.uid, message.room));
                 if (message.type === 'ride-ready' || message.type === 'ride-started') {
                     const result = message.type === 'ride-ready' ? (message.ready ? '就绪' : '未就绪') :
                         (message.success ? '启动成功' : '启动失败');
@@ -3106,6 +3109,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             pendingDragonTask = null;
             pendingFileControls.clear();
             autoOnlineSources.clear();
+            offlineSeats.clear();
             stopFileWatchers();
             stopCronWatchers();
         }
@@ -3693,22 +3697,36 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             reportMobileCommandResult({ targetSocketId }, true, '上线请求已提交', 'online');
         }
         
+        function applyOnlineSnapshot(items) {
+            onlineUsers = items;
+            const own = new Set(items.filter(user => user.isCurrentSocket).map(user => autoOnlineKey(user.uid, user.room)));
+            for (const key of offlineSeats) if (!own.has(key)) offlineSeats.delete(key);
+            updateOnlineList();
+        }
+
+        function excludeOfflineSeat(uid, room, remove) {
+            const key = autoOnlineKey(uid, room);
+            offlineSeats.add(key);
+            const other = user => autoOnlineKey(user.uid, user.room) !== key;
+            reconnectOnlineUsers = reconnectOnlineUsers.filter(other);
+            if (remove) {
+                onlineUsers = onlineUsers.filter(user => !user.isCurrentSocket || other(user));
+                updateOnlineList();
+            }
+        }
+
         // 下线
         function goOffline(uid, room) {
             cancelDeferredOnline(uid, room);
-            if (!socket) {
+            const user = onlineUsers.find(u => u.isCurrentSocket && String(u.uid) === String(uid) && u.room === room);
+            if (!socket?.connected || !isLoggedIn) {
+                excludeOfflineSeat(uid, room, true);
+                addLog('已取消重连上线：' + uid + '，' + room, 'info');
                 return;
             }
-            
-            const user = onlineUsers.find(u => u.uid === uid && u.room === room);
-            if (user) {
-                const offlineMessage = {
-                    type: 'user-offline',
-                    username: user.username,
-                    uid: uid,
-                    room: room
-                };
-                if (sendMessageToServer(offlineMessage)) addLog(`已申请下线：${user.username}，${room}`, 'info');
+            if (user && sendMessageToServer({ type: 'user-offline', username: user.username, uid, room })) {
+                excludeOfflineSeat(uid, room, false);
+                addLog(`已申请下线：${user.username}，${room}`, 'info');
             }
         }
 
