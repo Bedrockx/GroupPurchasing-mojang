@@ -1683,3 +1683,40 @@ test('占位断线后不换绑到已准备其他车的桌面，冲突解除才�
   await app.enter('B', 2, {}, 'C');
   assert.deepEqual(app.resumed(),[['C',2]]);
 });
+
+test('房主脚本已停止时拒绝后到队员，不冒充实际清场，不影响已确认的离场', async t => {
+  const app = await startPlaceholderRide(t);
+  await app.enter('A',1);
+  await app.enter('B',2);
+  await app.enter('C',3);
+  await app.release([2]);
+  const stop = { type:'placeholder-finished', success:false };
+  await app.enter('A',1,{ ...stop, placeholderKey:'无效' });
+  assert.equal(app.ack().accepted,false);
+  await app.enter('A',1,stop);
+  await app.enter('A',1,stop);
+  assert.equal(app.ack().accepted,true);
+  await app.enter('D',4);
+  assert.equal(app.ack().accepted,false);
+  assert.equal(app.ack().retry,undefined);
+  await app.enter('A',1);
+  assert.equal(app.ack().accepted,false);
+  await app.release([2],true);
+  assert.equal(app.ack().accepted,false);
+  assert.deepEqual(app.resumed(),[['B',2]]);
+  await app.enter('B',2);
+  assert.deepEqual(app.resumed(),[['B',2],['B',2]]);
+  assert.deepEqual([...app.get('activePlaceholders()')].sort(),['B','C']);
+  assert.equal(app.points(),app.charged);
+});
+
+test('房主在第一名队员到位前被普通任务替换，后到者不得再接管', async t => {
+  const app=await startPlaceholderRide(t);
+  await app.enter('A',1);
+  app.clock.now+=125000;
+  await app.enter('A',1,{type:'placeholder-finished',success:false});
+  app.clock.now+=5000;
+  await app.enter('B',2);
+  assert.equal(app.ack().accepted,false);
+  assert.equal(app.get('activePlaceholders().size'),0);
+});

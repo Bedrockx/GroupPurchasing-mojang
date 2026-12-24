@@ -4073,6 +4073,8 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
         function closeBGI() {
             addLog('正在关闭BGI...', 'info');
             if (window.electronAPI && window.electronAPI.closeProcess) {
+                // 原房主脚本将被替换，停止接管后到的队员。已确认清场的通知仍需重发。
+                if (placeholderTask?.host && !placeholderTask.release?.all) stopPlaceholder(placeholderTask);
                 return Promise.resolve(window.electronAPI.closeProcess('BetterGI.exe'))
                     .then(success => Boolean(success))
                     .catch(error => {
@@ -5601,8 +5603,10 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
         }
 
         function sendPlaceholderEnd(task, success) {
-            const { owner, rideId, uid, player, key, deadline } = task;
-            if (task.host || !key || !rideId || !uid || ![2, 3, 4].includes(player)) return;
+            const { owner, rideId, uid, player, key } = task;
+            if (!key || !rideId || !uid || task.localOnly || task.release?.all ||
+                (task.host ? player !== 1 : ![2, 3, 4].includes(player))) return;
+            const deadline = task.host ? Math.max(task.created + 2 * 60 * 60 * 1000, task.guardUntil || 0) : task.deadline;
             if (deadline > Date.now()) {
                 pendingPlaceholderEnds.set(rideId, { owner, rideId, uid, player, key, deadline, success });
                 storePlaceholderEnds();
@@ -5652,7 +5656,8 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                         saved.folder !== getBgiFolderPath() || !saved.schedule || !isScheduleCurrent(saved.schedule) ||
                         placeholderExpired(saved, Date.now())) {
                         // 同账号重启后配置已变，旧车停止占位，只补回执，不再执行原任务。
-                        if (['taking', 'holding'].includes(saved.stage) && saved.deadline > Date.now()) {
+                        if ((['taking', 'holding'].includes(saved.stage) && saved.deadline > Date.now()) ||
+                            (saved.stage === 'host' && !placeholderExpired(saved, Date.now()))) {
                             sendPlaceholderEnd(saved, false);
                         }
                         return savePlaceholder(null);

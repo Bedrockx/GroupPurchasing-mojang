@@ -910,7 +910,7 @@ function activePlaceholders(uids, except) {
       if (seat.until <= now) continue;
       busy.add(seat.socketId);
       uids?.add(seat.uid);
-      if (!released.has(seat.player)) {
+      if (!seats[0].finished && !released.has(seat.player)) {
         busy.add(seats[0].socketId);
         uids?.add(seats[0].uid);
       }
@@ -971,19 +971,22 @@ function handlePlaceholder(socket, message) {
     return Math.max(0, ...state.seats.map(s => state.released.has(s.player) ? 0 : s.until));
   }
   function refreshHostGuard() {
+    if (host.finished) return;
     const deadline = hostGuardDeadline();
     io.sockets.sockets.get(host.socketId)?.emit('message', {
       type: 'placeholder-guard', rideId, uid: host.uid, player: 1, remainingMs: Math.max(0, deadline - Date.now())
     });
   }
 
-  if (type === 'placeholder-finished' && !isHost) {
+  if (type === 'placeholder-finished') {
     if (!seat.finished) {
       seat.finished = true;
       seat.until = 0;
       if (seat.timer) timerManager.clearTimeout(seat.timer);
       refreshHostGuard();
-      log(`占位 ${player}P 已结束：${message.success === true ? '已启动指定任务' : '未接管或已停止'}`, LOG_TYPES.RIDE, context);
+      // 房主停止脚本不代表队员已离场。已交接者仍等真实通知或自己的 90 分钟超时。
+      log(isHost ? '房主已停止占位通知，不再接收新登记' :
+        `占位 ${player}P 已结束：${message.success === true ? '已启动指定任务' : '未接管或已停止'}`, LOG_TYPES.RIDE, context);
       scheduleQueuedRideChecks();
     }
     return reply(true);
@@ -994,6 +997,7 @@ function handlePlaceholder(socket, message) {
     if (state.seats.some(other => other !== seat && (other.player === player ||
         (other.socketId === socket.id && other.player)))) return reply(false);
     // 只有本车房主脚本已通过启动声明，队员才可以交接。重连凭据逐车逐席分配。
+    if (!isHost && !seat.player && host.finished && !state.released.has(player)) return reply(false);
     if (!isHost && !state.released.has(player) && (!host.player || !io.sockets.sockets.has(host.socketId))) {
       return reply(false, { retry: true });
     }

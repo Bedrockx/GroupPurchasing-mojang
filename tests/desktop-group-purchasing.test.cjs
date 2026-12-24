@@ -2016,3 +2016,46 @@ test('正常版本回执和超时只完成一次，切换账号后旧延时不�
     await fresh.run('versionHandler(replyVersion)');
     assert.equal(fresh.logs.filter(row=>row.msg==='进入主界面').length,1);
 });
+
+test('首位队员尚未接管时普通任务可替换房主 BGI，并在关闭前撤回本车声明', async () => {
+    const d = await placeholderDesktop(true);
+    await d.declare();
+    await d.run('ack()');
+    d.advance(125000);
+    d.run('endProtection()');
+    d.api.closeProcess = async name => {
+        assert.equal(d.sent.at(-1).type,'placeholder-finished');
+        assert.equal(d.sent.at(-1).player,1);
+        assert.equal(d.sent.at(-1).success,false);
+        d.operations.push(name);
+        return true;
+    };
+    assert.equal(d.run("addDragonTask('日常任务')"),true);
+    await new Promise(setImmediate);
+    assert.deepEqual(d.operations,['BetterGI.exe','日常任务']);
+    assert.equal(d.run('placeholderTask'),null);
+    assert.equal(d.run('pendingPlaceholderEnds.size'),1);
+    await d.run("ack({request:'placeholder-finished'})");
+    assert.equal(d.run('pendingPlaceholderEnds.size'),0);
+});
+
+test('已确认清场时房主后续任务正常启动，断网后先重发真实清场通知', async () => {
+    const d = await placeholderDesktop(true);
+    await d.declare();
+    await d.run('ack()');
+    d.advance(125000);
+    d.run('endProtection();socket.connected=isLoggedIn=false');
+    await d.put('release',{released:[2],all:true});
+    assert.equal(d.run("addDragonTask('联机后')"),true);
+    await new Promise(setImmediate);
+    assert.deepEqual(d.operations,['BetterGI.exe','联机后']);
+    assert.equal(d.run('placeholderTask.release.all'),true);
+    d.run('socket.connected=isLoggedIn=true;restorePlaceholder()');
+    await d.run('step()');
+    await d.run('ack()');
+    await d.run('step()');
+    assert.equal(d.sent.at(-1).type,'placeholder-release');
+    await d.run("ack({request:'placeholder-release',all:true})");
+    assert.equal(d.run('placeholderTask'),null);
+    assert.equal(d.sent.some(m=>m.type==='placeholder-finished'),false);
+});
