@@ -66,19 +66,26 @@ async function writePlaceholderCommand(command, fields) {
     const params = { ...placeholder.identity, ...fields };
     try {
         // command.json 只有一个位置。先等上一条被消费，逐人通知后也要等待读取。
-        const empty = () => {
-            const text = file.ReadTextSync(placeholderCommandFile);
-            return !text || JSON.parse(text)['mojiang-command'] !== true;
+        const read = () => JSON.parse(file.ReadTextSync(placeholderCommandFile) || '{}');
+        const writable = () => {
+            const previous = read();
+            if (previous['mojiang-command'] !== true) return true;
+            // 房主逐席通知是累积的。客户端暂时不在线时，新进度只能替换本车同一通道的单条旧进度。
+            if (command !== 'placeholder-release') return false;
+            return previous.command === command && !previous['command*'] &&
+                previous.params?.channel === params.channel && previous.params.uid === params.uid &&
+                previous.params.rideIdentifier === params.rideIdentifier && !previous.params.all &&
+                previous.params.released?.every(p => params.released.includes(p));
         };
-        for (let i = 0; i < 24 && !empty(); i++) await sleep(250);
-        if (!empty()) return false;
+        for (let i = 0; i < 24 && !writable(); i++) await sleep(250);
+        if (!writable()) return false;
         const data = JSON.stringify({ 'mojiang-command': true, command, params });
         if (await file.writeText(placeholderCommandFile, data, false) === false) return false;
         // 房主稍后仍能收到登记回执。即使文件暂未读走，也必须保留后续踢出通知。
         if (command === 'placeholder-declare' && placeholder.host) return true;
         for (let i = 0; i < 24; i++) {
             await sleep(250);
-            if (empty()) return true;
+            if (read()['mojiang-command'] !== true) return true;
         }
     } catch (error) {
         if (error.message === 'A task was canceled.') throw error;
@@ -116,10 +123,13 @@ async function waitForPlaceholderHandoff(player, startedAt) {
 
 async function reportPlaceholderRelease(player) {
     if (!placeholder?.host) return;
-    if (player) placeholder.released.push(player);
-    const delivered = await writePlaceholderCommand('placeholder-release', {
-        released: placeholder.released, all: !player, abnormal: !!(skipRunning && !runnedEnding)
-    });
+    if (player) {
+        if (player !== placeholder.released.length + 2) return;
+        placeholder.released.push(player);
+    }
+    const progress = { released: [...placeholder.released], all: !player, abnormal: !!(skipRunning && !runnedEnding) };
+    const delivered = await writePlaceholderCommand('placeholder-release', progress);
+    placeholder.pendingRelease = delivered ? null : { ...placeholder.identity, ...progress };
     if (!delivered) log.warn('莫酱未确认踢出通知');
 }
 
@@ -519,6 +529,7 @@ async function runGroupPurchasing(runExtra, enteredPlayer = 0) {
                 notification.send(`强迫症模式启用中，队友不齐或未及时到位，跳过所有路线直接踢人`);
             } else {
                 let kickFailed = false; // 标记是否出现人数异常，一旦异常后续不再踢人
+                let pendingKick = null;
                 const expectedNumbers = { 2: 4, 3: 3, 4: 2 }; // 存储各阶段的预期人数
                 for (let i = 1; i <= totalNumber; i++) {
                     await runEndingPath(i, false);
@@ -541,15 +552,31 @@ async function runGroupPurchasing(runExtra, enteredPlayer = 0) {
                                 kickFailed = true;
                             }
 
+                            // 上次画面更新可能较慢。先复核上一席，再决定是否继续点击当前 2P。
+                            if (pendingKick && shouldKick && !kickFailed) {
+                                if (await confirmPlaceholderKick(pendingKick.count)) {
+                                    await reportPlaceholderRelease(pendingKick.player);
+                                    pendingKick = null;
+                                } else {
+                                    kickFailed = true;
+                                }
+                            }
+
                             // 执行踢人逻辑
                             if (shouldKick && !kickFailed) {
                                 log.info(`执行${i}P路线后，踢出对应占位号`);
                                 const selected = await findAndClick(kick2pRo);
                                 await sleep(500);
                                 const confirmed = await findAndClick(confirmKickRo);
-                                if (placeholder?.host && selected && confirmed && currentRoster().length === totalNumber) {
-                                    if (await confirmPlaceholderKick(currentTotalNumber)) await reportPlaceholderRelease(i);
-                                    else log.warn('暂未确认队员离场，等待最终清场通知');
+                                if (placeholder?.host && currentRoster().length === totalNumber) {
+                                    if (!selected || !confirmed) {
+                                        kickFailed = true;
+                                    } else if (await confirmPlaceholderKick(currentTotalNumber)) {
+                                        await reportPlaceholderRelease(i);
+                                    } else {
+                                        pendingKick = { player: i, count: currentTotalNumber };
+                                        log.warn('暂未确认队员离场，等待复核或清场');
+                                    }
                                 }
                             }
 
@@ -2496,6 +2523,9 @@ async function generateCommandFile() {
         const commandData = {
             "mojiang-command": true
         };
+
+        // 桌面暂未读走的离场通知随收尾指令一起保留，两种读取顺序都能转发。
+        if (placeholder?.host && placeholder.pendingRelease) commandData.placeholderRelease = placeholder.pendingRelease;
 
         // 队员正常收尾时可能只有控制命令，也要让桌面端能识别迟到的旧车动作。
         const rideIdentifier = settings.groupMode === "使用JSON配置文件" && matchInfo?.onlineInfo?.rideIdentifier;

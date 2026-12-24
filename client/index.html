@@ -3240,6 +3240,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             if (snapshot.modified < commandAccountSince) return window.electronAPI.consumeCommand(filePath, snapshot.id);
             const command = JSON.parse(snapshot.content);
             if (command['mojiang-command'] !== true || ['placeholder-declare', 'placeholder-ready', 'placeholder-release'].includes(command.command)) return false;
+            if (command.placeholderRelease) rememberHostRelease(filePath, snapshot.id, command.placeholderRelease);
             const ids = [];
             const owner = accountId;
             const generation = loginGeneration;
@@ -5672,6 +5673,26 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                 task.rideId === currentRideIdentifier && isScheduleCurrent(task.schedule);
         }
 
+        function saveHostPlaceholder(task) {
+            try { savePlaceholder(task); } catch { addLog('房主占位状态保存失败', 'warning'); }
+        }
+
+        // 踢人通知可与收益、联机后等指令共用一份快照。先记住进度，其他指令仍由原调度消费。
+        function rememberHostRelease(file, id, params) {
+            const task = placeholderTask;
+            if (!task?.host || task.stage !== 'host' || !placeholderCurrent(task) || task.releaseId === id ||
+                params?.channel !== task.channel || params.rideIdentifier !== task.rideId || params.uid !== task.uid ||
+                !Array.isArray(params.released) || params.released.length > 3 ||
+                !params.released.every((p, i) => p === i + 2) || (task.release?.all && !params.all)) return;
+            const normalize = path => path.replace(/\\/g, '/').replace(/\/+/g, '/').toLowerCase();
+            if (normalize(file) !== normalize(task.jsFolder + '/command.json')) return;
+            task.releaseId = id;
+            task.release = { released: params.released, all: params.all === true, abnormal: params.abnormal === true };
+            task.nextSend = 0;
+            saveHostPlaceholder(task);
+            planPlaceholderCheck(task, 0);
+        }
+
         async function readPlaceholderCommand(task) {
             const api = window.electronAPI;
             const file = task.jsFolder + '/command.json';
@@ -5682,8 +5703,12 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                 command = JSON.parse(snapshot.content);
             } catch { return; } // 脚本可能仍在写入
             const { command: type, params } = command || {};
-            if (!placeholderCurrent(task) || command?.['mojiang-command'] !== true || command['command*'] ||
-                !['placeholder-declare', 'placeholder-ready', 'placeholder-release'].includes(type)) return;
+            if (!placeholderCurrent(task) || command?.['mojiang-command'] !== true) return;
+            if (command.placeholderRelease) {
+                rememberHostRelease(file, snapshot.id, command.placeholderRelease);
+                return;
+            }
+            if (command['command*'] || !['placeholder-declare', 'placeholder-ready', 'placeholder-release'].includes(type)) return;
             if (params?.channel !== task.channel || params.rideIdentifier !== task.rideId || params.uid !== task.uid) {
                 // 仅清理前一车留下的单条占位指令，不动普通调度、报告或本车正在写入的指令。
                 if (task.stage === 'declaring' && params?.channel && params.channel !== task.channel &&
@@ -5714,12 +5739,10 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                 task.startedAt = params.startedAt;
                 task.deadline = task.startedAt + PLACEHOLDER_LIMIT;
                 task.stage = 'registering';
-            } else if (type === 'placeholder-release' && task.stage === 'host' &&
-                Array.isArray(params.released) && params.released.every(p => [2, 3, 4].includes(p))) {
-                task.release = { released: params.released, all: params.all === true, abnormal: params.abnormal === true };
-                task.nextSend = 0;
+            } else if (type === 'placeholder-release') {
+                return rememberHostRelease(file, snapshot.id, params);
             }
-            if (task.stage === 'host') savePlaceholder(task);
+            if (task.stage === 'host') saveHostPlaceholder(task);
         }
 
         async function checkPlaceholderTask(task) {
@@ -5785,7 +5808,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             if (!placeholderCurrent(task)) return stopPlaceholder(task);
             if (data.type === 'placeholder-guard' && task.host) {
                 task.guardUntil = Date.now() + Math.max(0, Math.min(PLACEHOLDER_LIMIT, data.remainingMs || 0));
-                try { savePlaceholder(task); } catch { addLog('房主占位状态保存失败', 'warning'); }
+                saveHostPlaceholder(task);
                 return;
             }
             if (data.type === 'placeholder-resume' && !task.host) {

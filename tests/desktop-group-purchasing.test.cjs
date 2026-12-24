@@ -1856,3 +1856,61 @@ test('同账号重启时原调度或目录失效，只补占位结束回执，�
         }
     }
 });
+
+test('普通调度与占位轮询无论谁先读取，清场通知与收益均不丢失，单独轮询不清空普通指令', async () => {
+    for (const first of ['调度', '轮询']) {
+        const storage = new Map(), d = await placeholderDesktop(true, storage);
+        await d.declare();
+        await d.run('ack()');
+        const task = d.run('placeholderTask');
+        const file = task.jsFolder.replaceAll('/', '\\') + '\\command.json';
+        const params = { channel:task.channel, uid:task.uid, rideIdentifier:task.rideId, released:[2,3], all:true };
+        let snapshot = { id:'混合收尾', modified:d.run('Date.now()'), content:JSON.stringify({
+            'mojiang-command':true, command:'report-gain',
+            params:{ reportId:'本车收益', rideIdentifier:task.rideId, gameAccount:'甲', expGain:15 },
+            placeholderRelease:params
+        }) };
+        d.api.readCommand = async () => snapshot;
+        d.api.consumeCommand = async (_file, id) => {
+            if (snapshot?.id !== id) return false;
+            assert.equal(JSON.parse(storage.get('mojang-placeholder-v1')).release.all, true);
+            snapshot = null;
+            return true;
+        };
+        if (first === '轮询') {
+            await d.run('step()');
+            assert.ok(snapshot);
+        }
+        assert.equal(await d.run('consumeFileCommand')(file, snapshot), true);
+        await d.run('step()');
+        assert.equal(snapshot, null);
+        assert.equal(d.sent.filter(m=>m.type==='report-gain').length, 1);
+        const releases=d.sent.filter(m=>m.type==='placeholder-release');
+        assert.equal(releases.length, 1);
+        assert.deepEqual([...releases[0].released],[2,3]);
+        assert.equal(releases[0].all,true);
+        await d.run("ack({request:'placeholder-release',all:true})");
+        assert.equal(d.run('placeholderTask'),null);
+    }
+});
+
+test('房主拒绝错目录、错车、错通道或跳席通知，存储不足时仍能实时转发正确通知', async () => {
+    const storage = new Map(), d = await placeholderDesktop(true, storage);
+    await d.declare();
+    await d.run('ack()');
+    const task = d.run('placeholderTask');
+    const release = {channel:task.channel, uid:task.uid, rideIdentifier:task.rideId, released:[2], all:true};
+    const file = task.jsFolder + '/command.json';
+    const remember = d.run('rememberHostRelease');
+    remember('其他/command.json','无效',release);
+    for (const change of [{uid:'其他'},{rideIdentifier:'旧车'},{channel:'错误'},{released:[3]}]) {
+        remember(file,'无效',{...release,...change});
+    }
+    assert.equal(task.release,undefined);
+    storage.set=()=>{throw Error('空间已满');};
+    await d.put('release',{released:[2],all:true});
+    assert.equal(d.sent.at(-1).type,'placeholder-release');
+    assert.equal(d.sent.at(-1).all,true);
+    assert.equal(d.run('placeholderTask.stage'),'host');
+    assert.ok(d.logs.some(entry=>entry.msg.includes('房主占位状态保存失败')));
+});

@@ -556,3 +556,80 @@ test('房主声明已写入而客户端迟读，6秒后仍可通知；缺失目�
     assert.equal(guest.commands.length,1);
     assert.ok(calls>=3);
 });
+
+test('房主暂时离线时保留本车累计清场通知，有收尾指令时与收益和联机后一起写入', async () => {
+    for (const actions of [false, true]) {
+        const { ctx, state, run } = placeholderScript({}, '1');
+        await ctx.declarePlaceholder();
+        state.consume = false;
+        for (const player of [2, 3, 0]) await ctx.reportPlaceholderRelease(player);
+        if (actions) run("commands.push({command:'report-gain',params:{gameAccount:'房主',expGain:100}}, " +
+            "{command:'start-dragon',params:{dragonName:'联机后'}})");
+        await ctx.generateCommandFile();
+        const pending = JSON.parse(state.text);
+        assert.equal(pending.command, actions ? 'report-gain' : 'placeholder-release');
+        const release = actions ? pending.placeholderRelease : pending.params;
+        assert.deepEqual(release.released, [2, 3]);
+        assert.equal(release.all, true);
+        assert.equal(release.uid, '100000001');
+        assert.equal(release.channel, '联机通道');
+        assert.equal(release.rideIdentifier, '测试车次');
+        if (actions) {
+            assert.equal(pending.params.expGain, 100);
+            assert.equal(pending['command*'], 'start-dragon');
+            assert.equal(pending['params*'].dragonName, '联机后');
+        }
+    }
+});
+
+test('房主的累积离场通知不覆盖其他车次、其他通道、其他 UID 或混合报告', async () => {
+    for (const change of [{ channel:'旧通道' }, { uid:'123456789' }, { rideIdentifier:'旧车' }, null]) {
+        const { ctx, state } = placeholderScript({}, '1');
+        await ctx.declarePlaceholder();
+        state.consume = false;
+        await ctx.reportPlaceholderRelease(2);
+        const prior = JSON.parse(state.text);
+        if (change) Object.assign(prior.params, change);
+        else Object.assign(prior, { 'command*':'report-gain', 'params*':{ gameAccount:'房主', expGain:1 } });
+        state.text = JSON.stringify(prior);
+        await ctx.reportPlaceholderRelease(3);
+        assert.deepEqual(JSON.parse(state.text), prior);
+    }
+});
+
+test('踢人画面延迟时先复核上次减员，持续失败或未点到确认时只通知最终清场', async () => {
+    for (const mode of ['画面延迟', '始终未确认', '点击未确认']) {
+        const { ctx, commands } = placeholderScript({ preKick:true }, '1');
+        await ctx.declarePlaceholder();
+        for (let p=1;p<=4;p++) ctx.settings['p'+p+'UID']=String(100000000+p);
+        let players=4, frames=0, clicks=0, next='';
+        ctx.getPlayerSign=()=>players===1 ? 0 : 1;
+        ctx.findTotalNumber=()=>players;
+        ctx.genshin.moveMapTo=ctx.genshin.setBigMapZoomLevel=noop;
+        ctx.captureGameRegion=()=>{
+            let index=1;
+            const count=players===3 && (mode==='始终未确认'||frames++<6) ? 4 : players;
+            return {find:()=>({x:950,y:530,isExist:()=>true}), Find:()=>({isExist:()=>++index<=count}), dispose:noop};
+        };
+        ctx.findAndClick=target=>{
+            if (target.endsWith('kickButton.png')) { clicks++; next='single'; }
+            if (target.endsWith('kickAll.png')) next='all';
+            if (target.endsWith('confirmKick.png')) {
+                const kind=next;
+                next='';
+                if (kind==='all') players=1;
+                if (kind==='single') {
+                    players--;
+                    if (mode==='点击未确认') return false;
+                }
+            }
+            return true;
+        };
+        await ctx.runGroupPurchasing(false);
+        const receipts=commands.slice(1).map(c=>c.params);
+        assert.equal(receipts.at(-1).all,true);
+        assert.equal(clicks,mode==='画面延迟'?3:1);
+        assert.deepEqual(receipts.filter(r=>!r.all).map(r=>r.released),
+            mode==='画面延迟' ? [[2],[2,3],[2,3,4]] : []);
+    }
+});
