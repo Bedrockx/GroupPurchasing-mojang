@@ -57,10 +57,101 @@ function resolveEnergySavingKey() {
     return key === "" ? "F2" : key;
 }
 
+// 启动时通过原指令文件声明实际生效的设置。客户端不读取或猜测配置组。
+let placeholder = null;
+const placeholderCommandFile = 'command.json';
+const placeholderTimeout = 90 * 60 * 1000;
+
+async function writePlaceholderCommand(command, fields) {
+    const params = { ...placeholder.identity, ...fields };
+    try {
+        // command.json 只有一个位置。先等上一条被消费，逐人通知后也要等待读取。
+        const empty = () => {
+            const text = file.ReadTextSync(placeholderCommandFile);
+            return !text || JSON.parse(text)['mojiang-command'] !== true;
+        };
+        for (let i = 0; i < 24 && !empty(); i++) await sleep(250);
+        if (!empty()) return false;
+        const data = JSON.stringify({ 'mojiang-command': true, command, params });
+        if (await file.writeText(placeholderCommandFile, data, false) === false) return false;
+        // 房主稍后仍能收到登记回执。即使文件暂未读走，也必须保留后续踢出通知。
+        if (command === 'placeholder-declare' && placeholder.host) return true;
+        for (let i = 0; i < 24; i++) {
+            await sleep(250);
+            if (empty()) return true;
+        }
+    } catch (error) {
+        if (error.message === 'A task was canceled.') throw error;
+        log.warn(`占位通知失败：${error.message}`);
+    }
+    return false;
+}
+
+async function declarePlaceholder() {
+    if (settings.groupMode !== '使用JSON配置文件') return;
+    const { onlineInfo, myPosition, placeholderChannel } = readMatchInfo();
+    if (!placeholderChannel || !onlineInfo?.rideIdentifier || !onlineInfo.uid) return;
+    const host = Number(myPosition) === 1;
+    const dragonName = host ? '' : String(settings.placeholderEndOneDragon || '').trim();
+    const enabled = !!dragonName;
+    placeholder = {
+        identity: { channel: placeholderChannel, rideIdentifier: onlineInfo.rideIdentifier, uid: String(onlineInfo.uid) },
+        host, released: []
+    };
+    const consumed = await writePlaceholderCommand('placeholder-declare', { host, enabled, dragonName });
+    if (!consumed || (!host && !enabled)) placeholder = null;
+    log.info(!consumed ? '未收到占位声明回执，沿用原流程' :
+        host ? '已声明房主支持踢出通知' : enabled ? '已声明启用占位接管' : '未启用占位接管');
+}
+
+async function waitForPlaceholderHandoff(player, startedAt) {
+    // 即使没等到文件清空，也可能是客户端稍后才读取，不能在允许关闭的时间内操作游戏。
+    await writePlaceholderCommand('placeholder-ready', { player, startedAt });
+    log.info(`${player}P 已到位，等待莫酱关闭本车 BGI`);
+    // 交接成功时客户端直接关闭本次进程。等待期间不能退出脚本或操作游戏。
+    // 客户端只在前 45 秒内允许关进程，仍存活说明未完成交接，恢复原来的等待。
+    while (Date.now() - startedAt < 60000) await sleep(1000);
+    log.warn('占位未交接，继续原来的占位等待');
+}
+
+async function reportPlaceholderRelease(player) {
+    if (!placeholder?.host) return;
+    if (player) placeholder.released.push(player);
+    const delivered = await writePlaceholderCommand('placeholder-release', {
+        released: placeholder.released, all: !player, abnormal: !!(skipRunning && !runnedEnding)
+    });
+    if (!delivered) log.warn('莫酱未确认踢出通知');
+}
+
+// 逐个踢出时后面的队员会递补。确认名单行数连续两次正确减少后，才释放原来的 P 位。
+async function confirmPlaceholderKick(previousCount) {
+    try {
+        if (previousCount === 2) return await getPlayerSign() === 0;
+        const buttons = [kick2pRo, kick3pRo, kick4pRo];
+        let matches = 0;
+        for (let attempt = 0; attempt < 6; attempt++) {
+            await sleep(400);
+            const frame = captureGameRegion();
+            try {
+                const expected = buttons.every((button, index) => frame.Find(button).isExist() === (index < previousCount - 2));
+                matches = expected ? matches + 1 : 0;
+                if (matches >= 2) return true;
+            } finally {
+                frame.dispose();
+            }
+        }
+    } catch (error) {
+        if (error.message === 'A task was canceled.') throw error;
+        log.warn('未能确认踢出结果：' + error.message);
+    }
+    return false;
+}
+
 (async function () {
     setGameMetrics(1920, 1080, 1);
     dispatcher.AddTrigger(new RealtimeTimer("AutoSkip"));
 
+    await declarePlaceholder();
     // 读取运行记录
     await readOnlineRecord();
 
@@ -190,7 +281,8 @@ function resolveEnergySavingKey() {
                 log.info(`将要进入序号${idx}，uid为${settings[`p${idx}UID`]}的世界`);
                 notification.send(`将要进入序号${idx}，uid为${settings[`p${idx}UID`]}，名称为${settings[`p${idx}Name`]}的世界`);
             }
-            const enterSuccess = await autoEnter(autoEnterSettings);
+            let enteredPlayer = 0;
+            const enterSuccess = await autoEnter(autoEnterSettings, player => { enteredPlayer = player; });
             if (autoEnterSettings.enterMode === "进入他人世界") {
                 // 禁止在进入房主世界后进行任何形式的核验。入场成功后直接占位。
                 if (enterSuccess) {
@@ -200,7 +292,7 @@ function resolveEnergySavingKey() {
                 }
             }
             //执行对应的联机狗粮
-            await runGroupPurchasing(false);
+            await runGroupPurchasing(false, enteredPlayer);
             settings.forceGroupNumber = 0;//解除强制指定
         }
         //如果勾选了额外路线（联机收尾额外 或 至冬额外），且本次自动运行当过房主成功进人，在结束后再执行一次额外路线
@@ -371,7 +463,7 @@ async function collectHostEvidence() {
  * 群收尾 / 额外路线统一入口
  * 
  */
-async function runGroupPurchasing(runExtra) {
+async function runGroupPurchasing(runExtra, enteredPlayer = 0) {
     // ===== 1. 读取配置 =====
     const p1EndingRoute = settings.p1EndingRoute || "枫丹高塔";
     const p2EndingRoute = "度假村";
@@ -391,6 +483,14 @@ async function runGroupPurchasing(runExtra) {
     // ===== 4. 主流程 =====
     log.info("开始识别队伍编号");
     let groupNumBer = await getPlayerSign();
+    // 入场确认与开始跑路线之间可能遇到加载画面。只重读自己的 P 位，不复核房主。
+    if (enteredPlayer > 1) {
+        for (let attempt = 0; groupNumBer !== enteredPlayer && attempt < 2; attempt++) {
+            await sleep(500);
+            groupNumBer = await getPlayerSign();
+        }
+        if (groupNumBer !== enteredPlayer) throw new Error('未能确认入场时的队员编号，不记录占位成功');
+    }
     if (groupNumBer !== 0) log.info(`在队伍中编号为${groupNumBer}`);
     else log.info(`不处于联机模式或识别异常`);
 
@@ -427,7 +527,8 @@ async function runGroupPurchasing(runExtra) {
                         if (settings.preKick && !kickFailed) {
                             // 调用findTotalNumber()获取当前人数
                             const currentTotalNumber = await findTotalNumber();
-                            const expectedNumber = expectedNumbers[i];
+                            const expectedNumber = placeholder?.host && currentRoster().length === totalNumber
+                                ? totalNumber - i + 2 : expectedNumbers[i];
 
                             // 检查是否符合预期人数
                             const shouldKick = currentTotalNumber === expectedNumber;
@@ -443,9 +544,13 @@ async function runGroupPurchasing(runExtra) {
                             // 执行踢人逻辑
                             if (shouldKick && !kickFailed) {
                                 log.info(`执行${i}P路线后，踢出对应占位号`);
-                                await findAndClick(kick2pRo);
+                                const selected = await findAndClick(kick2pRo);
                                 await sleep(500);
-                                await findAndClick(confirmKickRo);
+                                const confirmed = await findAndClick(confirmKickRo);
+                                if (placeholder?.host && selected && confirmed && currentRoster().length === totalNumber) {
+                                    if (await confirmPlaceholderKick(currentTotalNumber)) await reportPlaceholderRelease(i);
+                                    else log.warn('暂未确认队员离场，等待最终清场通知');
+                                }
                             }
 
                             // 无论是否踢人，都返回主界面
@@ -470,6 +575,7 @@ async function runGroupPurchasing(runExtra) {
             await waitForMainUI(true);
             await genshin.returnMainUi();
             if (await getPlayerSign() === 0) {
+                await reportPlaceholderRelease(0);
                 await genshin.returnMainUi();
                 break;
             }
@@ -477,9 +583,12 @@ async function runGroupPurchasing(runExtra) {
             await sleep(10000);
         }
     } else if (groupNumBer > 1) {
-        await goToTarget(groupNumBer);
-        let start = new Date();
-        while (new Date() - start < 90 * 60 * 1000) {
+        const arrived = await goToTarget(groupNumBer);
+        const start = Date.now();
+        if (arrived && placeholder && !placeholder.host && !skipRunning && !crashType) {
+            await waitForPlaceholderHandoff(groupNumBer, start);
+        }
+        while (Date.now() - start < placeholderTimeout) {
             if (energySavingPlaceholder) {
                 // ===== 节能占位模式：低频探测，静止界面被关只提示不重开 =====
                 await sleep(15000);
@@ -506,7 +615,7 @@ async function runGroupPurchasing(runExtra) {
                 }
             }
         }
-        if (new Date() - start >= 90 * 60 * 1000) {
+        if (Date.now() - start >= placeholderTimeout) {
             log.warn("超时仍未回到主界面，主动退出");
         }
         await leaveCurrentWorld();
@@ -746,7 +855,7 @@ async function runGroupPurchasing(runExtra) {
         // 3. 遍历缓存数组
         for (let i = 0; i < _infoPoints.length; i++) {
             const p = _infoPoints[i];
-            if (p && p.name === routeName) {
+            if (p && p.name === routeName && Number.isFinite(p.position?.x) && Number.isFinite(p.position?.y)) {
                 return { x: p.position.x, y: p.position.y };
             }
         }
@@ -898,18 +1007,29 @@ async function runGroupPurchasing(runExtra) {
         for (const { fullPath } of files) {
             await runPath(fullPath, 1);
         }
-        let pos;
-        try {
-            pos = await genshin.getPositionFromMap();
-        } catch (error) {
-            if (error.message === "A task was canceled.") throw error;
-            log.warn("未能识别当前位置，跳过占位路线复检");
+        async function readPosition() {
+            try {
+                return await genshin.getPositionFromMap();
+            } catch (error) {
+                if (error.message === "A task was canceled.") throw error;
+                log.warn("未能识别当前位置，跳过占位路线复检");
+                return null;
+            }
         }
+        let pos = await readPosition();
         if (pos && Math.hypot(pos.x - 2297.3, pos.y + 823.8) < 100) {
             log.warn("仍然在七天神像附近，尝试重跑至多一次");
             for (const { fullPath } of files) {
                 await runPath(fullPath, 1);
             }
+            if (placeholder && !placeholder.host) pos = await readPosition();
+        }
+        // 与房主就绪检查使用同一套坐标。未到位或无法定位时继续由脚本等待。
+        let arrived = false;
+        if (placeholder && !placeholder.host && files.length) {
+            const target = await getPointByPlayer(i);
+            arrived = !!(target && pos && Math.hypot(pos.x - target.x, pos.y - target.y) <= 20);
+            if (!arrived) log.warn("未确认到达占位点，本车不接管");
         }
         log.info(`${folderName} 的全部路线已完成`);
 
@@ -919,6 +1039,7 @@ async function runGroupPurchasing(runExtra) {
             await sleep(1000);
             log.info(`已按 ${energySavingKey} 打开静止界面，进入节能占位模式`);
         }
+        return arrived;
     }
 }
 /**
@@ -931,7 +1052,7 @@ async function runGroupPurchasing(runExtra) {
  *   timeout: 分钟
  *   maxEnterCount: number
  */
-async function autoEnter(autoEnterSettings) {
+async function autoEnter(autoEnterSettings, onEntered) {
     // ===== 配置解析 =====
     const enterMode = autoEnterSettings.enterMode || "进入他人世界";
     const enteringUID = autoEnterSettings.enteringUID;
@@ -994,6 +1115,7 @@ async function autoEnter(autoEnterSettings) {
             const playerSign = await getPlayerSign();
             await sleep(500);
             if (playerSign > 1) {
+                onEntered?.(playerSign);
                 log.info(`加入成功，队伍编号 ${playerSign}`);
                 success = true;
                 break;
@@ -1109,6 +1231,7 @@ async function autoEnter(autoEnterSettings) {
             // 最后一次申请后的界面等待可能跨过截止时间，只识别自己的队伍编号。
             const finalSign = await getPlayerSign();
             if (finalSign > 1) {
+                onEntered?.(finalSign);
                 log.info(`加入成功，队伍编号 ${finalSign}`);
                 return true;
             }

@@ -54,6 +54,12 @@
     "default": "F2"
   },
   {
+    "name": "placeholderEndOneDragon",
+    "type": "input-text",
+    "label": "占位结束时启动的一条龙名称\n留空沿用原流程。仅莫酱 JSON 联机队员生效。到位交接后只关闭本车 BGI，保留原神。房主踢出或占位满 90 分钟后仅启动此任务。请自行安排回到单人、重新上线等操作。",
+    "default": ""
+  },
+  {
     "name": "groupMode",
     "type": "select",
     "label": "#############################################\n联机运行配置\n\n运行模式",

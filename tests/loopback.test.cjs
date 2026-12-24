@@ -941,3 +941,137 @@ test('桌面文件调度实连四房，成功车冷却到期只重试仍有效�
   assert.deepEqual(sent.filter(m=>m.cooldownRetry).map(m=>m.room),[room]);
   assert.equal(run('pendingFileControls.size + autoOnlineSources.size'),0);
 });
+
+test('真实回环贯通团购声明、四桌面与服务器，按原始 P 位通知，跨连接补送且不重复启动', {timeout:30000}, async t => {
+    const app = await start(t);
+    const owners = ['A','B','B','D'], names = ['A','B','丙','D'];
+    const team = await Promise.all(owners.map(id=>app.login(id)));
+    const uids = team.map((_,i)=>String(100000001+i));
+    const renderer = fs.readFileSync(path.join(__dirname,'../client/index.html'),'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+    const script = fs.readFileSync(path.join(__dirname,'../js/ArtifactsGroupPurchasing/main.js'),'utf8')
+        .replace('(async function () {','const entry = (async function () {').replace(/\n\}\)\(\);/,'\n});');
+    const pcs = team.map((_,i)=>{
+        const events=[], sent=[], storage=new Map();
+        let match, snapshot;
+        const api = {
+            writeFile(_file,content,done){ match=JSON.parse(content); done(); },
+            listImageMetadata:async()=>({success:true,files:[]}), readImageMetadata:async()=>({success:false}),
+            closeProcess:async exe=>{ events.push(exe); return true; },
+            startProcess:async (_exe,[,name])=>{ events.push(name); return i+100; },
+            readCommand:async()=>snapshot,
+            consumeCommand:async(_file,id)=>{
+                if (id!==snapshot?.id) return false;
+                snapshot=null;
+                return true;
+            },
+            takePlaceholder:async task=>{ events.push('交接'+task.player); return true; },
+            finishPlaceholder:async task=>{ events.push(task.reason); return {}; }
+        };
+        const ctx=vm.createContext({
+            window:{addEventListener:noop,electronAPI:api},document:{getElementById:()=>({checked:false})},
+            setTimeout:()=>1,clearTimeout:noop,crypto:{randomUUID},noop,
+            localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},
+            owner:owners[i],username:names[i],uid:uids[i],emit(_name,data){sent.push(data);team[i].send(data);}
+        });
+        const run=code=>vm.runInContext(code,ctx);
+        run(renderer);
+        run("addLog=noop;socket={connected:true,emit};isLoggedIn=true;accountId=owner;getBgiFolderPath=()=> '模拟';"+
+            "schedules=[{trigger:{type:'trigger-ride',config:{uid,username}},action:{type:'start-online-dragon',config:{jsFolder:'脚本',configName:'联机'}}}]");
+        const step=()=>run('checkPlaceholderTask(placeholderTask)');
+        const js=vm.createContext({
+            settings:{groupMode:'使用JSON配置文件',placeholderEndOneDragon:i?'自定'+i:''},
+            file:{ ReadImageMatSync:x=>x,ReadTextSync:file=>file==='command.json'?snapshot?.content||'{}':JSON.stringify(match),
+                writeText(file,content){assert.equal(file,'command.json'); snapshot={content,id:randomUUID(),modified:Date.now()};return true;} },
+            log:{info:noop,warn:noop,error:noop}, RecognitionObject:{TemplateMatch:name=>name}, sleep:step
+        });
+        vm.runInContext(script,js);
+        async function receive(type,request) {
+            const data=await team[i].next(type,m=>!request||m.request===request);
+            await run('handlePlaceholderMessage')(data);
+            return data;
+        }
+        return {run,events,js,step,sent,receive,
+            ack:request=>receive('placeholder-ack','placeholder-'+request),
+            async declare() { await js.declarePlaceholder(); await step(); },
+            async occupy(player) {
+                await js.writePlaceholderCommand('placeholder-ready',{player,startedAt:Date.now()});
+                assert.equal((await this.ack('ready')).accepted,true);
+            }
+        };
+    });
+    for (let i=0;i<team.length;i++) assert.equal((await team[i].online({uid:uids[i],username:names[i]})).type,'user-online-success');
+    const notices = await Promise.all(team.map(p=>p.next('ride-message-1')));
+    const rideId=notices[0].rideId;
+    for (const [i,pc] of pcs.entries()) {
+        assert.equal(notices[i].placeholderProtocol,1);
+        await pc.run('handleRideMessage1')(notices[i]);
+    }
+    const starts=await Promise.all(team.map(p=>p.next('ride-message-2')));
+    for (const [i,pc] of pcs.entries()) {
+        await pc.run('handleRideMessage2')(starts[i]);
+        team[i].send({type:'get-current-user-info'});
+        await team[i].next('user-info');
+        pc.run("dragonTimer=null;timerType=null;resetPreparedRide()");
+        assert.deepEqual(pc.events,['BetterGI.exe','联机']);
+        pc.events.length=0;
+    }
+    const balances = ()=>owners.map(id=>app.get('userAccounts')[id].points);
+    const charged=balances();
+    const [host,p4,p3,p2]=pcs;
+    await host.declare();
+    assert.equal((await host.ack('ready')).accepted,true);
+    for(const [pc,player] of [[p2,2],[p3,3],[p4,4]]) {
+        await pc.declare();
+        await pc.occupy(player);
+        assert.deepEqual(pc.events,['交接'+player]);
+    }
+    const guard=await team[0].next('placeholder-guard',m=>m.remainingMs>0);
+    await host.run('handlePlaceholderMessage')(guard);
+    assert.equal(host.run('placeholderBusy()'),true);
+    const state=app.get('placeholderRides').get(rideId);
+    const third=state.seats.find(seat=>seat.uid===uids[2]);
+    const until=third.until;
+    // 一个账号使用两台桌面，错误凭据、重连时旧连接仍在均不得接管另一席。
+    const reconnect=await app.login('B');
+    const register=p3.sent.find(m=>m.type==='placeholder-ready');
+    reconnect.send({...register,placeholderKey:randomUUID()});
+    assert.equal((await reconnect.next('placeholder-ack')).accepted,false);
+    reconnect.send(register);
+    const busy=await reconnect.next('placeholder-ack');
+    assert.equal(busy.retry,true);
+    assert.equal(third.socketId,team[2].id);
+    await team[2].close();
+    const kick=async player=>{
+        await host.js.reportPlaceholderRelease(player);
+        const response=await host.ack('release');
+        assert.equal(response.accepted,true);
+    };
+    const finish=async (pc,index,player)=>{
+        const release=await pc.receive('placeholder-resume');
+        assert.equal(release.player,player);
+        await pc.run('handlePlaceholderMessage')(release);
+        await pc.step();
+        assert.equal((await pc.ack('finished')).accepted,true);
+        assert.deepEqual(pc.events,['交接'+player,'released','BetterGI.exe','自定'+index]);
+        assert.equal(pc.sent.some(m=>m.type==='user-online'),false);
+    };
+    await kick(2);
+    await finish(p2,3,2);
+    assert.deepEqual(p4.events,['交接4']);
+    await kick(3);
+    assert.ok(app.logs.some(line=>line.includes('原 3P 离场，已保留通知，等待重连')));
+    team[2]=reconnect;
+    p3.run('restorePlaceholder()');
+    await p3.step();
+    assert.equal((await p3.ack('ready')).accepted,true);
+    assert.equal(third.until,until);
+    await finish(p3,2,3);
+    await kick(0);
+    await finish(p4,1,4);
+    assert.equal(host.run('placeholderTask'),null);
+    assert.equal(app.get('activePlaceholders().size'),0);
+    assert.deepEqual(balances(),charged);
+    assert.equal(app.get('pendingCrashRides.size'),0);
+    assert.equal(app.get('rideRecords').filter(r=>r.rideId===rideId).length,1);
+    assert.ok(pcs.every(pc=>pc.sent.every(m=>!m.dragonName && !m.channel)));
+});

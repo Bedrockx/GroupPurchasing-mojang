@@ -463,8 +463,13 @@ ipcMain.handle('consume-keyword', (_event, { file, content, keyword }) => {
   return true;
 });
 
+function commandPath(file) {
+  if (validPath(file) && groupDirectories().some(dir => key(file) === key(path.join(dir, 'command.json')))) return file;
+  return desktopFile(file, true);
+}
+
 function commandSnapshot(filePath) {
-  const file = desktopFile(filePath, true);
+  const file = commandPath(filePath);
   const content = fs.readFileSync(file, 'utf8');
   if (!content.trim() || content.trim() === '{}') return null;
   const modified = fs.statSync(file).mtimeMs;
@@ -475,19 +480,114 @@ function commandSnapshot(filePath) {
 ipcMain.handle('read-command', (_event, file) => commandSnapshot(file));
 ipcMain.handle('consume-command', (_event, { file, id }) => {
   if (commandSnapshot(file)?.id !== id) return false;
-  fs.writeFileSync(desktopFile(file, true), '{}', 'utf8');
+  fs.writeFileSync(commandPath(file), '{}', 'utf8');
   return true;
 });
 
-ipcMain.handle('start-dragon', (_event, { name, folder }) => {
+// 只关闭本次发车启动的子进程，不按进程名或 PID 查找。
+let activeBgi = null;
+function launchDragon(name, folder, channel = '') {
   if (!name || !validPath(folder) || key(folder) !== key(desktopConfig.bgiFolder || '.')) throw new Error('BetterGI 配置无效');
   return new Promise((resolve, reject) => {
     const child = spawn(path.join(folder, 'BetterGI.exe'), ['startOneDragon', name], {
       cwd: folder, detached: true, stdio: 'ignore', windowsHide: true
     });
     child.once('error', reject);
-    child.once('spawn', () => { child.unref(); resolve(child.pid); });
+    child.once('spawn', () => {
+      activeBgi = { child, channel, folder };
+      child.once('exit', () => { if (activeBgi?.child === child) activeBgi = null; });
+      child.unref();
+      resolve(child.pid);
+    });
   });
+}
+
+ipcMain.handle('start-dragon', (_event, { name, folder, channel }) => launchDragon(name, folder, channel));
+
+function readLocalJson(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+}
+
+// BetterGI 找不到指定名称时可能运行原来选中的一条龙。交接前和恢复前都核对。
+function checkPlaceholder(task) {
+  const { folder, jsFolder, channel, rideId, uid, dragonName } = task;
+  if (!validPath(folder) || key(folder) !== key(desktopConfig.bgiFolder || '.') ||
+      !validPath(jsFolder) || !groupDirectories().some(dir => key(dir) === key(jsFolder)) ||
+      !channel || !rideId || !uid || typeof dragonName !== 'string' || !dragonName.trim() ||
+      /[<>:"/\\|?*\x00-\x1f]/.test(dragonName)) throw new Error('占位任务配置无效');
+  const match = readLocalJson(path.join(jsFolder, '匹配信息.json'));
+  const info = match.onlineInfo;
+  if (match.placeholderChannel !== channel || info?.rideIdentifier !== rideId ||
+      String(info.uid) !== uid || !(Number(match.myPosition) > 1)) throw new Error('占位车次已变更');
+  const dragon = readLocalJson(path.join(folder, 'User', 'OneDragon', dragonName + '.json'));
+  if ((dragon.Name ?? dragon.name) !== dragonName) throw new Error('未找到占位结束的一条龙');
+  return info;
+}
+
+// 渲染页重载时可继续等待同一次关闭，不再次结束进程。
+let lastTake = null;
+ipcMain.handle('take-placeholder', (_event, task) => {
+  checkPlaceholder(task);
+  const { channel, rideId, uid } = task;
+  if (lastTake?.channel !== channel || lastTake.rideId !== rideId || lastTake.uid !== uid) {
+    lastTake = { channel, rideId, uid, result: closeRideBgi(task) };
+  }
+  return lastTake.result;
+});
+
+async function closeRideBgi(task) {
+  const current = activeBgi;
+  const elapsed = Date.now() - task.startedAt;
+  if (!current || current.channel !== task.channel || key(current.folder) !== key(task.folder) ||
+      current.child.exitCode !== null || current.child.signalCode !== null || current.child.killed ||
+      !Number.isFinite(elapsed) || elapsed < 0 || elapsed >= 45000) throw new Error('本车 BGI 已变更或交接超时');
+  await new Promise((resolve, reject) => {
+    const child = current.child;
+    const done = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => {
+      child.off('exit', done);
+      reject(new Error('等待本车 BGI 退出超时'));
+    }, 8000);
+    child.once('exit', done);
+    try {
+      if (!child.kill()) throw new Error('无法关闭本车 BGI');
+    } catch (error) {
+      child.off('exit', done);
+      clearTimeout(timer);
+      reject(error);
+    }
+  });
+  return true;
+}
+
+function recordPlaceholderEnd(jsFolder, info, abnormal) {
+  if (typeof info.gameName !== 'string' || !info.gameName || /[<>:"/\\|?*\x00-\x1f]/.test(info.gameName)) {
+    throw new Error('游戏名无效');
+  }
+  const dir = path.join(jsFolder, 'records');
+  fs.mkdirSync(dir, { recursive: true });
+  if (fs.lstatSync(dir).isSymbolicLink()) throw new Error('运行记录目录无效');
+  const file = path.join(dir, info.gameName + '.json');
+  const record = fs.existsSync(file) ? readLocalJson(file) : { todayRecords: [] };
+  if (!Array.isArray(record.todayRecords)) throw new Error('运行记录无效');
+  const now = new Date();
+  const day = time => Math.floor((new Date(time).getTime() + 4 * 3600000) / 86400000);
+  if (record.todayRecords.some(entry => entry?.onlineInfo?.rideIdentifier === info.rideIdentifier)) return;
+  record.todayRecords = record.todayRecords.filter(entry => entry && day(entry.endTime || record.lastRunTime) === day(now));
+  record.lastRunTime = now.toISOString();
+  record.todayRecords.push({ onlineInfo: info, isHost: false, isCrash: abnormal, endTime: record.lastRunTime });
+  const tmp = file + '.' + crypto.randomUUID() + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(record, null, 2), { flag: 'wx' });
+  fs.renameSync(tmp, file);
+}
+
+ipcMain.handle('finish-placeholder', (_event, task) => {
+  const info = checkPlaceholder(task);
+  if (task.reason === 'released') {
+    try { recordPlaceholderEnd(task.jsFolder, info, task.abnormal === true); }
+    catch { return { recordError: true }; }
+  }
+  return { recordError: false };
 });
 
 for (const [channel, type, allowed] of [

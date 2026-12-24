@@ -1257,3 +1257,105 @@ for (const recreated of [false, true]) {
         assert.equal(ride.pointEntries.some(entry => entry.accountId === 'A'), false);
     });
 }
+
+async function startPlaceholderRide(t, oldHost = false) {
+  const app = await boot(temporaryData(t));
+  const rideId = await app.openRide();
+  const keys = new Map(seats.map(({uid}) => [uid, require('node:crypto').randomUUID()]));
+  for (const {uid} of seats) await app.send(uid, {
+    type:'ride-ready', uid, rideId, ready:true, supportsLaunchAck:true, imageMeta:{hasImage:false},
+    placeholderKey: oldHost && uid === 'A' ? undefined : keys.get(uid)
+  });
+  for (const {uid} of seats) await app.send(uid, { type:'ride-started', uid, rideId, success:true });
+  assert.equal(app.get('RideManager.activeRides.size'), 0);
+  const points = () => JSON.stringify(app.get('userAccounts'));
+  const charged = points();
+  const enter = (uid, player, changes = {}, id = uid) => app.send(id, {
+    type:'placeholder-ready', rideId, uid, player, placeholderKey:keys.get(uid), remainingMs:5400000, ...changes
+  });
+  const release = (released, all = false, changes = {}) => enter('A', 1, { type:'placeholder-release', released, all, ...changes });
+  const resumed = () => app.messages.filter(m => m.data.type === 'placeholder-resume').map(m => [m.uid,m.data.player]);
+  return { ...app, rideId, keys, enter, release, points, charged, resumed, ack:()=>app.messages.at(-1).data };
+}
+
+test('占位按入场顺序匹配原 P 位，同账号分席、提前通知、最终清场和回执重发均不影响积分', async t => {
+  const a = await startPlaceholderRide(t);
+  await a.enter('A',1);
+  await a.enter('D',2);
+  await a.enter('B',4);
+  await a.release([2]);
+  await a.release([2]);
+  assert.deepEqual(a.resumed(),[['D',2]]);
+  await a.release([2,3]);
+  await a.enter('C',3);
+  assert.deepEqual(a.resumed(),[['D',2],['C',3]]);
+  await a.release([2,3],true);
+  assert.deepEqual(a.resumed(),[['D',2],['C',3],['B',4]]);
+  await a.enter('C',3,{type:'placeholder-finished',success:true});
+  await a.enter('C',3);
+  assert.equal(a.ack().accepted,false);
+  assert.equal(a.resumed().length,3);
+  assert.equal(a.points(),a.charged);
+  assert.equal(a.get('pendingCrashRides.size'),0);
+  for (const key of a.keys.values()) assert(!a.logs.join('').includes(key));
+});
+
+test('未收到房主脚本声明、旧版房主或冲突 P 位均不允许关 BGI', async t => {
+  const old = await startPlaceholderRide(t,true);
+  await old.enter('B',2);
+  assert.equal(old.ack().accepted,false);
+  const a = await startPlaceholderRide(t);
+  await a.enter('B',2);
+  assert.equal(a.ack().retry,true);
+  await a.enter('A',1);
+  await a.enter('B',2);
+  assert.equal(a.ack().accepted,true);
+  for (const player of [1,2,5,'3',-1,2.3]) {
+    await a.enter('C',player);
+    assert.equal(a.ack().accepted,false);
+  }
+  await a.enter('B',3);
+  assert.equal(a.ack().accepted,false);
+  await a.enter('C',3,{remainingMs:5400001});
+  assert.equal(a.ack().accepted,false);
+  assert.deepEqual(a.resumed(),[]);
+});
+
+test('只接受原房主发出的有效离场信号，其他桌面、错误车次和移动端都不能触发', async t => {
+  const a = await startPlaceholderRide(t);
+  await a.enter('A',1);
+  await a.enter('B',2);
+  await a.enter('B',2,{type:'placeholder-release',all:true,released:[]});
+  await a.enter('C',3,{},'B');
+  assert.equal(a.ack().accepted,false);
+  for (const changes of [{rideId:'旧车'},{placeholderKey:'无效'},{uid:'C'},{released:[1,5]},{player:2}]) {
+    await a.release([2],false,changes);
+    assert.equal(a.ack().accepted,false);
+  }
+  a.get('userConnections').get('A').connections[0].isMobile=true;
+  await a.release([],true);
+  assert.deepEqual(a.resumed(),[]);
+  assert.equal(a.points(),a.charged);
+});
+
+test('占位期间仅保护本车连接与 UID，服务端重登记不能延长占位，结束后恢复排队', async t => {
+  const a = await startPlaceholderRide(t);
+  await a.enter('A',1);
+  await a.enter('B',3);
+  const state = a.get('placeholderRides').get(a.rideId);
+  const deadline = state.seats[1].until;
+  assert.deepEqual([...a.get('activePlaceholders()')].sort(),['A','B']);
+  a.clock.now+=300001;
+  await a.enter('B',3);
+  assert.equal(state.seats[1].until,deadline);
+  const online = {type:'user-online',uid:'B',username:'B',room:'测试房间',notHost:true};
+  await a.send('B',online);
+  assert.equal(a.ack().type,'error');
+  await a.release([3]);
+  assert.deepEqual([...a.get('activePlaceholders()')],['B']);
+  await a.enter('B',3,{type:'placeholder-finished',success:true});
+  await a.send('B',online);
+  assert.ok(a.messages.some(m => m.uid === 'B' && m.data.type === 'user-online-success' && m.data.data.room === online.room));
+  assert.ok(a.get('roomUsers').get(online.room).users.some(user => user.uid === 'B'));
+  assert.equal(a.get('activePlaceholders().size'),0);
+});

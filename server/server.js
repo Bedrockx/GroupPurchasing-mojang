@@ -776,6 +776,7 @@ const RideManager = {
       log(`用户 ${rider.uid} 进入发车冷却期，5分钟内不能再次上线`, LOG_TYPES.DEBUG, { uid: rider.uid });
     });
     
+    rememberPlaceholderRide(rideId, ride);
     ride.status = this.STATUS.COMPLETED;
     this.activeRides.delete(rideId);
     timerManager.clearTimeout(ride.timeoutId);
@@ -866,6 +867,134 @@ const RideManager = {
 };
 
 // ==================== 发车管理模块结束 ====================
+
+// 发车已结算后只保留通知所需的席位。占位状态不进入计分、炸车归责或房间发车锁。
+const placeholderRides = new Map();
+const PLACEHOLDER_MS = 90 * 60 * 1000;
+
+function rememberPlaceholderRide(rideId, ride) {
+  if (!ride.placeholderKeys?.has(ride.host.uid) || ride.placeholderKeys.size < 2) return;
+  const seats = ride.riders.map(({ uid, accountId, socketId }) => ({
+    uid, accountId, socketId, key: ride.placeholderKeys.get(uid), player: 0, until: 0
+  }));
+  // 给进场、跑占位路线和网络重连留出时间。每名队员仍从自己实际到位时计 90 分钟。
+  const state = { seats, released: new Map(), createdAt: ride.record.createdAt };
+  placeholderRides.set(rideId, state);
+  timerManager.setTimeout(() => {
+    if (placeholderRides.get(rideId) === state) placeholderRides.delete(rideId);
+  }, 2 * 60 * 60 * 1000);
+}
+
+function activePlaceholders() {
+  const busy = new Set();
+  for (const { seats, released } of placeholderRides.values()) {
+    for (const seat of seats) {
+      if (seat.until > Date.now()) {
+        busy.add(seat.socketId);
+        if (!released.has(seat.player)) busy.add(seats[0].socketId);
+      }
+    }
+  }
+  return busy;
+}
+
+function handlePlaceholder(socket, message) {
+  const { type, rideId, uid, player, placeholderKey } = message;
+  const sender = requireAuthenticated(socket);
+  if (!sender || sender.isAdmin || sender.connection.isMobile) return;
+  const state = placeholderRides.get(rideId);
+  const seat = state?.seats.find(item => item.uid === uid);
+  const reply = (accepted, extra = {}) => socket.emit('message', {
+    type: 'placeholder-ack', rideId, uid, player, request: type, accepted, ...extra
+  });
+  if (!state && RideManager.activeRides.has(rideId)) return reply(false, { retry: true });
+  if (!seat || !seat.key || seat.key !== placeholderKey || seat.accountId !== sender.accountId ||
+      !isOriginalRideAccount(state, seat.accountId) || userAccounts[seat.accountId].isFrozen) return reply(false);
+  // 断网后的新连接可能先于旧连接心跳过期。既不抢占旧连接，也不丢失重试机会。
+  if (seat.socketId !== socket.id && io.sockets.sockets.has(seat.socketId)) {
+    return reply(false, { retry: true });
+  }
+  const host = state.seats[0];
+  const isHost = seat === host;
+  const context = { rideId, uid, accountId: seat.accountId };
+  if (!Number.isInteger(player) || player < 1 || player > state.seats.length ||
+      (player === 1) !== isHost || (seat.player && seat.player !== player)) return reply(false);
+
+  function notify(member) {
+    if (!member.player || !state.released.has(member.player)) return;
+    if (member.finished || member.until <= Date.now()) return '占位已结束';
+    const client = io.sockets.sockets.get(member.socketId);
+    if (!client?.connected) return '已保留通知，等待重连';
+    client.emit('message', {
+      type: 'placeholder-resume', rideId, uid: member.uid, player: member.player,
+      abnormal: state.released.get(member.player)
+    });
+    return '已发送通知';
+  }
+
+  // 只有确有队员交接时，才让房主保留负责发送离场通知的 BGI。
+  function refreshHostGuard() {
+    const deadline = Math.max(0, ...state.seats.map(s => state.released.has(s.player) ? 0 : s.until));
+    io.sockets.sockets.get(host.socketId)?.emit('message', {
+      type: 'placeholder-guard', rideId, uid: host.uid, player: 1, remainingMs: Math.max(0, deadline - Date.now())
+    });
+  }
+
+  if (type === 'placeholder-finished' && !isHost) {
+    if (!seat.finished) {
+      seat.finished = true;
+      seat.until = 0;
+      if (seat.timer) timerManager.clearTimeout(seat.timer);
+      refreshHostGuard();
+      log(`占位 ${player}P 已结束：${message.success === true ? '已启动指定任务' : '未接管或已停止'}`, LOG_TYPES.RIDE, context);
+      scheduleQueuedRideChecks();
+    }
+    return reply(true);
+  }
+  if (seat.finished || (!isHost && seat.player && seat.until <= Date.now())) return reply(false);
+
+  if (type === 'placeholder-ready') {
+    if (state.seats.some(other => other !== seat && (other.player === player ||
+        (other.socketId === socket.id && other.player)))) return reply(false);
+    // 只有本车房主脚本已通过启动声明，队员才可以交接。重连凭据逐车逐席分配。
+    if (!isHost && !state.released.has(player) && (!host.player || !io.sockets.sockets.has(host.socketId))) {
+      return reply(false, { retry: true });
+    }
+    if (!seat.player) {
+      if (!isHost) {
+        const remaining = message.remainingMs;
+        if (!Number.isFinite(remaining) || remaining <= 0 || remaining > PLACEHOLDER_MS) return reply(false);
+        seat.until = Date.now() + remaining;
+        seat.timer = timerManager.setTimeout(() => {
+          seat.until = 0;
+          scheduleQueuedRideChecks();
+        }, remaining);
+      }
+      seat.player = player;
+      log(isHost ? '房主已声明支持占位通知' : `已登记游戏内 ${player}P 占位`, LOG_TYPES.RIDE, context);
+    }
+    seat.socketId = socket.id;
+    refreshHostGuard();
+    reply(true);
+    if (!isHost) notify(seat);
+    return;
+  }
+
+  if (type !== 'placeholder-release' || !isHost || host.player !== 1 ||
+      !Array.isArray(message.released) || message.released.length > 3 ||
+      message.released.some(p => !Number.isInteger(p) || p < 2 || p > state.seats.length)) return reply(false);
+  seat.socketId = socket.id;
+  // 进场顺序不一定等于发车顺序。按最初识别的 P 位转发，已踢出的成员不会因递补再次收到新通知。
+  for (let p = 2; p <= state.seats.length; p++) {
+    if (state.released.has(p) || (!message.released.includes(p) && message.all !== true)) continue;
+    state.released.set(p, message.abnormal === true);
+    const member = state.seats.find(item => item.player === p);
+    const result = member ? notify(member) : '保留通知等待登记';
+    log(`房主已确认原 ${p}P 离场，${result}`, LOG_TYPES.RIDE, context);
+  }
+  refreshHostGuard();
+  reply(true, { released: [...state.released.keys()], all: message.all === true });
+}
 
 // 车号按北京时间的自然日分配，与凌晨四点的房间清理分开。
 let dailyRideNumbers;
@@ -2875,6 +3004,12 @@ function handleUserOnline(data, socket) {
 
   const room = roomUsers.get(roomName);
 
+  for (const { seats } of placeholderRides.values()) {
+    if (seats.some(seat => seat.uid === uid && seat.until > Date.now())) {
+      return rejectQueueAction(socket, '该 UID 正在占位，请等待本次占位结束');
+    }
+  }
+
   if (RideManager.launchRecoveries.has(uid)) {
     log('上线被拒绝：取消车正在清理或等待原联机保护结束', LOG_TYPES.ONLINE, { uid, room: roomName, accountId: effectiveAccountId });
     return rejectQueueAction(socket, '取消车正在清理或等待联机保护结束，请稍后再试');
@@ -3400,6 +3535,11 @@ async function handleReceivedMessage(socket, message) {
                 break;
               }
               if (message.supportsLaunchAck === true) ride.launchAckSeats.add(uid);
+              if (ride.launchAckSeats.has(uid) && typeof message.placeholderKey === 'string' &&
+                  /^[a-f0-9-]{36}$/i.test(message.placeholderKey)) {
+                ride.placeholderKeys ??= new Map();
+                ride.placeholderKeys.set(uid, message.placeholderKey);
+              }
               if (message.supportsCancelCleanup === true && ride.launchAckSeats.has(uid)) ride.cleanupSeats.add(uid);
               if (!ride.readyStatus) {
                 ride.readyStatus = new Map();
@@ -3443,6 +3583,11 @@ async function handleReceivedMessage(socket, message) {
           }
           break;
         }
+        case 'placeholder-ready':
+        case 'placeholder-release':
+        case 'placeholder-finished':
+          handlePlaceholder(socket, message);
+          break;
         case 'ride-cleaned':
           RideManager.confirmLaunchCleanup(socket, message);
           break;
@@ -4326,7 +4471,8 @@ async function checkAndHandleRideInternal(roomName) {
   RideManager.roomLocks.set(roomName, true);
   try {
     // 一个桌面连接同一时间只能为一个 BetterGI 进程准备一席，同账号的其他连接不受影响。
-    const busy = new Set(RideManager.protectedSockets.keys());
+    const busy = activePlaceholders();
+    for (const id of RideManager.protectedSockets.keys()) busy.add(id);
     for (const recovery of RideManager.launchRecoveries.values()) busy.add(recovery.seat.socketId);
     for (const ride of RideManager.activeRides.values()) {
       for (const rider of ride.riders) busy.add(rider.socketId);
@@ -4494,6 +4640,7 @@ async function checkAndHandleRideInternal(roomName) {
           type: 'ride-message-1',
           rideId: rideId,
           seatUid: rider.uid,
+          placeholderProtocol: 1,
           rideInfo: rideInfo,
           rideIdentifier: rideId // 发送发车标识给客户端
         });

@@ -366,3 +366,193 @@ test('主流程开始占位时才识别到队员编号，也不把已进场队�
     assert.equal(run('skipRunning'), false);
     assert.equal(run('crashType'), null);
 });
+
+function placeholderScript(options = {}, position = '2') {
+    const app = timedEntry({ groupMode:'使用JSON配置文件', runExtra:false, placeholderEndOneDragon:' 自定收尾 ', ...options });
+    const { ctx } = app;
+    const commands = [], steps = [];
+    const roster = ['房主','乙','丙','丁'].map((username, i) => ({ username, uid:String(100000001+i), position:String(i+1) }));
+    const match = { myPosition:position, teamMembers:roster, placeholderChannel:'联机通道',
+        onlineInfo:{ gameName:roster[position-1].username, uid:roster[position-1].uid, rideIdentifier:'测试车次' } };
+    const info = fs.readFileSync(path.join(__dirname,'..','js',group,'assets','info.json'),'utf8');
+    const state = { text:'{}', consume:true };
+    ctx.file.ReadTextSync = name => name === 'command.json' ? state.text : name === 'assets/info.json' ? info : JSON.stringify(match);
+    ctx.file.writeText = (file, value) => {
+        assert.equal(file, 'command.json');
+        state.text = value;
+        const command = JSON.parse(value);
+        commands.push(command);
+        steps.push(command.command);
+        if (state.consume) state.text = '{}';
+        return true;
+    };
+    ctx.readOnlineRecord = () => steps.push('读记录');
+    ctx.switchPartyIfNeeded = ctx.loadTargetItems = noop;
+    ctx.genshin.tpToStatueOfTheSeven = () => steps.push('传送');
+    ctx.genshin.getPositionFromMap = () => ({ x:5319, y:-2330 });
+    ctx.readFolder = folder => folder === 'targets' ? [] : [{ fullPath:folder+'/路线.json' }];
+    ctx.runPath = file => steps.push(file);
+    ctx.handleOnlineRecordAndReonline = () => steps.push('正常收尾');
+    ctx.isMainUI = ctx.waitForMainUI = () => true;
+    ctx.keyPress = key => steps.push(key);
+    return { ...app, match, commands, steps, state };
+}
+
+test('团购启动先声明本次选项，留空明确关闭，手动模式和旧版发车不写声明', async () => {
+    for (const mode of ['留空','手动','旧版','启用','未消费的旧报告']) {
+        const { ctx, match, state, commands, run } = placeholderScript();
+        if (mode === '留空') ctx.settings.placeholderEndOneDragon = '  ';
+        if (mode === '手动') ctx.settings.groupMode = '手动进入后运行';
+        if (mode === '旧版') delete match.placeholderChannel;
+        if (mode === '未消费的旧报告') state.text = JSON.stringify({'mojiang-command':true,command:'report-gain'});
+        await ctx.declarePlaceholder();
+        assert.equal(!!run('placeholder'),mode === '启用');
+        if (mode === '启用' || mode === '留空') {
+            assert.deepEqual(commands,[{ 'mojiang-command':true,command:'placeholder-declare',params:{
+                channel:'联机通道',uid:'100000002',rideIdentifier:'测试车次',host:false,
+                enabled:mode === '启用',dragonName:mode === '启用'?'自定收尾':'' } }]);
+        } else assert.deepEqual(commands,[]);
+        if (mode === '未消费的旧报告') assert.equal(JSON.parse(state.text).command,'report-gain');
+    }
+});
+
+for (const key of [null,'F1','F2']) {
+    test('匹配2号实际3P，到位后等待客户端关闭，绝不自行收尾，节能按键=' + key, async () => {
+        const { ctx, run, steps, commands } = placeholderScript({energySavingPlaceholder:!!key,energySavingKey:key});
+        const signs = [3,-1,3];
+        ctx.getPlayerSign = () => signs.shift();
+        const sleep = ctx.sleep;
+        let idle = 0;
+        ctx.sleep = ms => {
+            sleep(ms);
+            if (commands.length === 2 && ms === 1000 && ++idle === 5) throw Error('A task was canceled.');
+        };
+        await assert.rejects(run('runMain()'),/A task was canceled/);
+        assert.equal(idle,5);
+        assert.deepEqual(steps,['placeholder-declare','读记录','传送','assets/ArtifactsPath/智障厅/占位/路线.json',
+            ...(key?[key]:[]),'placeholder-ready']);
+        assert.equal(commands[1].params.player,3);
+        assert.equal(commands[1].params.uid,'100000002');
+        assert.equal(commands[1].params.dragonName,undefined);
+        assert.equal(run('crashType'),null);
+    });
+}
+
+test('最后一次申请跨过截止，入场后反复读不到同一 P 位，不记成功、不报炸车、不接管',async () => {
+    for (const sign of [0, -1, 1, 4]) {
+        const { ctx, run, steps, commands } = placeholderScript();
+        let count = 0;
+        ctx.getPlayerSign = () => [0,3][count++] ?? sign;
+        const sleep = ctx.sleep;
+        ctx.waitForMainUI = () => { sleep(600001); return true; };
+        await assert.rejects(run('runMain()'),/不记录占位成功/);
+        assert.equal(count,5);
+        assert.deepEqual(commands.map(c=>c.command),['placeholder-declare']);
+        assert.equal(steps.includes('正常收尾'),false);
+        assert.equal(run('crashType'),null);
+    }
+});
+
+test('不能确认到位时不交接，神像重跑后再次核对坐标，原脚本继续等待',async () => {
+    for (const mode of ['空路线','无法定位','仍在神像','偏离目标','重跑到位']) {
+        const { ctx, commands, steps } = placeholderScript();
+        let reads = 0, signs = 0;
+        ctx.getPlayerSign = () => ++signs === 1 ? 3 : 0;
+        if (mode === '空路线') ctx.readFolder = () => [];
+        ctx.genshin.getPositionFromMap = () => {
+            reads++;
+            if (mode === '无法定位') throw Error('未识别');
+            if (mode === '偏离目标') return {x:5400,y:-2330};
+            if (mode === '重跑到位' && reads === 2) return {x:5319,y:-2330};
+            return {x:2298,y:-824};
+        };
+        await ctx.declarePlaceholder();
+        await ctx.runGroupPurchasing(false);
+        assert.equal(commands.length,mode === '重跑到位'?2:1);
+        if (['仍在神像','重跑到位'].includes(mode)) {
+            assert.equal(reads,2);
+            assert.equal(steps.filter(s=>s.endsWith('路线.json')).length,2);
+        }
+        assert.ok(signs >= 3);
+    }
+});
+
+test('交接文件迟迟未读，前60秒保持静止，原90分钟从到位起算',async () => {
+    const { ctx, commands, state, run } = placeholderScript();
+    await ctx.declarePlaceholder();
+    state.consume = false;
+    ctx.getPlayerSign = () => 3;
+    let firstCheck, end;
+    ctx.isMainUI = () => { firstCheck ??= run('Date.now()'); return false; };
+    ctx.waitForMainUI = () => { ctx.sleep(1000); return false; };
+    ctx.leaveCurrentWorld = () => { end = run('Date.now()'); };
+    await ctx.runGroupPurchasing(false);
+    assert.equal(firstCheck - commands[1].params.startedAt,60000);
+    assert.equal(end - commands[1].params.startedAt,5400000);
+});
+
+test('逐个点击当前2P，按原始2、3、4P累计释放，清场再发全部通知', async () => {
+    for (const count of [2,3,4]) {
+        const {ctx,commands,steps} = placeholderScript({preKick:true},'1');
+        await ctx.declarePlaceholder();
+        assert.equal(commands[0].params.enabled,false);
+        assert.equal(commands[0].params.host,true);
+        for (let p=1;p<=count;p++) ctx.settings['p'+p+'UID']=String(100000000+p);
+        let players = count, pendingKick = false;
+        ctx.getPlayerSign = () => players === 1 ? 0 : 1;
+        ctx.findTotalNumber = () => players;
+        ctx.genshin.moveMapTo = ctx.genshin.setBigMapZoomLevel = noop;
+        ctx.captureGameRegion = () => {
+            let index = 1;
+            return {
+                find:()=>({x:950,y:530,isExist:()=>true}),
+                Find:()=>({isExist:()=> ++index<=players}),
+                dispose:noop
+            };
+        };
+        ctx.findAndClick = target => {
+            if (target.endsWith('kickButton.png')) { pendingKick = true; steps.push('点击2P'); }
+            if (target.endsWith('confirmKick.png') && pendingKick) { players--; pendingKick = false; }
+            return true;
+        };
+        await ctx.runGroupPurchasing(false);
+        const expected = [];
+        for(let p=2;p<=count;p++) expected.push({released:Array.from({length:p-1},(_,i)=>i+2),all:false});
+        expected.push({released:expected.at(-1).released,all:true});
+        assert.deepEqual(commands.slice(1).map(({params:{released,all}})=>({released,all})),expected);
+        assert.equal(steps.filter(s=>s==='点击2P').length,count-1);
+        assert.ok(commands.slice(1).every(c=>c.command === 'placeholder-release' && c.params.abnormal === false));
+    }
+});
+
+test('踢出后未减员、模板错误、最后一人仍在联机均不得提前通知，任务取消正常传播', async () => {
+    const {ctx} = placeholderScript({},'1');
+    ctx.captureGameRegion = () => ({Find:()=>({isExist:()=>true}),dispose:noop});
+    assert.equal(await ctx.confirmPlaceholderKick(4),false);
+    ctx.captureGameRegion = () => { throw Error('模板错误'); };
+    assert.equal(await ctx.confirmPlaceholderKick(3),false);
+    ctx.getPlayerSign = () => 1;
+    assert.equal(await ctx.confirmPlaceholderKick(2),false);
+    ctx.captureGameRegion = () => { throw Error('A task was canceled.'); };
+    await assert.rejects(ctx.confirmPlaceholderKick(4),/A task was canceled/);
+});
+
+test('房主声明已写入而客户端迟读，6秒后仍可通知；缺失目标坐标则队员保留原等待',async()=>{
+    const host=placeholderScript({},'1');
+    host.state.consume=false;
+    await host.ctx.declarePlaceholder();
+    host.ctx.sleep(6500);
+    host.state.text='{}';
+    host.state.consume=true;
+    await host.ctx.reportPlaceholderRelease(2);
+    assert.deepEqual(host.commands.map(c=>c.command),['placeholder-declare','placeholder-release']);
+    const guest=placeholderScript();
+    const read=guest.ctx.file.ReadTextSync;
+    guest.ctx.file.ReadTextSync=file=>file==='assets/info.json'?'[{"name":"智障厅"}]':read(file);
+    let calls=0;
+    guest.ctx.getPlayerSign=()=>++calls===1?3:0;
+    await guest.ctx.declarePlaceholder();
+    await guest.ctx.runGroupPurchasing(false);
+    assert.equal(guest.commands.length,1);
+    assert.ok(calls>=3);
+});

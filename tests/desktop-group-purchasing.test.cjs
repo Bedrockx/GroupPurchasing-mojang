@@ -1235,6 +1235,201 @@ if (process.env.MOJANG_UPDATE_DIR) {
     });
 }
 
+// 发车调度直接读取团购目录，测试中不创建任何 file-command 调度。
+async function placeholderDesktop(host = false, storage = new Map()) {
+    const d = desktop(storage), operations = [];
+    let match, snapshot, seq = 0;
+    d.api.closeProcess = async name => { operations.push(name); return true; };
+    d.api.startProcess = async (_name, [,name], _folder, channel) => {
+        operations.push(name);
+        if (name === '联机') assert.equal(channel, match.placeholderChannel);
+        return 132;
+    };
+    d.api.takePlaceholder = async task => { operations.push('交接' + task.player); return true; };
+    d.api.finishPlaceholder = async task => { operations.push(task.reason); return {}; };
+    d.api.readCommand = async () => snapshot;
+    d.api.consumeCommand = async (_file, id) => {
+        if (snapshot?.id !== id) return false;
+        snapshot = null;
+        return true;
+    };
+    d.api.writeFile = (_name, text, done) => { match = JSON.parse(text); done(); };
+    d.api.listImageMetadata = async () => ({ success:true, files:[] });
+    d.api.readImageMetadata = async () => ({ success:false });
+    d.run(`socket.connected = isLoggedIn = true;
+        getBgiFolderPath = () => 'D:/模拟';
+        schedules = [{ id:'发车', trigger:{type:'trigger-ride',config:{uid:'2',username:'甲'}},
+            action:{type:'start-online-dragon',config:{jsFolder:'D:/模拟/User/JsScript/ArtifactsGroupPurchasing',configName:'联机'}} }];
+        const current = { uid:'2',username:'甲' }, other = {uid:'1',username:'乙'};
+        const info = {host:${host ? 'current' : 'other'},members:[${host ? 'other' : 'current'},{uid:'3',username:'丙'},{uid:'4',username:'丁'}],room:'测试'};
+        const prepare = () => handleRideMessage1({ rideId:'本车',seatUid:'2',rideInfo:info,placeholderProtocol:1 });
+        const launch = () => handleRideMessage2({rideId:'本车',seatUid:'2',requireLaunchAck:true,cancelCleanup:true});
+        const step = () => checkPlaceholderTask(placeholderTask);
+        const endProtection = () => { timerType = null; dragonTimer = null; resetPreparedRide(); };
+        const ack = (data = {}) => handlePlaceholderMessage({type:'placeholder-ack',rideId:'本车',uid:'2',player:${host ? 1 : 3},
+            request:'placeholder-ready',accepted:true,...data});
+        const release = (data = {}) => handlePlaceholderMessage({type:'placeholder-resume',rideId:'本车',uid:'2',player:3,...data});
+    `);
+    await d.run('prepare()');
+    await d.run('launch()');
+    assert.equal(match.onlineInfo.rideIdentifier, '本车');
+    assert.ok(match.placeholderChannel);
+    operations.length = 0;
+    const put = async (command, fields) => {
+        snapshot = {id:String(++seq), modified:d.run('Date.now()'), content:JSON.stringify({
+            'mojiang-command':true, command:'placeholder-' + command, params:{
+                uid:'2', channel:match.placeholderChannel, rideIdentifier:'本车', ...fields
+            }
+        })};
+        await d.run('step()');
+    };
+    const declare = fields => put('declare',{host, enabled:!host, dragonName:host ? '' : '自定收尾', ...fields});
+    const occupy = () => put('ready',{player:3,startedAt:d.run('Date.now()')});
+    return { ...d, operations, put, declare, occupy };
+}
+
+test('留空声明不接管，过期车次、其他 UID 或重复声明不能替换本车配置', async () => {
+    const d = await placeholderDesktop();
+    await d.declare({ rideIdentifier:'旧车' });
+    await d.declare({ uid:'3' });
+    await d.declare({ channel:'旧通道' });
+    await d.occupy();
+    assert.equal(d.run('placeholderTask.stage'),'declaring');
+    await d.declare({ enabled:false, dragonName:'' });
+    assert.equal(d.run('placeholderTask'),null);
+    assert.deepEqual(d.operations,[]);
+    assert.deepEqual(d.sent.map(m=>m.type),['ride-ready','ride-started']);
+});
+
+for (const closeGame of [false, true]) {
+    test('原3P先收到通知再完成关进程，保护后只按普通配置启动一次，关闭原神=' + closeGame, async () => {
+        const d = await placeholderDesktop();
+        const closed = deferred();
+        d.api.takePlaceholder = async task => {
+            assert.equal(task.dragonName,'自定收尾');
+            d.operations.push('交接');
+            return closed.promise;
+        };
+        d.run("document.getElementById('close-genshin-checkbox').checked = " + closeGame);
+        await d.declare();
+        await d.declare({dragonName:'后来的配置'});
+        await d.occupy();
+        assert.equal(d.sent.at(-1).type,'placeholder-ready');
+        assert.equal(d.sent.at(-1).player,3);
+        assert.equal(d.sent.at(-1).dragonName,undefined);
+        const first = d.run('ack()');
+        await d.run('ack()');
+        await d.run("release({rideId:'过期车'})");
+        await d.run('release({player:2})');
+        assert.equal(d.run('placeholderTask.reason'),undefined);
+        await d.run('release()');
+        closed.resolve(true);
+        await first;
+        await d.run('step()');
+        assert.deepEqual(d.operations,['交接']);
+        d.advance(120000);
+        d.run('endProtection()');
+        await d.run('step()');
+        await d.run('release()');
+        await new Promise(setImmediate);
+        assert.deepEqual(d.operations,['交接','released','BetterGI.exe',...(closeGame?['YuanShen.exe']:[]),'自定收尾']);
+        assert.equal(d.sent.filter(m=>m.type==='placeholder-finished').length,1);
+        assert.equal(d.sent.some(m=>m.type==='user-online'),false);
+    });
+}
+
+test('短暂断网仍按占位开始时间满90分钟处理，迟到通知不重复启动', async () => {
+    const d = await placeholderDesktop();
+    await d.declare();
+    await d.occupy();
+    d.advance(30000);
+    await d.run('ack()');
+    d.run('endProtection();socket.connected=isLoggedIn=false');
+    d.advance(90*60000-30001);
+    await d.run('step()');
+    assert.deepEqual(d.operations,['交接3']);
+    d.advance(1);
+    await d.run('step()');
+    d.reconnect();
+    await d.run('release()');
+    await new Promise(setImmediate);
+    assert.deepEqual(d.operations,['交接3','timeout','BetterGI.exe','自定收尾']);
+});
+
+test('接管后客户端重启仅同账号同调度恢复，保存原截止时间，收到离场回执时只执行一次', async () => {
+    const storage = new Map();
+    const first = await placeholderDesktop(false, storage);
+    await first.declare();
+    await first.occupy();
+    await first.run('ack()');
+    const deadline = first.run('placeholderTask.deadline');
+    const again = desktop(storage);
+    const operations = [];
+    again.api.finishPlaceholder = async () => ({});
+    again.api.closeProcess = async () => true;
+    again.api.startProcess = async (_name,[,name]) => { operations.push(name); };
+    again.run("isLoggedIn = socket.connected = true; currentRideIdentifier = ''; getBgiFolderPath = () => 'D:/模拟'; schedules = " +
+        JSON.stringify(first.run('schedules')) + ';restorePlaceholder()');
+    assert.equal(again.run('placeholderTask.deadline'),deadline);
+    await again.run('checkPlaceholderTask(placeholderTask)');
+    assert.equal(again.sent.at(-1).type,'placeholder-ready');
+    assert.equal(again.sent.at(-1).placeholderKey,first.sent[0].placeholderKey);
+    await again.run("handlePlaceholderMessage({type:'placeholder-resume',rideId:'本车',uid:'2',player:3})");
+    await again.run('checkPlaceholderTask(placeholderTask)');
+    await new Promise(setImmediate);
+    assert.deepEqual(operations,['自定收尾']);
+    again.run('restorePlaceholder()');
+    assert.equal(again.run('placeholderTask'),null);
+});
+
+for (const failure of ['关闭失败','保存失败','未确认','切号','调度已删除','主目录变更','取消发车']) {
+    test('占位交接异常不会执行过期任务或自动上线：' + failure, async () => {
+        const storage = new Map(), d = await placeholderDesktop(false, storage);
+        await d.declare();
+        await d.occupy();
+        if (failure === '保存失败') storage.set = () => { throw Error('已满'); };
+        if (failure === '关闭失败') d.api.takePlaceholder = async () => { throw Error('已退出'); };
+        if (failure === '未确认') {
+            d.advance(45000);
+            await d.run('step()');
+        }
+        if (failure === '取消发车') await d.run("handleRideCancel({rideId:'本车',seatUid:'2'})");
+        await d.run('ack()');
+        if (failure === '切号') d.run("bindCommandAccount('乙')");
+        if (failure === '调度已删除') d.run("schedules=[]");
+        if (failure === '主目录变更') d.run("getBgiFolderPath = () => '其他目录'");
+        d.run('endProtection()');
+        d.advance(90*60000);
+        await d.run('release()');
+        await d.run('placeholderTask && step()');
+        assert.equal(d.run('placeholderTask'),null);
+        assert.deepEqual(d.operations.filter(x=>x!=='交接3'),[]);
+        assert.equal(d.sent.some(m=>m.type==='user-online'),false);
+    });
+}
+
+test('房主自身留空仍传达逐席通知，重连重发，单席回执不能提前清掉清场通知', async () => {
+    const d = await placeholderDesktop(true);
+    await d.declare();
+    await d.run('ack()');
+    await d.put('release',{released:[2]});
+    assert.equal(d.sent.at(-1).type,'placeholder-release');
+    assert.deepEqual([...d.sent.at(-1).released],[2]);
+    d.run('isLoggedIn=socket.connected=false');
+    await d.put('release',{released:[2,3],all:true});
+    d.run('isLoggedIn=socket.connected=true;restorePlaceholder()');
+    await d.run('step()');
+    assert.equal(d.sent.at(-1).type,'placeholder-ready');
+    await d.run('ack()');
+    await d.run('step()');
+    assert.equal(d.sent.at(-1).all,true);
+    await d.run("ack({request:'placeholder-release',released:[2]})");
+    assert.equal(d.run('placeholderTask.release.all'),true);
+    await d.run("ack({request:'placeholder-release',all:true})");
+    assert.equal(d.run('placeholderTask'),null);
+    assert.deepEqual(d.operations,[]);
+});
+
 test('发车脚本与主目录不一致不能就绪，就绪后删调度、改目标或改主目录不执行旧任务',async () => {
     const { d, files } = rideDesktop();
     d.run("getBgiFolderPath = () => 'D:/新目录';schedules[0].action.config.jsFolder='D:/旧目录/User/JsScript/ArtifactsGroupPurchasing'");
@@ -1265,4 +1460,192 @@ test('写入匹配信息和关闭旧 BGI 期间删除调度均会中止发车',a
     await ready.d.run("depart('本车')");
     assert.equal(ready.d.sent.at(-1).success,false);
     assert.deepEqual(ready.operations,[]);
+});
+
+test('占位收尾清理失败或进程未启动时不能回报启动成功',async () => {
+    for (const fail of ['清理失败','启动失败']) {
+        const d = await placeholderDesktop();
+        await d.declare();
+        await d.occupy();
+        await d.run('ack()');
+        d.run('endProtection()');
+        const waited = deferred();
+        if (fail === '清理失败') d.api.closeProcess = () => waited.promise;
+        else d.api.startProcess = () => waited.promise;
+        await d.run('release()');
+        const ended = d.run('step()');
+        await new Promise(setImmediate);
+        assert.equal(d.sent.some(m=>m.type==='placeholder-finished'),false);
+        if (fail === '清理失败') waited.resolve(false);
+        else waited.reject(Error(fail));
+        await ended;
+        assert.equal(d.sent.at(-1).type,'placeholder-finished');
+        assert.equal(d.sent.at(-1).success,false);
+    }
+});
+
+test('离场时断线，重启只补结束回执，收到匹配回执后停止重试',async () => {
+    const storage = new Map(), d = await placeholderDesktop(false,storage);
+    await d.declare();
+    await d.occupy();
+    await d.run('ack()');
+    d.advance(400000);
+    d.run('endProtection()');
+    await d.run('release()');
+    d.run('isLoggedIn=socket.connected=false');
+    await d.run('step()');
+    assert.equal(d.sent.some(m=>m.type==='placeholder-finished'),false);
+    assert.equal(d.operations.filter(x=>x==='自定收尾').length,1);
+    const other = desktop(storage,'乙');
+    other.run('isLoggedIn=socket.connected=true;restorePlaceholder()');
+    assert.equal(other.sent.length,0);
+    const back = desktop(storage);
+    back.run('isLoggedIn=socket.connected=true;restorePlaceholder()');
+    assert.equal(back.run('placeholderTask'),null);
+    assert.equal(back.sent.at(-1).type,'placeholder-finished');
+    assert.equal(back.sent.at(-1).success,true);
+    assert.equal(back.sent.at(-1).dragonName,undefined);
+    const ack = {type:'placeholder-ack',request:'placeholder-finished',rideId:'本车',uid:'2',player:3,accepted:true};
+    await back.run('handlePlaceholderMessage')({...ack,player:4});
+    back.run('processRetryQueue()');
+    assert.equal(back.sent.length,2);
+    await back.run('handlePlaceholderMessage')(ack);
+    back.run('processRetryQueue();restorePlaceholder()');
+    assert.equal(back.sent.length,2);
+});
+
+test('交接中重载页面继续等同一次关进程，目录变更立即结束占位保护',async () => {
+    const storage = new Map(), d = await placeholderDesktop(false,storage);
+    const close = deferred();
+    d.api.takePlaceholder = () => close.promise;
+    await d.declare();
+    await d.occupy();
+    const original = d.run('ack()');
+    const second = desktop(storage);
+    second.api.takePlaceholder = d.api.takePlaceholder;
+    second.run("isLoggedIn=socket.connected=true;currentRideIdentifier='';getBgiFolderPath=()=> 'D:/模拟';schedules=" + JSON.stringify(d.run('schedules')));
+    const restoring = second.run('restorePlaceholder()');
+    assert.equal(second.run('placeholderTask.stage'),'taking');
+    close.resolve(true);
+    await Promise.all([original,restoring]);
+    assert.equal(second.run('placeholderTask.stage'),'holding');
+    assert.equal(second.run("schedules=[];placeholderBusy()"),false);
+    assert.equal(second.run('placeholderTask'),null);
+    assert.equal(second.sent.at(-1).type,'placeholder-finished');
+});
+
+test('房主正为启用接管的队员等待时，定时任务不得抢占，离场即解除保护',async () => {
+    const d = await placeholderDesktop(true);
+    await d.declare();
+    await d.run('ack()');
+    d.run('endProtection()');
+    assert.equal(d.run('placeholderBusy()'),false);
+    await d.run("ack({type:'placeholder-guard',remainingMs:5400000})");
+    assert.equal(d.run("addDragonTask('定时任务')"),false);
+    assert.deepEqual(d.operations,[]);
+    await d.run("ack({type:'placeholder-guard',remainingMs:0})");
+    assert.equal(d.run('placeholderBusy()'),false);
+});
+
+test('发车只清前车残留的单条占位指令，保留混合报告与正在写入的新内容',async () => {
+    const d = await placeholderDesktop();
+    let consumed = 0;
+    const command = { 'mojiang-command':true, command:'placeholder-declare', params:{channel:'旧通道',uid:'2',rideIdentifier:'前车'} };
+    const snap = () => ({content:JSON.stringify(command),modified:d.run('Date.now()')-1,id:'旧快照'});
+    d.api.readCommand = async () => snap();
+    d.api.consumeCommand = async (_file,id) => { assert.equal(id,'旧快照'); consumed++; return false; };
+    await d.run('step()');
+    assert.equal(consumed,1);
+    command['command*']='report-gain';
+    await d.run('step()');
+    assert.equal(consumed,1);
+    assert.equal(d.run('placeholderTask.stage'),'declaring');
+});
+
+test('真实临时进程与指令文件：逐车核对后仅结束本次子进程，成功记录去重、超时不记成功', {timeout:20000}, async t => {
+    const os = require('node:os'), {spawn} = require('node:child_process'), {once} = require('node:events');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(),'mojang-handoff-'));
+    const folder = path.join(root,'模拟测试'), jsFolder = path.join(folder,'User','JsScript','占位测试');
+    const dragonFolder = path.join(folder,'User','OneDragon');
+    const processes = [], ipc = new Map();
+    // 所有进程均为本测试启动的 Node，不查找或操作机器上任何真实的同名程序。
+    t.after(async () => {
+        for (const child of processes) {
+            if (child.exitCode !== null || child.signalCode !== null) continue;
+            const done = once(child,'exit');
+            child.kill();
+            await done;
+        }
+        assert.equal(path.dirname(root),path.resolve(os.tmpdir()));
+        fs.rmSync(root,{recursive:true,force:true});
+    });
+    fs.mkdirSync(jsFolder,{recursive:true});
+    fs.mkdirSync(dragonFolder,{recursive:true});
+    const main = fs.readFileSync(path.join(__dirname,'..','client','main.js'),'utf8');
+    const definitions = main.slice(main.indexOf('const configPath ='),main.indexOf("ipcMain.on('get-app-path'")) +
+        main.slice(main.indexOf('function commandPath('),main.indexOf('for (const [channel, type, allowed]'));
+    const ctx = vm.createContext({
+        fs, path, clientFolder:root, crypto:require('node:crypto'), setTimeout, clearTimeout,
+        ipcMain:{on(){},handle:(name,fn)=>ipc.set(name,fn)},
+        spawn(exe,args,options) {
+            assert.equal(exe,path.join(folder,'BetterGI.exe'));
+            assert.deepEqual(Array.from(args),['startOneDragon','联机']);
+            assert.equal(options.cwd,folder);
+            const child=spawn(process.execPath,['-e','setTimeout(()=>{},25000)'],{cwd:folder,stdio:'ignore',windowsHide:true});
+            processes.push(child);
+            return child;
+        }
+    });
+    const invoke = (name,data) => ipc.get(name)(null,data);
+    fs.writeFileSync(path.join(root,'config.json'),JSON.stringify({bgiFolder:folder,schedules:[
+        {trigger:{type:'trigger-ride'},action:{config:{jsFolder}}}
+    ]}));
+    vm.runInContext(definitions+'\nloadDesktopPermissions()',ctx);
+    const command = path.join(jsFolder,'command.json');
+    fs.writeFileSync(command,'{"command":"placeholder-declare"}');
+    const snap = invoke('read-command',command);
+    fs.writeFileSync(command,'{"command":"placeholder-ready"}');
+    assert.equal(invoke('consume-command',{file:command,id:snap.id}),false);
+    assert.equal(invoke('consume-command',{file:command,id:invoke('read-command',command).id}),true);
+    assert.equal(fs.readFileSync(command,'utf8'),'{}');
+    assert.throws(()=>invoke('read-command',path.join(root,'command.json')),/不属于/);
+    const task = { folder,jsFolder,channel:randomUUID(),uid:'100000002',rideId:'测试车',player:3,
+        dragonName:'我的收尾',startedAt:Date.now(),reason:'released' };
+    const matchFile = path.join(jsFolder,'匹配信息.json');
+    const match = {myPosition:'2',placeholderChannel:task.channel,onlineInfo:{uid:task.uid,rideIdentifier:task.rideId,gameName:'乙'}};
+    fs.writeFileSync(matchFile,JSON.stringify(match));
+    const dragonFile = path.join(dragonFolder,task.dragonName+'.json');
+    fs.writeFileSync(dragonFile,JSON.stringify({Name:'另一个'}));
+    const start = channel=>invoke('start-dragon',{name:'联机',folder,channel});
+    await start(randomUUID());
+    await start(task.channel);
+    assert.throws(()=>invoke('take-placeholder',task),/未找到/);
+    fs.writeFileSync(dragonFile,'\uFEFF'+JSON.stringify({Name:task.dragonName}));
+    for (const change of [{uid:'别的UID'},{channel:randomUUID()},{rideId:'旧车'},{dragonName:'../不允许'},{jsFolder:root}]) {
+        assert.throws(()=>invoke('take-placeholder',{...task,...change}));
+    }
+    assert.equal(processes.every(child=>!child.killed),true);
+    const first=invoke('take-placeholder',task);
+    assert.equal(invoke('take-placeholder',task),first);
+    assert.equal(await first,true);
+    assert.equal(processes[0].killed,false);
+    assert.equal(processes[0].exitCode,null);
+    assert.equal(processes[1].killed,true);
+    assert.equal(await invoke('take-placeholder',task),true);
+    const recordFile=path.join(jsFolder,'records','乙.json');
+    assert.equal(fs.existsSync(recordFile),false);
+    invoke('finish-placeholder',{...task,reason:'timeout'});
+    assert.equal(fs.existsSync(recordFile),false);
+    for(let i=0;i<2;i++) assert.equal(invoke('finish-placeholder',task).recordError,false);
+    const records=JSON.parse(fs.readFileSync(recordFile,'utf8')).todayRecords;
+    assert.equal(records.length,1);
+    assert.deepEqual(records[0].onlineInfo,match.onlineInfo);
+    assert.equal(records[0].isHost,false);
+    assert.equal(records[0].isCrash,false);
+    const next=randomUUID();
+    fs.writeFileSync(matchFile,JSON.stringify({...match,placeholderChannel:next}));
+    assert.throws(()=>invoke('finish-placeholder',task),/已变更/);
+    await start(next);
+    await assert.rejects(invoke('take-placeholder',{...task,channel:next,startedAt:Date.now()-45001}),/交接超时/);
+    assert.equal(processes[2].killed,false);
 });
