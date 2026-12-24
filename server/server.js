@@ -5027,8 +5027,7 @@ async function handleMobileCommand(message, socket) {
     return;
   }
   
-  // 旧手机发起调度时没有请求编号，保留原回执格式。
-  if (['yjl', 'close-bgi', 'close-game'].includes(command) || (command === 'execute-schedule' && !requestId)) {
+  if (['yjl', 'close-bgi', 'close-game'].includes(command)) {
     targetSocket.emit('message', {
       type: 'mobile-control-command', command, params: { ...params, targetSocketId: socket.id }
     });
@@ -5094,20 +5093,27 @@ async function handleMobileCommand(message, socket) {
           emitMobileCommandError(socket, effectiveRequestId, '远程请求编号重复');
           break;
         }
-        const pendingCommandCount = Array.from(remoteCommandTimers.values())
-          .filter(item => item.mobileSocketId === socket.id).length;
-        if (pendingCommandCount >= REMOTE_MAX_PENDING_COMMANDS) {
-          emitMobileCommandError(socket, effectiveRequestId, '待处理的远程请求过多');
+        // 旧手机没有请求编号，内部仍跟踪执行状态，对外保留原回执格式。
+        const legacySchedule = command === 'execute-schedule' && !requestId;
+        const wireId = legacySchedule ? undefined : effectiveRequestId;
+        const pendingCommands = Array.from(remoteCommandTimers.values()).filter(item => item.mobileSocketId === socket.id);
+        // 手机上切换电脑后再切回来会重建列表，不能再次触发同一台电脑的未完成调度。
+        if (command === 'execute-schedule' && pendingCommands.some(item =>
+            item.command === command && item.desktopSocketId === targetSocket.id)) {
+          return emitMobileCommandError(socket, wireId, '正在等待该电脑的调度执行结果');
+        }
+        if (pendingCommands.length >= REMOTE_MAX_PENDING_COMMANDS) {
+          emitMobileCommandError(socket, wireId, '待处理的远程请求过多');
           break;
         }
         const timeout = setTimeout(() => {
           remoteCommandTimers.delete(commandKey);
           cancelRemoteTransfer(makeRemoteTransferKey(targetSocket.id, socket.id, effectiveRequestId), '', false);
-          if (socket.connected) emitMobileCommandError(socket, effectiveRequestId, '远程操作超时');
+          if (socket.connected) emitMobileCommandError(socket, wireId, '远程操作超时');
         }, TRAFFIC_TRANSFER_TIMEOUT);
         remoteCommandTimers.set(commandKey, {
           timer: timeout,
-          command,
+          command, legacySchedule,
           sourceConnectionId: targetConnectionId,
           desktopSocketId: targetSocket.id,
           mobileSocketId: socket.id,
@@ -5116,8 +5122,8 @@ async function handleMobileCommand(message, socket) {
         targetSocket.emit('message', {
           type: 'mobile-control-command',
           command,
-          requestId: effectiveRequestId,
-          params: { ...(params || {}), requestId: effectiveRequestId, targetSocketId: socket.id }
+          requestId: wireId,
+          params: { ...(params || {}), requestId: wireId, targetSocketId: socket.id }
         });
         break;
       }
@@ -5153,7 +5159,8 @@ function handleMobileCommandExecutionResult(message, socket) {
       item.mobileSocketId === targetSocketId && item.desktopSocketId === socket.id);
     if (pending.length === 1) resultId = pending[0].requestId;
   }
-  if (resultId && !clearRemoteCommand(targetSocketId, resultId, socket.id)) {
+  const binding = resultId && getRemoteCommand(targetSocketId, resultId, socket.id);
+  if (resultId && (!binding || binding.command !== command || !clearRemoteCommand(targetSocketId, resultId, socket.id))) {
     log(`拒绝未绑定的移动端命令回报: socket=${socket.id}, target=${targetSocketId}, request=${requestId}`, LOG_TYPES.WARN);
     return;
   }
@@ -5165,7 +5172,7 @@ function handleMobileCommandExecutionResult(message, socket) {
       executed: Boolean(success),
       targetConnectionId: senderData.connection.connectionId,
       command: command || '',
-      requestId: resultId || '',
+      requestId: binding?.legacySchedule ? '' : resultId || '',
       message: resultMessage || (success ? '目标连接已处理命令' : '目标连接处理命令失败')
     }
   });
@@ -7554,7 +7561,7 @@ io.on('connection', (socket) => {
         remoteCommandTimers.delete(key);
         if (command.mobileSocketId !== socket.id) {
           const mobileSocket = io.sockets.sockets.get(command.mobileSocketId);
-          if (mobileSocket?.connected) emitMobileCommandError(mobileSocket, command.requestId, '远程连接已断开');
+          if (mobileSocket?.connected) emitMobileCommandError(mobileSocket, command.legacySchedule ? '' : command.requestId, '远程连接已断开');
         }
       }
     }

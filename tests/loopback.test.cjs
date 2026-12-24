@@ -1169,3 +1169,39 @@ test('实连桌面和手机仅在展开流水时取得本车详情，其他账�
         assert.equal(person.inbox.some(m => m.type === 'my-point-ride'), false);
     }
 });
+
+test('手机切换电脑再切回不会重复触发待完成调度，其他电脑可独立执行', async t => {
+    const app = await start(t);
+    const one = await app.login('B'), two = await app.login('B'), phone = await app.login('B', { isMobile:true });
+    const command = 'execute-schedule';
+    const run = (desk, requestId) => phone.send({ type:'mobile-command', data:{
+        command, targetConnectionId:desk.info.connectionId, requestId, params:{ scheduleId:'例行任务' }
+    } });
+    const done = (desk, requestId) => desk.send({ type:'mobile-command-execution-result',
+        command, targetSocketId:phone.id, requestId, success:true });
+    for (const legacy of [false, true]) {
+        const first = legacy ? undefined : randomUUID();
+        const second = randomUUID(), duplicate = randomUUID();
+        run(one, first);
+        assert.equal((await one.next('mobile-control-command')).params.requestId, first);
+        run(two, second);
+        assert.equal((await two.next('mobile-control-command')).params.requestId, second);
+        run(one, duplicate);
+        const denied = (await phone.next('mobile-command-result')).data;
+        assert.equal(denied.success, false);
+        assert.equal(denied.requestId, duplicate);
+        assert.match(denied.message, /等待.*调度/);
+        assert.equal(app.get('remoteCommandTimers.size'), 2);
+        done(two, second);
+        assert.equal((await phone.next('mobile-command-result')).data.requestId, second);
+        done(one, first);
+        assert.equal((await phone.next('mobile-command-result')).data.requestId, first || '');
+        assert.equal(app.get('remoteCommandTimers.size'), 0);
+        assert.equal(one.inbox.some(m=>m.type==='mobile-control-command'), false);
+        const next = randomUUID();
+        run(one,next);
+        assert.equal((await one.next('mobile-control-command')).params.requestId, next);
+        done(one,next);
+        assert.equal((await phone.next('mobile-command-result')).data.requestId,next);
+    }
+});
