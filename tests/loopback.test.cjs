@@ -1095,3 +1095,31 @@ test('手机执行调度兼容新旧桌面，请求按所选连接回传并解�
         assert.equal(app.get('remoteCommandTimers.size'),0);
     }
 });
+
+test('日志快照接受正常追加，等长改写和更换文件后拒绝使用旧命中索引',async t=>{
+    const app=await start(t);
+    const file=path.join(app.dir,'log','2025-02-22.log');
+    const readPage=app.get('readLogPage'),socket={};
+    const read=options=>readPage(file,{event:'all',keyword:'命中',searchMode:'context',match:1,...options},()=>true,socket);
+    fs.writeFileSync(file,'命中\n命中\n');
+    const {snapshot,total}=await read();
+    assert.equal(total,2);
+    fs.appendFileSync(file,'命中\n');
+    assert.equal((await read({snapshot,match:2})).total,2);
+    fs.writeFileSync(file,'换行\n换行\n换行\n');
+    const changed=new Date(Date.now()+2000);
+    fs.utimesSync(file,changed,changed);
+    assert.match((await read({snapshot,match:2})).error,/已变更/);
+    const fresh=await read();
+    assert.equal(fresh.total,0);
+    const replacement=path.join(app.dir,'log','replacement.log');
+    fs.writeFileSync(replacement,'命中\n命中\n命中\n命中\n');
+    fs.renameSync(replacement,file);
+    assert.match((await read({snapshot:fresh.snapshot})).error,/已变更/);
+    const newer=await read();
+    assert.equal(newer.total,4);
+    fs.writeFileSync(file,'换行\n换行\n换行\n换行\n');
+    fs.utimesSync(file,changed,changed);
+    assert.match((await read({snapshot:newer.snapshot,match:2})).error,/已变更/);
+    assert.equal((await read()).total,0);
+});

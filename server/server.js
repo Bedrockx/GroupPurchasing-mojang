@@ -6805,6 +6805,7 @@ function handleGetLogFiles(socket) {
 const activeLogQueries = new WeakMap();
 const activeGainQueries = new WeakMap();
 const logSearchIndexes = new WeakMap();
+const logSnapshots = new WeakMap();
 const LOG_BLOCK_BYTES = 32 * 1024;
 const LOG_LINE_LIMIT = 1024 * 1024;
 
@@ -6886,15 +6887,35 @@ function lowerLogBound(values, target) {
   return low;
 }
 
+function logFileChanged(previous, current) {
+  return previous.dev !== current.dev || previous.ino !== current.ino ||
+    previous.birthtimeMs !== current.birthtimeMs || current.size < previous.size ||
+    (current.size === previous.size && (previous.mtimeMs !== current.mtimeMs || previous.ctimeMs !== current.ctimeMs));
+}
+
 async function readLogPage(filePath, query, isCurrent, socket) {
   const { before, after, event, keyword, match } = query;
   const file = await fs.promises.open(filePath, 'r');
   try {
-    const { size } = await file.stat();
+    const stat = await file.stat();
+    if (!isCurrent()) return null;
+    const { size } = stat;
     const snapshot = query.snapshot ?? size;
     const end = before ?? snapshot;
+    // 允许同一日志继续追加。替换、截断或等长改写后，原字节位置和命中数都已失效。
+    const previous = socket && logSnapshots.get(socket);
+    if (query.snapshot != null && previous?.filePath === filePath && previous.snapshot === snapshot &&
+        logFileChanged(previous.stat, stat)) {
+      logSearchIndexes.delete(socket);
+      return { error: '日志文件已变更，请刷新' };
+    }
     if (snapshot > size || end > snapshot || after > snapshot) return { error: '日志文件已变更，请刷新' };
-    if (socket && !keyword) logSearchIndexes.delete(socket);
+    if (socket) {
+      if (!keyword || query.snapshot == null || previous?.filePath !== filePath || previous.snapshot !== snapshot) {
+        logSearchIndexes.delete(socket);
+      }
+      logSnapshots.set(socket, { filePath, snapshot, stat });
+    }
     const index = keyword && query.searchMode
       ? await getLogSearchIndex(file, filePath, query, snapshot, isCurrent, socket) : null;
     if (!isCurrent()) return null;
@@ -7414,6 +7435,7 @@ io.on('connection', (socket) => {
     activeGainQueries.delete(socket);
     activeLogQueries.delete(socket);
     logSearchIndexes.delete(socket);
+    logSnapshots.delete(socket);
     // 截图可能仍在桌面采集中，尚未产生任何分片。手机离线也要停止对应请求。
     for (const command of remoteCommandTimers.values()) {
       if (command.mobileSocketId === socket.id && command.command === 'get-screenshot') {
