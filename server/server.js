@@ -11,6 +11,7 @@ const socketIO = require('socket.io');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const gzipLog = require('util').promisify(require('zlib').gzip);
 
 // ==================== 2. 常量定义 ====================
 // 服务端版本号
@@ -42,8 +43,7 @@ const LOG_TYPES = {
   CLEANUP: 'cleanup',
   TIMER: 'timer',
   SOCKET: 'socket',
-  VERSION: 'version',
-  CODEHASH: 'codehash'
+  VERSION: 'version'
 };
 
 // 连接限制
@@ -256,7 +256,14 @@ function clearRemoteCommand(mobileSocketId, requestId, desktopSocketId) {
 function cancelRemoteTransfer(key, message, notify = true) {
   const transfer = remoteTransfers.get(key);
   if (!transfer) return;
+  transfer.failed = true;
   remoteTransfers.delete(key);
+  const desktop = io.sockets.sockets.get(transfer.desktopSocketId);
+  // 尚未获准转发的分片会随入口队列一起删除，必须直接释放发送端等待的回执。
+  for (const sequence of transfer.pendingAcks) {
+    emitRemoteChunkAck(desktop, transfer.requestId, sequence, false, message || '传输已停止');
+  }
+  transfer.pendingAcks.clear();
   ingressScheduler.cancel(transfer.ingressJobId);
   egressScheduler.cancel(transfer.egressJobId);
   clearRemoteCommand(transfer.mobileSocketId, transfer.requestId, transfer.desktopSocketId);
@@ -274,11 +281,11 @@ function cleanupRemoteTransfers() {
 }
 
 function getPackageRouteType(req) {
-  const requestPath = req.path;
+  const requestPath = req.path.toLowerCase().replace(/\/$/, '');
   if (requestPath === '/client/mojang.zip' ||
       requestPath === '/server/client/mojang.zip' ||
       requestPath === '/mojang.zip' ||
-      requestPath === '/JsScript/ArtifactsGroupPurchasing.zip') {
+      requestPath === '/jsscript/artifactsgrouppurchasing.zip') {
     return 'package';
   }
   return null;
@@ -381,7 +388,6 @@ const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
 const USER_ACCOUNTS_FILE = path.join(DATA_DIR, 'user_accounts.json');
 const VERSIONS_FILE = path.join(DATA_DIR, 'versions.json');
 const ADMIN_ACCOUNTS_FILE = path.join(DATA_DIR, 'adminAccounts.json');
-const ASAR_DIR = path.join(__dirname, 'asar'); // 存储各版本 app.asar，用于校验客户端完整性
 const logDir = path.join(__dirname, 'log');
 const rideRecordsDir = path.join(__dirname, 'rideRecords');
 const gainRecordsDir = path.join(__dirname, 'gainRecords');
@@ -502,7 +508,7 @@ function terminateDownloads(type) {
             message: '上传开始，下载已终止'
           });
         }
-        log(`终止下载: ${downloadId} (${type})`, LOG_TYPES.INFO);
+        log(`终止下载: ${downloadId} (${type})，正在更新安装包`, LOG_TYPES.FILE);
       } catch (error) {
         log(`终止下载失败: ${downloadId}, 错误: ${error.message}`, LOG_TYPES.ERROR);
       } finally {
@@ -531,6 +537,7 @@ const roomUsers = new Map();
 const loginKeys = new Map();
 const pendingCrashRides = new Map();
 const gainReportKeys = new Set();
+const gainWarningValues = new Map();
 const roomRideCheckTimers = new Map();
 const rideRecords = [];
 // 记录本轮实际创建的车次编号，从磁盘重新读取同一车次时仍能判断所属运行周期。
@@ -538,17 +545,23 @@ const currentProcessRideIds = new Set();
 const crashFreezeState = new WeakMap();
 // 首次上报和解冻按服务端接收顺序划界，避免同一毫秒内的操作混淆。
 let crashReportSequence = 0;
-// 首程加分用户记录（服务端启动时为空，存储已获得首程加分的用户 accountId）
-const firstRideBonusUsers = [];
+
+// 首程奖励仍按服务端运行周期计算。同名重建的账号不继承旧账户的领取状态。
+const firstRideBonusUsers = new WeakSet();
 
 // ==================== 发车管理模块 ====================
 let groupPurchasingFrozen = false;
 
+const RIDE_PROTECTION_MS = 120000;
 const RideManager = {
   activeRides: new Map(),
   roomLocks: new Map(),
   pendingOnlineRequests: new Map(),
   recentCompletedRides: new Map(),
+  protectedSockets: new Map(),
+  launchRecoveries: new Map(),
+  queueOrder: new WeakMap(),
+  lastQueueOrder: 0,
   STATUS: {
     WAITING_FOR_READY: 'waiting_for_ready',
     IN_PROGRESS: 'in_progress',
@@ -570,6 +583,7 @@ const RideManager = {
       timeoutId: null,
       readyStatus: new Map(),
       launchAckSeats: new Set(),
+      cleanupSeats: new Set(),
       startedSeats: new Set(),
       removedUsersCache,
       memberImages: [],
@@ -582,44 +596,165 @@ const RideManager = {
 
   removeRidersFromAllRooms(riders) {
     const cache = [];
-    riders.forEach(rider => {
-      for (const [roomName, room] of roomUsers.entries()) {
-        const index = room.users.findIndex(u => u.uid === rider.uid);
-        if (index !== -1) {
-          const removedUser = room.users.splice(index, 1)[0];
-          cache.push({
-            ...removedUser,
-            originalRoom: roomName
-          });
-          log(`骑手 ${rider.username} (${rider.uid}) 已从房间 ${roomName} 移除`, LOG_TYPES.RIDE, { username: rider.username, uid: rider.uid, room: roomName });
-        }
+    for (const [roomName, room] of roomUsers) {
+      const selected = room.users.filter(user => riders.some(rider =>
+        rider.uid === user.uid && rider.socketId === user.socketId && rider.accountId === user.accountId));
+      if (!selected.length) continue;
+      // 相同毫秒的排队项也有稳定顺序。跨车共享序号，以免后一车抽取时误把先前抽走的候补视为新人。
+      for (const user of room.users) {
+        if (!this.queueOrder.has(user)) this.queueOrder.set(user, ++this.lastQueueOrder);
       }
-    });
+      for (const user of selected) cache.push({ user, originalRoom: roomName });
+      room.users = room.users.filter(user => !selected.includes(user));
+    }
     return cache;
   },
 
   restoreRiders(ride, onlyReady = false) {
-    if (!ride.removedUsersCache || ride.removedUsersCache.length === 0) return;
-    
-    const readyUids = onlyReady && ride.readyStatus 
-      ? new Set([...ride.readyStatus.entries()].filter(([, isReady]) => isReady).map(([uid]) => uid))
-      : null;
-    
-    ride.removedUsersCache.forEach(cachedUser => {
-      if (userAccounts[cachedUser.accountId]?.isFrozen || (readyUids && !readyUids.has(cachedUser.uid))) {
+    const restored = [];
+    for (const { user, originalRoom } of ride.removedUsersCache || []) {
+      const account = userAccounts[user.accountId];
+      if (!account || account.isFrozen || (onlyReady && !ride.readyStatus?.get(user.uid)) ||
+          !io.sockets.sockets.has(user.socketId) || !rooms.some(room => room.name === originalRoom) ||
+          (account.rooms && !account.rooms.includes(originalRoom))) continue;
+      // 发车期间最后一名候补离开可能导致空队列被回收，房间配置仍在时允许重建。
+      const queue = getOrCreateRoom(originalRoom).users;
+      if (queue.some(item => item.uid === user.uid)) continue;
+      const prior = this.queueOrder.get(user);
+      const index = queue.findIndex(other => (this.queueOrder.get(other) ?? Infinity) > prior);
+      queue.splice(index < 0 ? queue.length : index, 0, user);
+      restored.push(originalRoom);
+      log(`已恢复排队：${originalRoom}`, LOG_TYPES.RIDE, { rideId: ride.record.rideId, uid: user.uid, accountId: user.accountId });
+    }
+    return restored;
+  },
+
+  // 桌面启动联机后会拒绝保护期内的下一车。同桌面的其他 UID 继续排队，到期再撮合。
+  protectSocket(socketId, duration = RIDE_PROTECTION_MS) {
+    this.clearProtection(socketId);
+    const timer = timerManager.setTimeout(() => {
+      if (this.protectedSockets.get(socketId) !== timer) return;
+      this.protectedSockets.delete(socketId);
+      for (const [name, room] of roomUsers) {
+        if (room.users.some(item => item.socketId === socketId)) scheduleRideCheck(name);
+      }
+    }, duration);
+    this.protectedSockets.set(socketId, timer);
+  },
+
+  clearProtection(socketId) {
+    timerManager.clearTimeout(this.protectedSockets.get(socketId));
+    this.protectedSockets.delete(socketId);
+  },
+
+  // 只保留原排队项，不保留发车图片。重排资格绑定本车、此账号和原桌面连接。
+  beginLaunchRecovery(ride, seat) {
+    const { uid, socketId, accountId } = seat;
+    const rideId = ride.record.rideId;
+    const account = userAccounts[accountId];
+    const remainingMs = Math.max(0, ride.protectedUntil - Date.now());
+    this.protectSocket(socketId, remainingMs);
+    const entries = ride.removedUsersCache.filter(item => item.user.uid === uid &&
+      ride.readyStatus.get(uid) && account && !account.isFrozen &&
+      (!account.rooms || account.rooms.includes(item.originalRoom)) && rooms.some(room => room.name === item.originalRoom));
+    const originalRooms = entries.map(item => item.originalRoom);
+    if (entries.length) {
+      const recovery = { seat, account, record: { rideId }, removedUsersCache: entries,
+        until: ride.protectedUntil, cleaned: false };
+      this.launchRecoveries.set(uid, recovery);
+      // 无回执时仅释放资格，不能假定已安全关闭。正常重排仍以本车原保护截止时刻为准。
+      recovery.timer = timerManager.setTimeout(() => {
+        if (!recovery.cleaned) this.finishLaunchRecovery(recovery, '清理确认超时');
+      }, RIDE_PROTECTION_MS);
+      log(`等待取消车清理，原房间=${originalRooms.join('/')}，保护剩余=${remainingMs}毫秒`,
+        LOG_TYPES.RIDE, { rideId, uid, accountId });
+    }
+    return { seatUid: uid, cleanup: true, remainingMs, originalRooms };
+  },
+
+  confirmLaunchCleanup(socket, message) {
+    const { rideId, uid, success } = message;
+    const recovery = this.launchRecoveries.get(uid);
+    const sender = getConnectionBySocketId(socket.id);
+    if (!recovery || recovery.cleaned || recovery.record.rideId !== rideId || typeof success !== 'boolean' ||
+        recovery.seat.socketId !== socket.id || !sender || sender.isAdmin || sender.connection.isMobile ||
+        sender.accountId !== recovery.seat.accountId) return;
+    if (!success) return this.finishLaunchRecovery(recovery, '本机清理失败');
+    recovery.cleaned = true;
+    timerManager.clearTimeout(recovery.timer);
+    log('取消车清理已确认', LOG_TYPES.RIDE, { rideId, uid, accountId: sender.accountId });
+    const resume = () => {
+      if (this.launchRecoveries.get(uid) !== recovery) return;
+      const remaining = recovery.until - Date.now();
+      if (remaining > 0) recovery.timer = timerManager.setTimeout(resume, remaining);
+      else this.finishLaunchRecovery(recovery);
+    };
+    resume();
+  },
+
+  finishLaunchRecovery(recovery, reason = '', room = null) {
+    const { seat, record: { rideId } } = recovery;
+    const { uid, socketId, accountId } = seat;
+    if (this.launchRecoveries.get(uid) !== recovery) return;
+    const socket = io.sockets.sockets.get(socketId);
+    const current = socket && getConnectionBySocketId(socketId);
+    const sameOwner = current && !current.isAdmin && current.accountId === accountId && userAccounts[accountId] === recovery.account;
+    if (room !== null) {
+      recovery.removedUsersCache = recovery.removedUsersCache.filter(entry => entry.originalRoom !== room);
+      if (recovery.removedUsersCache.length) {
+        if (sameOwner) socket.emit('message', { type: 'ride-requeue', uid, rideId, reason,
+          pendingRooms: recovery.removedUsersCache.map(entry => entry.originalRoom) });
+        notifyRequeueMobiles(accountId);
+        log(`已取消原房间重排：${reason}`, LOG_TYPES.RIDE, { rideId, uid, accountId, room });
         return;
       }
-      
-      const originalRoom = roomUsers.get(cachedUser.originalRoom);
-      if (originalRoom) {
-        const exists = originalRoom.users.some(u => u.uid === cachedUser.uid);
-        if (!exists) {
-          const { originalRoom: _, ...userData } = cachedUser;
-          originalRoom.users.push(userData);
-          log(`用户 ${cachedUser.username} (${cachedUser.uid}) 已恢复到房间 ${cachedUser.originalRoom}`, LOG_TYPES.RIDE, { username: cachedUser.username, uid: cachedUser.uid, room: cachedUser.originalRoom });
-        }
+    }
+    this.launchRecoveries.delete(uid);
+    timerManager.clearTimeout(recovery.timer);
+    if (!reason && (!sameOwner || !recovery.cleaned || recovery.account.isFrozen || this.isUserInAnyRide(uid) ||
+        this.recentCompletedRides.get(uid)?.expires > Date.now())) reason = '席位已失效';
+    const restored = reason ? [] : this.restoreRiders(recovery);
+    if (restored.length) {
+      setConnectionUserInfo(socketId, { uid, username: seat.username, roomName: restored[0] });
+      sendRoomsStatusToAll();
+      resetDataChangeTimer();
+    } else {
+      reason ||= '原房间已失效';
+      notifyRequeueMobiles(accountId);
+    }
+    if (sameOwner) socket.emit('message', { type: 'ride-requeue', uid, rideId, reason, restored, pendingRooms: [] });
+    log(restored.length ? `取消车已重排一次：${restored.join('/')}` : `取消车不再重排：${reason}`,
+      LOG_TYPES.RIDE, { rideId, uid, accountId });
+    for (const [name, queue] of roomUsers) {
+      if (queue.users.some(user => user.socketId === socketId)) scheduleRideCheck(name);
+    }
+  },
+
+  stopLaunchRecoveries(matches, reason, room = null) {
+    for (const recovery of this.launchRecoveries.values()) {
+      if (matches(recovery.seat) && (room === null || recovery.removedUsersCache.some(item => item.originalRoom === room))) {
+        this.finishLaunchRecovery(recovery, reason, room);
       }
-    });
+    }
+  },
+
+  invalidateRoom(roomName, reason) {
+    this.stopLaunchRecoveries(() => true, reason, roomName);
+    for (const [uid, pending] of this.pendingOnlineRequests) {
+      pending.byRoom.delete(roomName);
+      if (!pending.byRoom.size) this.pendingOnlineRequests.delete(uid);
+    }
+    for (const [rideId, ride] of this.activeRides) {
+      ride.removedUsersCache = ride.removedUsersCache.filter(entry => entry.originalRoom !== roomName);
+      if (ride.roomName === roomName && !ride.record.charged) this.handleRideCancel(rideId, reason);
+    }
+  },
+
+  scheduleAfterRide(ride) {
+    const sockets = new Set(ride.riders.map(rider => rider.socketId));
+    for (const [name, room] of roomUsers) {
+      if (name === ride.roomName || room.users.some(item => sockets.has(item.socketId))) scheduleRideCheck(name);
+    }
   },
 
   handleRideSuccess(rideId) {
@@ -635,17 +770,19 @@ const RideManager = {
     
     const cooldownTime = 5 * 60 * 1000;
     ride.riders.forEach(rider => {
-      this.recentCompletedRides.set(rider.uid, Date.now() + cooldownTime);
-      log(`用户 ${rider.uid} 进入发车冷却期，5分钟内不能再次上线`, LOG_TYPES.RIDE, { uid: rider.uid });
+      this.recentCompletedRides.set(rider.uid, {
+        expires: Date.now() + cooldownTime, rideId, accountId: rider.accountId
+      });
+      log(`用户 ${rider.uid} 进入发车冷却期，5分钟内不能再次上线`, LOG_TYPES.DEBUG, { uid: rider.uid });
     });
     
     ride.status = this.STATUS.COMPLETED;
     this.activeRides.delete(rideId);
     timerManager.clearTimeout(ride.timeoutId);
     
-    log(`发车 ${rideId} 已完成`, LOG_TYPES.RIDE, { rideId: rideId });
+    log(`发车 ${rideId} 已完成，${ride.riders.length} 个席位已结算，UID 冷却 5 分钟`, LOG_TYPES.RIDE, { rideId, room: ride.roomName });
     
-    scheduleRideCheck(ride.roomName);
+    this.scheduleAfterRide(ride);
   },
 
   handleRideCancel(rideId, reason = 'unknown') {
@@ -653,28 +790,43 @@ const RideManager = {
     if (!ride) return;
     
     timerManager.clearTimeout(ride.timeoutId);
+    const duringLaunch = ride.status === 'waiting_for_launch';
     for (const rider of ride.riders) {
-      io.sockets.sockets.get(rider.socketId)?.emit('message', { type: 'ride-cancel', rideId, reason });
+      const target = io.sockets.sockets.get(rider.socketId);
+      if (!target) continue;
+      const cleanup = duringLaunch && ride.cleanupSeats.has(rider.uid);
+      if (duringLaunch && !cleanup) {
+        log('客户端未协商取消清理，跳过自动重排', LOG_TYPES.RIDE, { rideId, uid: rider.uid, accountId: rider.accountId });
+      }
+      target.emit('message', { type: 'ride-cancel', rideId, reason,
+        ...(cleanup ? this.beginLaunchRecovery(ride, rider) : {}) });
     }
     this.activeRides.delete(rideId);
-    if (ride.status !== 'waiting_for_launch') this.restoreRiders(ride, true);
+    if (!duringLaunch) this.restoreRiders(ride, true);
     
     ride.riders.forEach(rider => {
       const pending = this.pendingOnlineRequests.get(rider.uid);
-      if (pending) {
-        log(`处理用户 ${rider.uid} 的缓存上线请求`, LOG_TYPES.INFO, { uid: rider.uid });
-        handleUserOnline(pending.data, pending.socket);
-        this.pendingOnlineRequests.delete(rider.uid);
+      if (!pending) return;
+      this.pendingOnlineRequests.delete(rider.uid);
+      if (duringLaunch) {
+        log('启动取消，仅按原房间重排，丢弃发车中暂存的上线请求', LOG_TYPES.ONLINE, { rideId, uid: rider.uid });
+        return;
       }
+      if (getConnectionBySocketId(pending.socket.id)?.accountId !== pending.accountId) return;
+      for (const data of pending.byRoom.values()) handleUserOnline(data, pending.socket);
     });
     
     ride.status = this.STATUS.CANCELLED;
     
     updateRideRecordStatus(rideId, 'cancelled');
+    sendRoomsStatusToAll();
     
-    log(`发车 ${rideId} 已取消: ${reason}`, LOG_TYPES.RIDE, { rideId: rideId, reason: reason });
+    const unready = ride.riders.flatMap((seat, i) => ride.readyStatus.get(seat.uid) ? [] : [i + 1]);
+    const launched = ride.riders.flatMap((seat, i) => ride.startedSeats.has(seat.uid) ? [i + 1] : []);
+    log(`发车 ${rideId} 已取消: ${reason}，未计分，未就绪席位=${unready.join('/') || '无'}，已确认或免回执席位=${launched.join('/') || '无'}`,
+      LOG_TYPES.RIDE, { rideId, room: ride.roomName });
     
-    scheduleRideCheck(ride.roomName);
+    this.scheduleAfterRide(ride);
   },
 
   isUserInAnyRide(uid) {
@@ -687,12 +839,11 @@ const RideManager = {
   },
 
   cacheOnlineRequest(uid, data, socket) {
-    this.pendingOnlineRequests.set(uid, {
-      data: { ...data },
-      socket,
-      timestamp: Date.now()
-    });
-    log(`用户 ${uid} 正在发车中，缓存上线请求`, LOG_TYPES.INFO, { uid: uid });
+    const pending = this.pendingOnlineRequests.get(uid) ||
+      { socket, accountId: getConnectionBySocketId(socket.id).accountId, byRoom: new Map() };
+    pending.byRoom.set(data.room, { ...data });
+    this.pendingOnlineRequests.set(uid, pending);
+    log('发车中暂存上线请求', LOG_TYPES.ONLINE, { uid, room: data.room, accountId: pending.accountId });
   },
 
   getRoomActiveRide(roomName) {
@@ -706,8 +857,8 @@ const RideManager = {
 
   cleanExpiredCooldowns() {
     const now = Date.now();
-    for (const [uid, expiry] of this.recentCompletedRides.entries()) {
-      if (now >= expiry) {
+    for (const [uid, cooldown] of this.recentCompletedRides.entries()) {
+      if (now >= cooldown.expires) {
         this.recentCompletedRides.delete(uid);
       }
     }
@@ -760,6 +911,7 @@ function loadRideRecords() {
       for (const file of files) {
         const day = readRideDay(path.join(rideRecordsDir, file));
         for (const ride of day) {
+          indexRidePoints(ride);
           if (ride.status !== 'crashed' && ride.pendingCrashReports?.length) restoreCrashWindow(ride);
         }
         if (rideRecords.length >= 1000) continue;
@@ -1071,6 +1223,7 @@ function getAllConnections() {
         accountId,
         username: userConn.userInfo.username,
         isAdmin: false,
+        isMobile: Boolean(conn.isMobile),
         roomName: conn.roomName || '',
         uid: conn.uid || '',
         username_current: conn.username || '',
@@ -1176,10 +1329,6 @@ function handleError(error, context = '') {
     log(`错误堆栈: ${error.stack}`, LOG_TYPES.ERROR);
   }
 
-  if (errorInfo.details) {
-    log(`错误详情: ${JSON.stringify(errorInfo.details)}`, LOG_TYPES.ERROR);
-  }
-
   return errorInfo;
 }
 
@@ -1213,54 +1362,61 @@ function getBeijingTime(date = new Date()) {
  * log('操作失败', LOG_TYPES.ERROR, { error: '权限不足' });
  */
 function log(message, eventType = LOG_TYPES.INFO, context = {}) {
-  const date = getBeijingTime();
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  const dateStr = `${year}-${month}-${day}`; // YYYY-MM-DD
-  const timeStr = date.toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai' });
-
-  // 构建上下文信息（限制长度，最多3个字段）
-  let contextStr = '';
-  if (Object.keys(context).length > 0) {
-    const contextParts = [];
-    // 按照重要性排序添加上下文信息
-    if (context.rideId) contextParts.push(`ride=${context.rideId}`);
-    if (context.room) contextParts.push(`room=${context.room}`);
-    if (context.uid) contextParts.push(`uid=${context.uid}`);
-    if (contextParts.length < 3 && context.username) contextParts.push(`user=${context.username}`);
-    if (contextParts.length < 3 && context.accountId) contextParts.push(`account=${context.accountId}`);
-    if (contextParts.length < 3 && context.socketId) contextParts.push(`socket=${context.socketId}`);
-
-    // 限制上下文信息长度
-    const limitedParts = contextParts.slice(0, 3);
-    if (limitedParts.length > 0) {
-      contextStr = ` [${limitedParts.join(', ')}]`;
-    }
+  if (eventType === LOG_TYPES.DEBUG && process.env?.MOJANG_DEBUG !== '1') return;
+  // 同一瞬间只做一次 UTC+8 换算，避免非东八区主机上时间和文件日期不一致。
+  const stamp = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString();
+  const dateStr = stamp.slice(0, 10);
+  const timeStr = stamp.slice(11, 19);
+  const parts = [];
+  for (const [label, value] of [
+    ['ride', context.rideId], ['room', context.room], ['uid', context.uid],
+    ['account', context.accountId], ['socket', context.socketId]
+  ]) {
+    if (value != null && value !== '') parts.push(`${label}=${String(value).slice(0, 180)}`);
   }
+  const suffix = parts.length ? ` [${parts.join(', ')}]` : '';
+  const line = `[${timeStr}] [${eventType.toUpperCase()}] ${String(message).slice(0, 2000)}${suffix}`
+    .replace(/[\x00-\x1f\x7f\u2028\u2029]+/g, ' ');
+  console.log(line);
+  enqueueLogWrite(path.join(logDir, dateStr + '.log'), line + '\n');
 
-  const logMessage = `[${timeStr}] [${eventType.toUpperCase()}] ${message}${contextStr}`;
-
-  // 输出到控制台
-  console.log(logMessage);
-
-  // 写入日志文件
-  const logFilePath = path.join(logDir, `${dateStr}.log`);
-  fs.appendFile(logFilePath, logMessage + '\n', (err) => {
-    if (err) {
-      console.error('写入日志文件失败:', err);
-    }
-  });
-
-  // 每100次调用清理一次旧日志文件（避免频繁清理）
-  if (logCallCount % 100 === 0) {
-    cleanupOldRecords(logDir, 42, '.log');
+  // 清理本身也会产生日志，不能从清理失败日志再次触发清理。
+  if (!cleaningLogs && logCallCount++ % 100 === 0) {
+    cleaningLogs = true;
+    try { cleanupOldRecords(logDir, 42, '.log'); }
+    finally { cleaningLogs = false; }
   }
-  logCallCount++;
 }
 
-// 日志调用计数器（用于控制清理频率）
 let logCallCount = 0;
+let cleaningLogs = false;
+const queuedLogs = [];
+let writingLogs = false;
+let onLogsDrained = null;
+
+// 多个并发 appendFile 不保证积分流水的先后顺序。按日期合并等待中的日志，串行落盘。
+function enqueueLogWrite(file, line) {
+  const tail = queuedLogs.at(-1);
+  if (tail?.file === file) tail.body += line;
+  else queuedLogs.push({ file, body: line });
+  if (writingLogs) return;
+  writingLogs = true;
+  function writeNext() {
+    const batch = queuedLogs.shift();
+    if (!batch) {
+      writingLogs = false;
+      const drained = onLogsDrained;
+      onLogsDrained = null;
+      if (drained) drained();
+      return;
+    }
+    fs.appendFile(batch.file, batch.body, error => {
+      if (error) console.error('写入日志文件失败:', error.message);
+      writeNext();
+    });
+  }
+  writeNext();
+}
 
 /**
  * 生成登录挑战密钥
@@ -1344,7 +1500,7 @@ function resetDataChangeTimer() {
   dataChangeTimer = setTimeout(async () => {
     try {
       await saveAllData();
-      log('自动保存数据完成', LOG_TYPES.CLEANUP);
+      log('自动保存数据完成', LOG_TYPES.DEBUG);
     } catch (error) {
       handleError(error, 'resetDataChangeTimer');
     }
@@ -1494,7 +1650,7 @@ function cleanupData() {
       }
     }
 
-    log('清理数据完成', LOG_TYPES.CLEANUP);
+    log('清理数据完成', LOG_TYPES.DEBUG);
   } catch (error) {
     handleError(error, 'cleanupData');
   }
@@ -1561,12 +1717,6 @@ async function initData() {
 
     await saveData(ROOMS_FILE, rooms);
 
-    // 确保 asar 目录存在
-    if (!fs.existsSync(ASAR_DIR)) {
-      fs.mkdirSync(ASAR_DIR, { recursive: true });
-      log(`创建 asar 目录: ${ASAR_DIR}`, LOG_TYPES.INFO);
-    }
-
     log(`初始化数据完成，加载了 ${rooms.length} 个房间，${Object.keys(userAccounts).length} 个用户账户`, LOG_TYPES.INFO);
   } catch (error) {
     handleError(error, 'initData');
@@ -1592,15 +1742,7 @@ async function initData() {
  */
 function handleUserLogin(data, socket) {
   try {
-    // 登录请求可能包含认证材料，只记录必要的元数据，不记录密码、哈希或密钥。
-    log(`收到登录请求: ${JSON.stringify({
-      accountId: data.accountId,
-      hasPassword: typeof data.password === 'string' && data.password.length > 0,
-      hasKey: typeof data.key === 'string' && data.key.length > 0,
-      isAdminLogin: data.isAdminLogin === true,
-      version: data.version || undefined
-    })}`, LOG_TYPES.INFO);
-    const { accountId, password, key, isAdminLogin, version, codeHash } = data;
+    const { accountId, password, key, isAdminLogin, version } = data;
 
     // 验证输入参数
     if (!accountId) {
@@ -1635,6 +1777,7 @@ function handleUserLogin(data, socket) {
         accountId: accountId,
         key: randomKey,
         isAdminLogin: isAdminLogin,
+        isMobile: data.isMobile === true,
         connectionName: data.connectionName, // 存储连接名称
         version: version || '未知', // 存储版本号
         timestamp: Date.now(),
@@ -1645,7 +1788,7 @@ function handleUserLogin(data, socket) {
         type: 'login-key',
         key: randomKey
       });
-      log(`已向用户 ${accountId} 发送登录挑战，版本号: ${version || '未知'}`, LOG_TYPES.LOGIN, { accountId: accountId, version: version });
+      log(`已向用户 ${accountId} 发送登录挑战，版本号: ${version || '未知'}`, LOG_TYPES.DEBUG, { accountId: accountId, version: version });
     } else {
       // 第二次登录请求，验证哈希密码
       const loginInfo = loginKeys.get(socket.id);
@@ -1717,7 +1860,6 @@ function handleUserLogin(data, socket) {
               socketId: socket.id,
               roomName: ''
             });
-            log(`管理员认证成功: socketId=${socket.id}, accountId=${accountId}`, LOG_TYPES.ADMIN);
 
             if (socket.authTimeout) {
               timerManager.clearTimeout(socket.authTimeout);
@@ -1743,7 +1885,7 @@ function handleUserLogin(data, socket) {
               connectionId: connectionId
             });
             loginKeys.delete(socket.id);
-            log(`管理员 ${accountId} 登录成功，连接ID: ${connectionId}`, LOG_TYPES.ADMIN, { accountId: accountId, connectionId: connectionId });
+            log(`管理员登录成功，连接：${connectionId}`, LOG_TYPES.ADMIN, { accountId, socketId: socket.id });
           } else {
             recordLoginFailure(socket, loginInfo);
             socket.emit('message', {
@@ -1767,51 +1909,6 @@ function handleUserLogin(data, socket) {
           // 常规密码验证（与之前相同）
           const storedHash = crypto.createHash('sha256').update(account.password + loginInfo.key).digest('hex');
           if (compareLoginHash(storedHash, password)) {
-            // 密码匹配后，检查客户端代码完整性（仅记录，不阻止登录）
-            if (data.isMobile) {
-              // 移动端不进行代码完整性校验
-            } else if (!codeHash || !loginInfo.version) {
-              const missingFields = [];
-              if (!codeHash) missingFields.push('codeHash');
-              if (!loginInfo.version) missingFields.push('version');
-              log(`客户端代码完整性校验失败: 用户 ${accountId} 的登录请求缺少字段 ${missingFields.join('、')}`, LOG_TYPES.CODEHASH, {
-                accountId: accountId,
-                missingFields: missingFields.join(',')
-              });
-            } else {
-              const sourcePath = path.join(ASAR_DIR, loginInfo.version, 'source.txt');
-              if (fs.existsSync(sourcePath)) {
-                try {
-                  const crypto = require('crypto');
-                  const sourceContent = fs.readFileSync(sourcePath, 'utf8');
-                  // 与客户端一致：SHA256(源码文本 + key)
-                  const expectedCodeHash = crypto.createHash('sha256').update(Buffer.concat([
-                    Buffer.from(sourceContent, 'utf8'),
-                    Buffer.from(loginInfo.key || '')
-                  ])).digest('hex');
-                  if (codeHash !== expectedCodeHash) {
-                    log(`检测到客户端篡改: 用户 ${accountId}（版本 ${loginInfo.version}）的代码哈希不匹配`, LOG_TYPES.CODEHASH, {
-                      accountId: accountId,
-                      version: loginInfo.version,
-                      expected: expectedCodeHash,
-                      received: codeHash
-                    });
-                  } else {
-                    log(`客户端代码完整性校验通过: 用户 ${accountId}（版本 ${loginInfo.version}）`, LOG_TYPES.CODEHASH, {
-                      accountId: accountId,
-                      version: loginInfo.version
-                    });
-                  }
-                } catch (e) {
-                  log(`读取 source.txt 文件失败: ${e.message}`, LOG_TYPES.ERROR);
-                }
-              } else {
-                log(`客户端代码完整性校验失败: 用户 ${accountId}（版本 ${loginInfo.version}）的服务端未上传对应版本 app.asar`, LOG_TYPES.CODEHASH, {
-                  accountId: accountId,
-                  version: loginInfo.version
-                });
-              }
-            }
             // 更新用户连接管理
             if (!userConnections.has(accountId)) {
               userConnections.set(accountId, {
@@ -1869,9 +1966,13 @@ function handleUserLogin(data, socket) {
               username: account.username,
               uid: '',
               connectionId: connectionId,
-              isMobile: data.isMobile || false
+              isMobile: loginInfo.isMobile
             });
-            log(`用户认证成功: socketId=${socket.id}, accountId=${accountId}`, LOG_TYPES.LOGIN, { accountId: accountId });
+
+            // 重连只同步本机剩余保护，不转移原连接的取消车重排资格。
+            if (!loginInfo.isMobile && Number.isFinite(data.rideProtectionMs) && data.rideProtectionMs > 0) {
+              RideManager.protectSocket(socket.id, Math.min(data.rideProtectionMs, RIDE_PROTECTION_MS));
+            }
 
             // 初始化账户连接信息
 
@@ -1884,7 +1985,8 @@ function handleUserLogin(data, socket) {
               connectionId: connectionId
             });
             loginKeys.delete(socket.id);
-            log(`用户 ${accountId} 登录成功，连接ID: ${connectionId}`, LOG_TYPES.LOGIN, { accountId: accountId, connectionId: connectionId });
+            log(`${loginInfo.isMobile ? '移动端' : '桌面端'}登录成功，连接：${connectionId}，版本：${loginInfo.version || '未知'}`,
+              LOG_TYPES.LOGIN, { accountId, socketId: socket.id });
           } else {
             recordLoginFailure(socket, loginInfo);
             socket.emit('message', {
@@ -1950,12 +2052,37 @@ function collectUserOnlineItems(accountId, currentSocketId = null) {
         uid: item.uid,
         room: roomName,
         notHost: item.notHost,
+        memberOnly: item.memberOnly ?? Boolean(item.notHost),
+        connectionId: getConnectionByAccountIdAndSocketId(accountId, item.socketId)?.connectionId,
         isCurrentSocket: item.socketId === currentSocketId
       });
     });
   });
 
   return onlineItems;
+}
+
+// 待重排不属于已上线列表。仅向同账号手机提供可撤销的席位，不参与重连恢复。
+function mobileRequeueItems(accountId) {
+  const pending = [];
+  for (const { seat, record, removedUsersCache } of RideManager.launchRecoveries.values()) {
+    if (seat.accountId !== accountId) continue;
+    const connectionId = getConnectionByAccountIdAndSocketId(accountId, seat.socketId)?.connectionId;
+    if (!connectionId) continue;
+    for (const item of removedUsersCache) {
+      pending.push({ accountId, connectionId, uid: seat.uid, username: seat.username,
+        room: item.originalRoom, cancelledRideId: record.rideId });
+    }
+  }
+  return pending;
+}
+
+function notifyRequeueMobiles(accountId) {
+  for (const connection of userConnections.get(accountId)?.connections || []) {
+    if (!connection.isMobile) continue;
+    const target = io.sockets.sockets.get(connection.socketId);
+    if (target) handleGetRoomsStatus(target);
+  }
 }
 
 /**
@@ -2089,6 +2216,7 @@ async function handleRegisterUser(data, socket) {
       username,
       password: '123456', // 默认密码
       isFrozen: false,
+      registeredAt: Date.now(),
       safe: false, // 新增：信任状态，默认为false
       rooms: ['大澡堂'], // 默认只有大澡堂权限
       lastRide: null // 从未发车
@@ -2244,6 +2372,7 @@ async function handleToggleFreezeUser(data, socket) {
     } else {
       unfreezeAccount(account);
     }
+    sendAccountState(accountId);
     log(`${isFrozen ? '冻结' : '解冻'} 用户 ${accountId}`, LOG_TYPES.ADMIN, { accountId, action: isFrozen ? '冻结' : '解冻' });
   }
   socket.emit('message', { type: 'freeze-user-success', accountId, isFrozen });
@@ -2269,7 +2398,10 @@ function handleUnfreezeAllUsers(socket) {
       emitSocketError(socket, '批量解冻失败，请稍后重试', 'unfreeze-all-users');
       return;
     }
-    for (const [, account] of frozenAccounts) unfreezeAccount(account);
+    for (const [accountId, account] of frozenAccounts) {
+      unfreezeAccount(account);
+      sendAccountState(accountId);
+    }
   }
   socket.emit('message', { type: 'unfreeze-all-users-success', count: frozenAccounts.length });
   log(`管理员批量解冻 ${frozenAccounts.length} 个用户`, LOG_TYPES.ADMIN);
@@ -2277,8 +2409,9 @@ function handleUnfreezeAllUsers(socket) {
 
 // 冻结后下线该账户在各房间的所有 UID。
 function offlineFrozenAccount(accountId) {
+  RideManager.stopLaunchRecoveries(seat => seat.accountId === accountId, '账户已冻结');
   for (const [uid, pending] of RideManager.pendingOnlineRequests) {
-    if ((getConnectionBySocketId(pending.socket?.id)?.accountId || pending.data.operatorAccountId) === accountId) {
+    if (pending.accountId === accountId) {
       RideManager.pendingOnlineRequests.delete(uid);
     }
   }
@@ -2371,16 +2504,27 @@ async function handleDeleteUser(data, socket) {
 
   if (userAccounts[accountId]) {
     flushAccountRideWrites(userAccounts[accountId]);
+    // 先持久化删除，再取消未结算的车次，避免有席位继续使用已删除的账户。
+    const remaining = { ...userAccounts };
+    delete remaining[accountId];
+    saveDataSync(USER_ACCOUNTS_FILE, remaining);
+    delete userAccounts[accountId];
+    RideManager.stopLaunchRecoveries(seat => seat.accountId === accountId, '账户已删除');
+    for (const [rideId, ride] of RideManager.activeRides) {
+      if (ride.riders.some(seat => seat.accountId === accountId)) {
+        RideManager.handleRideCancel(rideId, '参车账户已删除');
+      }
+    }
     // 从所有房间中移除该用户
     roomUsers.forEach((room, roomName) => {
       // roomName 未被使用，保留以提高代码可读性
       room.users = room.users.filter(item => item.accountId !== accountId);
     });
 
-    // 从userAccounts中删除用户
-    delete userAccounts[accountId];
-
-    await saveData(USER_ACCOUNTS_FILE, userAccounts);
+    for (const conn of [...(userConnections.get(accountId)?.connections || [])]) {
+      io.sockets.sockets.get(conn.socketId)?.disconnect(true);
+    }
+    sendRoomsStatusToAll();
     resetDataChangeTimer();
     socket.emit('message', {
       type: 'delete-user-success',
@@ -2476,9 +2620,15 @@ function handleGetCurrentUserInfo(data, socket) {
   }
 }
 
+// 同一份拒绝原因回给桌面端和发起操作的移动端。
+function rejectQueueAction(socket, message) {
+  emitSocketError(socket, message);
+  return { success: false, executed: false, message };
+}
+
 // 处理用户下线（从房间中删除对应项）
 function handleUserOffline(data, socket) {
-  const uid = data.uid;
+  const uid = typeof data.uid === 'number' ? String(data.uid) : data.uid;
   const roomName = data.room;
   const providedAccountId = data.operatorAccountId;
   const reason = data.reason || '未知原因';
@@ -2495,23 +2645,11 @@ function handleUserOffline(data, socket) {
       missingParams: missingParams 
     });
     
-    if (socket) {
-      socket.emit('message', {
-        type: 'error',
-        message: `缺少必要参数: ${missingParams.join(', ')}`
-      });
-    }
-    return;
+    return rejectQueueAction(socket, `缺少必要参数: ${missingParams.join(', ')}`);
   }
 
   // 判断是否是服务端自动操作
   const isServerOperation = !socket;
-
-  if (isServerOperation) {
-    log(`服务端自动操作: 用户 ${uid} 从房间 ${roomName} 下线，原因: ${reason}`, LOG_TYPES.ONLINE, { uid: uid, room: roomName, reason: reason });
-  } else {
-    log(`用户操作: 用户 ${uid} 从房间 ${roomName} 下线，原因: ${reason}`, LOG_TYPES.ONLINE, { uid: uid, room: roomName, reason: reason });
-  }
 
   // 获取当前操作用户的accountId
   const connection = socket && getConnectionBySocketId(socket.id);
@@ -2519,7 +2657,22 @@ function handleUserOffline(data, socket) {
 
   if (!operatorAccountId) {
     log(`操作者未认证`, LOG_TYPES.ONLINE, { reason: '操作者未认证' });
-    return;
+    return rejectQueueAction(socket, '操作者未认证');
+  }
+
+  // 取消重排只影响原车指定房间，迟到的按钮事件不能撤销后续车次。
+  const recovery = RideManager.launchRecoveries.get(uid);
+  if (data.cancelledRideId !== undefined && (!recovery || data.cancelledRideId !== recovery.record.rideId ||
+      recovery.seat.socketId !== socket?.id)) return rejectQueueAction(socket, '本车自动重排已结束');
+  if (recovery) {
+    if (socket && !connection.isAdmin && recovery.seat.accountId !== operatorAccountId) {
+      return rejectQueueAction(socket, '无权下线其他用户的UID');
+    }
+    if (!recovery.removedUsersCache.some(item => item.originalRoom === roomName)) {
+      return rejectQueueAction(socket, '本车没有此房间的自动重排');
+    }
+    RideManager.finishLaunchRecovery(recovery, '已取消自动上线', roomName);
+    return { success: true, executed: true, message: '已取消自动上线' };
   }
 
   // 入选的席位已从房间队列取出，封存前退车要沿活跃车次处理。
@@ -2527,61 +2680,33 @@ function handleUserOffline(data, socket) {
     const seat = ride.riders.find(rider => rider.uid === uid);
     if (!seat || ride.roomName !== roomName) continue;
     if (socket && !connection.isAdmin && seat.accountId !== operatorAccountId) {
-      return emitSocketError(socket, '无权下线其他用户的UID');
+      return rejectQueueAction(socket, '无权下线其他用户的UID');
     }
     if (ride.record.charged) {
-      if (socket) emitSocketError(socket, '车次已发车');
-      return;
+      return rejectQueueAction(socket, '车次已发车');
     }
     ride.readyStatus.delete(uid);
     RideManager.pendingOnlineRequests.delete(uid);
     if (seat.socketId && getConnectionBySocketId(seat.socketId)?.uid === uid) {
       setConnectionUserInfo(seat.socketId, { username: seat.username, uid: '', roomName: '' });
     }
+    log(`退出发车：${reason}`, LOG_TYPES.ONLINE, { uid, room: roomName, rideId, accountId: seat.accountId });
     RideManager.handleRideCancel(rideId, reason);
     if (socket) socket.emit('message', { type: 'user-offline-success', data: { room: roomName, uid } });
-    sendRoomsStatusToAll();
-    return;
+    return { success: true, executed: true, message: '已退出本次发车' };
   }
 
-  // 查找目标UID所在的房间和账户
-  let targetAccountId = null;
-  let targetRoomName = roomName;
-
-  // 首先在指定房间查找
-  if (roomUsers.has(roomName)) {
-    const room = roomUsers.get(roomName);
-    const userItem = room.users.find(item => item.uid === uid);
-    if (userItem) {
-      targetAccountId = userItem.accountId;
-    }
-  }
-
-  // 如果在指定房间没找到，遍历所有房间查找
-  if (!targetAccountId) {
-    for (const [rName, room] of roomUsers.entries()) {
-      const userItem = room.users.find(item => item.uid === uid);
-      if (userItem) {
-        targetAccountId = userItem.accountId;
-        targetRoomName = rName;
-        break;
-      }
-    }
-  }
+  // 同一 UID 可以在多个房间排队，迟到的下线只能作用于指定房间。
+  const targetRoomName = roomName;
+  const targetAccountId = roomUsers.get(roomName)?.users.find(item => item.uid === uid)?.accountId;
 
   if (!targetAccountId) {
     if (isServerOperation) {
-      log(`服务端自动下线失败: 用户 ${uid} 不在任何房间中`, LOG_TYPES.ONLINE, { uid: uid, reason: '用户不在任何房间中' });
+      log(`服务端自动下线失败: 用户 ${uid} 不在房间 ${roomName} 中`, LOG_TYPES.ONLINE, { uid: uid, reason: '用户不在指定房间中' });
     } else {
-      log(`用户 ${uid} 不在任何房间中`, LOG_TYPES.ONLINE, { uid: uid, reason: '用户不在任何房间中' });
+      log(`用户 ${uid} 不在房间 ${roomName} 中`, LOG_TYPES.ONLINE, { uid: uid, reason: '用户不在指定房间中' });
     }
-    if (socket) {
-      socket.emit('message', {
-        type: 'error',
-        message: '该用户已不在线'
-      });
-    }
-    return;
+    return rejectQueueAction(socket, '该用户不在指定房间中');
   }
 
   // 检查权限：只能下线同一账户的UID，但管理员可以下线任何用户
@@ -2597,52 +2722,13 @@ function handleUserOffline(data, socket) {
   // 当socket为null时，跳过权限检查（系统自动执行的操作）
   if (socket && !isAdmin && targetAccountId !== operatorAccountId) {
     log(`用户 ${operatorAccountId} 无权下线 ${targetAccountId} 的UID ${uid}`, LOG_TYPES.ONLINE, { operatorAccountId: operatorAccountId, targetAccountId: targetAccountId, uid: uid, reason: '权限不足' });
-    if (socket) {
-      socket.emit('message', {
-        type: 'error',
-        message: '无权下线其他用户的UID'
-      });
-    }
-    return;
-  }
-
-  // 获取房间
-  if (!roomUsers.has(targetRoomName)) {
-    if (isServerOperation) {
-      log(`服务端自动下线失败: 房间 ${targetRoomName} 不存在`, LOG_TYPES.ONLINE, { room: targetRoomName, reason: '房间不存在' });
-    } else {
-      log(`房间 ${targetRoomName} 不存在`, LOG_TYPES.ONLINE, { room: targetRoomName, reason: '房间不存在' });
-    }
-    if (socket) {
-      socket.emit('message', {
-        type: 'error',
-        message: '房间不存在'
-      });
-    }
-    return;
+    return rejectQueueAction(socket, '无权下线其他用户的UID');
   }
 
   const room = roomUsers.get(targetRoomName);
-
-  // 从房间中移除用户
-  const initialCount = room.users.length;
   const removedUser = room.users.find(item => item.uid === uid);
   room.users = room.users.filter(item => item.uid !== uid);
-
-  if (room.users.length === initialCount) {
-    if (isServerOperation) {
-      log(`服务端自动下线失败: 用户 ${uid} 不在房间 ${targetRoomName} 中`, LOG_TYPES.ONLINE, { uid: uid, room: targetRoomName, reason: '用户不在房间中' });
-    } else {
-      log(`用户 ${uid} 不在房间 ${targetRoomName} 中`, LOG_TYPES.ONLINE, { uid: uid, room: targetRoomName, reason: '用户不在房间中' });
-    }
-    if (socket) {
-      socket.emit('message', {
-        type: 'error',
-        message: '该用户已不在房间中'
-      });
-    }
-    return;
-  }
+  log(`已下线：${reason}`, LOG_TYPES.ONLINE, { uid, room: roomName, accountId: targetAccountId, socketId: removedUser.socketId });
 
   // 清除连接的userInfo（如果该用户是该socket唯一上线的用户）
   if (removedUser && removedUser.socketId) {
@@ -2696,11 +2782,14 @@ function handleUserOffline(data, socket) {
   sendRoomsStatusToAll();
 
   resetDataChangeTimer();
+  return { success: true, executed: true, message: '下线成功' };
 }
 
 // 处理用户上线（添加到房间）
 function handleUserOnline(data, socket) {
-  const { username, uid, room: roomName, operatorAccountId, notHost } = data;
+  const { username, room: roomName, operatorAccountId, notHost } = data;
+  const uid = typeof data.uid === 'number' ? String(data.uid) : data.uid;
+  const memberOnly = typeof data.memberOnly === 'boolean' ? data.memberOnly : Boolean(notHost);
 
   // 验证必要参数
   if (!username || !uid || !roomName) {
@@ -2716,13 +2805,7 @@ function handleUserOnline(data, socket) {
       missingParams: missingParams 
     });
     
-    if (socket) {
-      socket.emit('message', {
-        type: 'error',
-        message: `缺少必要参数: ${missingParams.join(', ')}`
-      });
-    }
-    return;
+    return rejectQueueAction(socket, `缺少必要参数: ${missingParams.join(', ')}`);
   }
 
   // 获取socket数据
@@ -2737,28 +2820,14 @@ function handleUserOnline(data, socket) {
   // 检查用户是否被冻结
   if (effectiveAccountId && userAccounts[effectiveAccountId] && userAccounts[effectiveAccountId].isFrozen) {
     log(`用户 ${username} 上线失败: 账号已被冻结`, LOG_TYPES.ERROR, { username: username, uid: uid, accountId: effectiveAccountId });
-    if (socket) {
-      socket.emit('message', {
-        type: 'error',
-        message: '账号已被冻结'
-      });
-    }
-    return;
+    return rejectQueueAction(socket, '账号已被冻结');
   }
 
   // 如果无法确定账户ID，拒绝上线
-  if (!effectiveAccountId) {
+  if (!effectiveAccountId || !userAccounts[effectiveAccountId]) {
     log(`用户 ${username} 上线失败: 无法确定账户ID`, LOG_TYPES.ERROR, { username: username, uid: uid });
-    if (socket) {
-      socket.emit('message', {
-        type: 'error',
-        message: '无法确定账户信息'
-      });
-    }
-    return;
+    return rejectQueueAction(socket, '无法确定账户信息');
   }
-
-  log(`用户 ${username} (${uid}) 加入房间 ${roomName}`, LOG_TYPES.ONLINE, { username: username, uid: uid, room: roomName });
 
   // 检查用户权限：只能为同一账户的UID上线，但管理员可以为任何用户上线
   let isAdmin = false;
@@ -2775,13 +2844,7 @@ function handleUserOnline(data, socket) {
   // 当socket为null时，跳过权限检查（系统自动执行的操作）
   if (socket && !isAdmin && (!socketData || socketData.accountId !== effectiveOperatorAccountId)) {
     log(`用户 ${socketData ? socketData.accountId : '未知'} 无权为 ${effectiveOperatorAccountId} 的UID ${uid} 上线`, LOG_TYPES.ERROR, { operatorAccountId: effectiveOperatorAccountId, targetAccountId: socketData ? socketData.accountId : '未知', uid: uid, reason: '权限不足' });
-    if (socket) {
-      socket.emit('message', {
-        type: 'error',
-        message: '无权为其他用户的UID上线'
-      });
-    }
-    return;
+    return rejectQueueAction(socket, '无权为其他用户的UID上线');
   }
 
   // 检查用户是否有房间权限
@@ -2789,13 +2852,7 @@ function handleUserOnline(data, socket) {
     const userAccount = userAccounts[socketData.accountId];
     if (userAccount && userAccount.rooms && !userAccount.rooms.includes(roomName)) {
       log(`用户 ${socketData.accountId} 无权进入房间 ${roomName}`, LOG_TYPES.ERROR, { accountId: socketData.accountId, room: roomName, reason: '房间权限不足' });
-      if (socket) {
-        socket.emit('message', {
-          type: 'error',
-          message: '无权进入该房间'
-        });
-      }
-      return;
+      return rejectQueueAction(socket, '无权进入该房间');
     }
   }
 
@@ -2805,13 +2862,7 @@ function handleUserOnline(data, socket) {
     // 检查用户是否有创建房间的权限（只有管理员可以创建新房间）
     if (socket && !isAdmin) {
       log(`用户 ${socketData ? socketData.accountId : '未知'} 无权创建新房间 ${roomName}`, LOG_TYPES.ONLINE, { accountId: socketData ? socketData.accountId : '未知', room: roomName, reason: '无创建房间权限' });
-      if (socket) {
-        socket.emit('message', {
-          type: 'error',
-          message: '无权创建新房间'
-        });
-      }
-      return;
+      return rejectQueueAction(socket, '无权创建新房间');
     }
     log(`房间 ${roomName} 不存在，创建新房间`, LOG_TYPES.INFO, { room: roomName, reason: '房间不存在' });
     getOrCreateRoom(roomName);
@@ -2824,68 +2875,74 @@ function handleUserOnline(data, socket) {
 
   const room = roomUsers.get(roomName);
 
+  if (RideManager.launchRecoveries.has(uid)) {
+    log('上线被拒绝：取消车正在清理或等待原联机保护结束', LOG_TYPES.ONLINE, { uid, room: roomName, accountId: effectiveAccountId });
+    return rejectQueueAction(socket, '取消车正在清理或等待联机保护结束，请稍后再试');
+  }
+
   // 检查用户是否正在发车中
   const isInRide = RideManager.isUserInAnyRide(uid);
   
   if (isInRide) {
-    // 用户正在发车中，缓存上线请求
+    const participating = [...RideManager.activeRides.values()].some(ride =>
+      ride.riders.some(seat => seat.uid === uid && seat.socketId === socket?.id));
+    if (!participating) {
+      log('上线被拒绝：该 UID 正在其他连接发车', LOG_TYPES.ONLINE, { uid, room: roomName, accountId: effectiveAccountId });
+      return rejectQueueAction(socket, '该用户正在其他连接发车');
+    }
     RideManager.cacheOnlineRequest(uid, data, socket);
-    
-    if (socket) {
-      socket.emit('message', {
-        type: 'info',
-        message: '用户正在发车中，将在发车结束后处理上线请求'
-      });
-    }
-    return;
+    const message = '正在发车，上线请求已暂存，若发车成功将丢弃';
+    socket.emit('message', { type: 'info', message });
+    return { success: true, executed: false, message };
   }
-  
+
   // 检查用户是否在发车冷却期内（5分钟内不能再次上线）
-  const cooldownExpiry = RideManager.recentCompletedRides.get(uid);
-  if (cooldownExpiry && Date.now() < cooldownExpiry) {
-    const remainingSeconds = Math.ceil((cooldownExpiry - Date.now()) / 1000);
-    log(`用户 ${uid} 在发车冷却期内，剩余 ${remainingSeconds} 秒`, LOG_TYPES.INFO, { uid: uid, remaining: remainingSeconds });
-    if (socket) {
-      socket.emit('message', {
-        type: 'error',
-        message: `发车后冷却中，请 ${remainingSeconds} 秒后再试`
-      });
+  const cooldown = RideManager.recentCompletedRides.get(uid);
+  const remaining = cooldown?.expires - Date.now();
+  if (remaining > 0) {
+    const remainingSeconds = Math.ceil(remaining / 1000);
+    const context = { uid, room: roomName, accountId: effectiveAccountId, rideId: cooldown.rideId };
+    if (socketData && !socketData.isAdmin && !socketData.connection.isMobile &&
+        data.rideIdentifier === cooldown.rideId && cooldown.accountId === socketData.accountId && !data.cooldownRetry) {
+      const message = `自动上线将在发车冷却结束后重试，剩余 ${remainingSeconds} 秒`;
+      log(message, LOG_TYPES.ONLINE, context);
+      socket.emit('message', { type: 'online-cooldown', accountId: effectiveAccountId, retryAfterMs: remaining,
+        autoOnlineRequestId: Number.isSafeInteger(data.autoOnlineRequestId) ? data.autoOnlineRequestId : undefined,
+        data: { username, uid, room: roomName, notHost: Boolean(notHost), memberOnly, rideIdentifier: cooldown.rideId } });
+      return { success: true, executed: false, message };
     }
-    return;
-  } else if (cooldownExpiry) {
-    // 已过期，清理记录
-    RideManager.recentCompletedRides.delete(uid);
+    log(`上线被拒绝：发车冷却中，剩余 ${remainingSeconds} 秒`, LOG_TYPES.ONLINE, context);
+    return rejectQueueAction(socket, `发车后冷却中，请 ${remainingSeconds} 秒后再试`);
   }
-  
-  // 检查用户是否已经在房间中
-  if (room.users.some(user => user.uid === uid)) {
-    log(`用户 ${uid} 已经在房间 ${roomName} 中`, LOG_TYPES.ERROR, { uid: uid, room: roomName, reason: '用户已在房间中' });
-    if (socket) {
-      socket.emit('message', {
-        type: 'error',
-        message: '该用户已在房间中'
-      });
-    }
-    return;
-  }
+  if (cooldown) RideManager.recentCompletedRides.delete(uid);
 
-  // 检查用户是否在其他房间中（notHost用户允许在多个房间上线）
-  if (!notHost) {
-    for (const [rName, r] of roomUsers.entries()) {
-      if (rName !== roomName && r.users.some(user => user.uid === uid)) {
-        log(`用户 ${uid} 已经在房间 ${rName} 中，不能同时在多个房间上线`, LOG_TYPES.ONLINE, { uid: uid, currentRoom: rName, targetRoom: roomName, reason: '用户已在其他房间' });
-        if (socket) {
-          socket.emit('message', {
-            type: 'error',
-            message: `该用户已在房间 ${rName} 中`
-          });
-        }
-        return;
-      }
+  // 同一连接重发相同请求时只补回执，保留排队时间，不重复通知或重置撮合计时器。
+  const existing = room.users.find(user => user.uid === uid);
+  if (existing) {
+    if (socket && existing.socketId === socket.id && existing.accountId === effectiveOperatorAccountId &&
+        existing.username === username && existing.notHost === Boolean(notHost) &&
+        (existing.memberOnly ?? existing.notHost) === memberOnly) {
+      log('重复上线，保留原排队位置', LOG_TYPES.ONLINE, { uid, room: roomName, accountId: effectiveOperatorAccountId, socketId: socket.id });
+      socket.emit('message', { type: 'user-online-success', data: { room: roomName, uid, username } });
+      return { success: true, executed: true, message: '该连接已在此房间排队' };
     }
+    log(`上线冲突：用户 ${uid} 已在房间 ${roomName} 中`, LOG_TYPES.ONLINE, { uid: uid, room: roomName, reason: '用户已在房间中' });
+    return rejectQueueAction(socket, '该用户已在房间中');
   }
 
-
+  // 同一桌面的仅队员请求可以跨房排队，其他连接不能接管已在排队的 UID。
+  for (const [rName, r] of roomUsers) {
+    const other = r.users.find(user => user.uid === uid);
+    if (!other) continue;
+    if (!socket || other.socketId !== socket.id || other.accountId !== effectiveOperatorAccountId) {
+      log('上线被拒绝：该 UID 已在其他连接排队', LOG_TYPES.ONLINE, { uid, room: roomName, accountId: effectiveOperatorAccountId });
+      return rejectQueueAction(socket, '该用户已在其他连接排队');
+    }
+    if (!notHost) {
+      log(`上线被拒绝：该 UID 已在房间 ${rName} 排队`, LOG_TYPES.ONLINE, { uid, room: roomName, accountId: effectiveOperatorAccountId });
+      return rejectQueueAction(socket, `该用户已在房间 ${rName} 中`);
+    }
+  }
 
   // 添加用户到房间
   room.users.push({
@@ -2895,8 +2952,8 @@ function handleUserOnline(data, socket) {
     socketId: socket ? socket.id : null,
     joinedAt: Date.now(),
     disconnected: false,
-    notHost: notHost || false,
-    memberOnly: typeof data.memberOnly === 'boolean' ? data.memberOnly : Boolean(notHost)
+    notHost: Boolean(notHost),
+    memberOnly
   });
 
   // 更新连接中的userInfo
@@ -2937,26 +2994,21 @@ function handleUserOnline(data, socket) {
     });
   }
 
-  log(`用户 ${username} 加入房间 ${roomName}`);
-  log(`当前 ${roomName} 在线用户数: ${countOnlineUsers(roomName)}`);
+  const source = data.cooldownRetry ? '冷却重试' : data.rideIdentifier ? '团购自动' : data.type === 'user-online' ? '桌面' : '移动端';
+  log(`${source}上线成功：${username}，仅队员=${Boolean(notHost)}，当前人数=${room.users.length}`,
+    LOG_TYPES.ONLINE, { room: roomName, uid, accountId: effectiveOperatorAccountId, socketId: socket?.id });
 
   // 发送更新后的房间状态给所有客户端
   sendRoomsStatusToAll();
 
   // 检查是否满足发车条件
-  log(`检查房间 ${roomName} 的发车条件`, LOG_TYPES.RIDE, { room: roomName });
+  log(`检查房间 ${roomName} 的发车条件`, LOG_TYPES.DEBUG, { room: roomName });
   scheduleRideCheck(roomName);
 
   resetDataChangeTimer();
+  return { success: true, executed: true, message: '上线成功' };
 }
 
-// 计算房间中的在线用户数量
-function countOnlineUsers(roomName) {
-  const room = roomUsers.get(roomName);
-  if (!room) return 0;
-
-  return room.users.length;
-}
 // 处理子用户注册
 // 子用户相关功能已移除，改为本地预设管理
 
@@ -3025,6 +3077,7 @@ function commitRidePoints(ride, patch, changes) {
   saveDataSync(USER_ACCOUNTS_FILE, { ...userAccounts, ...changes });
   for (const id of ids) Object.assign(userAccounts[id], changes[id]);
   Object.assign(ride, patch);
+  indexRidePoints(ride);
   try {
     flushAccountRideWrites(userAccounts[ids[0]]);
   } catch (error) {
@@ -3036,14 +3089,77 @@ function commitRidePoints(ride, patch, changes) {
 function basePointDeltas(riders) {
   const hostId = riders[0].accountId;
   const deltas = Object.create(null);
-  if (!userAccounts[hostId]) return deltas;
+  // 旧车按原席位还原基础分。入账时再排除已删除或同名重建的账号。
   deltas[hostId] = 0;
   for (const rider of riders) {
     if (rider.accountId === hostId) continue;
     deltas[hostId]--;
-    if (userAccounts[rider.accountId]) deltas[rider.accountId] = (deltas[rider.accountId] || 0) + 1;
+    deltas[rider.accountId] = (deltas[rider.accountId] || 0) + 1;
   }
   return deltas;
+}
+
+// 账户变动只通知本账户的已认证连接，避免其他设备继续显示旧积分和冻结状态。
+function sendAccountState(accountId) {
+  const account = userAccounts[accountId];
+  if (!account) return;
+  const data = { account: accountId, points: account.points || 0, pointSequence: account.pointSequence || 0, frozen: Boolean(account.isFrozen) };
+  for (const conn of userConnections.get(accountId)?.connections || []) {
+    io.sockets.sockets.get(conn.socketId)?.emit('message', { type: 'account-state', data });
+  }
+}
+
+// 车次明细随账本和待补写的车次一起提交。按账户对象建索引，同名重建不继承旧流水。
+const pointsByAccount = new WeakMap();
+
+function applyPointChange(account, kind, change, extra = {}) {
+  const before = account.points ?? 0;
+  const after = before + change;
+  if (!Number.isFinite(before) || !Number.isFinite(after)) throw new Error('积分余额异常，未提交变动');
+  account.pointSequence = (account.pointSequence || 0) + 1;
+  account.points = after;
+  return { serial: account.pointSequence, at: Date.now(), kind, before, after, ...extra };
+}
+
+function indexRidePoints(ride) {
+  for (const { accountId, ...entry } of ride.pointEntries || []) {
+    if (!isOriginalRideAccount(ride, accountId)) continue;
+    const account = userAccounts[accountId];
+    if (!pointsByAccount.has(account)) pointsByAccount.set(account, new Map());
+    pointsByAccount.get(account).set(entry.serial, { ...entry, rideId: ride.rideId });
+  }
+}
+
+function handleGetMyPointHistory(message, socket) {
+  const sender = requireAuthenticated(socket);
+  if (!sender) return;
+  const account = userAccounts[sender.accountId];
+  if (sender.isAdmin || !account || (message.accountId != null && message.accountId !== sender.accountId)) {
+    return emitSocketError(socket, '只能查询本人的积分明细');
+  }
+  const before = message.before;
+  if (before != null && (!Number.isSafeInteger(before) || before <= 0)) return emitSocketError(socket, '积分分页参数无效');
+  // 旧版调分只保存了数额，无法还原时间和余额，不拼凑流水。
+  const entries = [...(pointsByAccount.get(account)?.values() || [])];
+  for (const receipt of Object.values(account.pointAdjustments || {})) {
+    if (receipt?.kind === 'admin') entries.push(receipt);
+  }
+  const cutoff = Date.now() - 42 * 24 * 60 * 60 * 1000;
+  const rows = entries.filter(entry => entry.at >= cutoff && (before == null || entry.serial < before))
+    .sort((a, b) => b.serial - a.serial);
+  const page = rows.slice(0, 30);
+  socket.emit('message', {
+    type: 'my-point-history', accountId: sender.accountId, points: account.points ?? 0, pointSequence: account.pointSequence || 0,
+    data: page, before: before ?? null, nextBefore: rows.length > page.length ? page.at(-1).serial : null
+  });
+}
+
+function logPointsChange(accountId, before, after, reason, ride) {
+  const seats = ride?.riders.flatMap((rider, index) =>
+    rider.accountId === accountId ? [index === 0 ? '房主1' : '队员' + (index + 1)] : []);
+  const role = seats?.length ? '席位=' + seats.join('/') + '，' : '';
+  log(`积分变动：${role}${reason}，变动前=${before}，变动=${after - before}，变动后=${after}`,
+    LOG_TYPES.POINTS, { rideId: ride?.rideId, accountId });
 }
 
 function chargeRide(ride, seats = ride.riders) {
@@ -3051,15 +3167,22 @@ function chargeRide(ride, seats = ride.riders) {
   const riders = seats.map(({ accountId, uid, username }) => ({ accountId, uid, username }));
   const basePoints = basePointDeltas(riders);
   const changes = Object.create(null);
+  const entries = [];
   const firstMembers = [];
   for (const [id, base] of Object.entries(basePoints)) {
-    const bonus = base > 0 && !firstRideBonusUsers.includes(id) ? 1 : 0;
-    if (bonus) firstMembers.push(id);
-    changes[id] = { ...userAccounts[id], lastRide: Date.now(), points: (userAccounts[id].points || 0) + base + bonus };
+    const account = userAccounts[id];
+    const bonus = base > 0 && !firstRideBonusUsers.has(account) ? 1 : 0;
+    if (bonus) firstMembers.push(account);
+    changes[id] = { ...account, lastRide: Date.now() };
+    entries.push(applyPointChange(changes[id], 'ride', base + bonus, { accountId: id, base, bonus }));
   }
-  commitRidePoints(ride, { riders, basePoints, charged: true, status: 'completed' }, changes);
-  firstRideBonusUsers.push(...firstMembers);
-  log(`发车积分已提交: ${ride.rideId}`, LOG_TYPES.POINTS, { rideId: ride.rideId });
+  commitRidePoints(ride, { riders, basePoints, pointEntries: entries, charged: true, status: 'completed' }, changes);
+  for (const account of firstMembers) firstRideBonusUsers.add(account);
+  log(`发车积分已提交: ${ride.rideId}，${riders.length} 席，${entries.length} 个账号`, LOG_TYPES.POINTS, { rideId: ride.rideId });
+  for (const { accountId: id, before, base, bonus } of entries) {
+    logPointsChange(id, before, changes[id].points, `发车结算，基础=${base}，首程=${bonus}`, ride);
+    sendAccountState(id);
+  }
 }
 
 /**
@@ -3117,7 +3240,7 @@ async function negotiateRideImages(ride, rideId) {
     const sameImage = hostManifestMap && metadata && metadata.fileName && metadata.sha256
       && hostManifestMap.get(metadata.fileName) === String(metadata.sha256).toLowerCase();
     if (sameImage) {
-      log(`队员 ${rider.username} (${rider.uid}) 图片哈希一致，跳过传输`, LOG_TYPES.RIDE, { rideId, uid: rider.uid, fileName: metadata.fileName });
+      log(`队员 ${rider.username} (${rider.uid}) 图片哈希一致，跳过传输`, LOG_TYPES.DEBUG, { rideId, uid: rider.uid, fileName: metadata.fileName });
       return;
     }
     const riderSocket = io.sockets.sockets.get(rider.socketId);
@@ -3148,6 +3271,10 @@ async function negotiateRideImages(ride, rideId) {
 
 function completeStartedRide(rideId, ride) {
   if (RideManager.activeRides.get(rideId) !== ride || ride.startedSeats.size !== ride.riders.length) return;
+  if (!rooms.some(room => room.name === ride.roomName) ||
+      ride.riders.some(seat => !userAccounts[seat.accountId] || userAccounts[seat.accountId].isFrozen)) {
+    return RideManager.handleRideCancel(rideId, '结算前席位已失效');
+  }
   try {
     chargeRide(ride.record, ride.riders);
   } catch (error) {
@@ -3176,15 +3303,22 @@ async function prepareRideLaunch(rideId, ride) {
     await new Promise(resolve => timerManager.setTimeout(resolve, 2000));
     if (RideManager.activeRides.get(rideId) !== ride) return;
     const targets = ride.riders.map(seat => io.sockets.sockets.get(seat.socketId));
-    if (targets.some(socket => !socket) || ride.riders.some(seat => userAccounts[seat.accountId]?.isFrozen)) {
+    if (!rooms.some(room => room.name === ride.roomName) || targets.some(socket => !socket) ||
+        ride.riders.some(seat => !userAccounts[seat.accountId] || userAccounts[seat.accountId].isFrozen)) {
       return RideManager.handleRideCancel(rideId, '发车前席位已失效');
     }
     ride.status = 'waiting_for_launch';
+    ride.protectedUntil = Date.now() + RIDE_PROTECTION_MS;
     for (const [index, seat] of ride.riders.entries()) {
       const requireLaunchAck = ride.launchAckSeats.has(seat.uid);
       targets[index].emit('message', { type: 'ride-message-2', rideId, seatUid: seat.uid,
-        requireLaunchAck, rideInfo: ride.record.rideInfo });
-      if (!requireLaunchAck) ride.startedSeats.add(seat.uid);
+        requireLaunchAck, cancelCleanup: ride.cleanupSeats.has(seat.uid), rideInfo: ride.record.rideInfo });
+      // 旧版无启动回执。新版等待回执期间如其他席失败，已收到指令的桌面也可能已经启动。
+      RideManager.protectSocket(seat.socketId);
+      if (!requireLaunchAck) {
+        ride.startedSeats.add(seat.uid);
+        log(`席位 ${index + 1} 旧版无需启动回执`, LOG_TYPES.RIDE, { rideId, uid: seat.uid, accountId: seat.accountId });
+      }
     }
     completeStartedRide(rideId, ride);
   } catch (error) {
@@ -3196,73 +3330,9 @@ async function prepareRideLaunch(rideId, ride) {
 // 处理接收信息
 async function handleReceivedMessage(socket, message) {
   try {
-    let username = '未知用户';
-    let isAdmin = false;
-
-    // 查找用户信息
-    const socketData = getConnectionBySocketId(socket.id);
-    if (socketData) {
-      // 检查是否是管理员
-      if (socketData.isAdmin) {
-        const adminAccount = adminAccounts[socketData.accountId];
-        if (adminAccount) {
-          username = adminAccount.username;
-          isAdmin = true;
-        }
-      } else {
-        username = socketData.username_current || '未知用户';
-      }
-    }
-
-    // 输出日志
-    if (isAdmin) {
-      let logMessage = '';
-      if (message.type === 'ride-image') {
-        if (message.hasImage === false) {
-          logMessage = `收到管理 ${username} 的图片信息: 无图片`;
-        } else if (message.fileName) {
-          logMessage = `收到管理 ${username} 的图片信息: ${message.fileName}`;
-        } else {
-          logMessage = `收到管理 ${username} 的信息: ${message.type}`;
-        }
-      } else {
-        logMessage = `收到管理 ${username} 的信息: ${message.type}`;
-      }
-      log(logMessage, LOG_TYPES.ADMIN);
-    } else {
-      let eventType = 'user';
-      let logMessage = '';
-
-      if (message.type === 'login' || message.type === 'logout') {
-        eventType = 'login';
-        logMessage = `用户 ${username} ${message.type === 'login' ? '登录' : '登出'}`;
-      } else if (message.type === 'go-online' || message.type === 'go-offline') {
-        eventType = 'online';
-        logMessage = `用户 ${username} ${message.type === 'go-online' ? '上线' : '下线'}`;
-      } else if (message.type === 'ride-ready') {
-        eventType = 'ride';
-        logMessage = `用户 ${username} 发车准备: ${message.ready ? '就绪' : '未就绪'}`;
-      } else if (message.type === 'ride-image') {
-        eventType = 'ride';
-        if (message.hasImage === false) {
-          logMessage = `用户 ${username} 图片信息: 无图片`;
-        } else if (message.fileName) {
-          logMessage = `用户 ${username} 图片信息: ${message.fileName}`;
-        } else {
-          logMessage = `用户 ${username} 的信息: ${message.type}`;
-        }
-      } else if (message.type === 'get-rooms-status') {
-        eventType = 'ride';
-        logMessage = `用户 ${username} 的信息: ${message.type}`;
-      } else {
-        logMessage = `用户 ${username} 的信息: ${message.type}`;
-      }
-
-      log(logMessage, eventType);
-    }
-
-    // 根据type处理不同类型的消息
-    if (message.type) {
+    // 只在业务处理处记录结果，避免轮询、分片、认证和未校验的报文污染日志。
+    if (typeof message?.type === 'string' && message.type) {
+      log(`收到请求：${message.type}`, LOG_TYPES.DEBUG, { socketId: socket.id });
       switch (message.type) {
         case 'login':
           handleUserLogin(message, socket);
@@ -3291,6 +3361,9 @@ async function handleReceivedMessage(socket, message) {
           break;
         case 'get-points-ranking':
           handleGetPointsRanking(socket);
+          break;
+        case 'get-my-point-history':
+          handleGetMyPointHistory(message, socket);
           break;
         case 'get-my-ride-records':
           handleGetMyRideRecords(message, socket);
@@ -3322,7 +3395,12 @@ async function handleReceivedMessage(socket, message) {
             }
             if (rider && rider.accountId === riderConnection.accountId && rider.socketId === socket.id &&
                 ride.status === RideManager.STATUS.WAITING_FOR_READY) {
+              if (ride.readyStatus?.has(uid)) {
+                log('忽略重复就绪回执', LOG_TYPES.DEBUG, { rideId, uid });
+                break;
+              }
               if (message.supportsLaunchAck === true) ride.launchAckSeats.add(uid);
+              if (message.supportsCancelCleanup === true && ride.launchAckSeats.has(uid)) ride.cleanupSeats.add(uid);
               if (!ride.readyStatus) {
                 ride.readyStatus = new Map();
               }
@@ -3343,7 +3421,8 @@ async function handleReceivedMessage(socket, message) {
                 })).filter(item => item.fileName && item.sha256);
               }
 
-              log(`发车准备: 用户 ${rider.username} (${rider.uid}) 状态: ${ready ? '就绪' : '未就绪'}`, LOG_TYPES.RIDE, { username: rider.username, uid: rider.uid, rideId: rideId, room: ride.roomName, ready: ready });
+              log(`发车准备：${ride.riders.indexOf(rider) + 1}号 ${rider.username} ${ready ? '就绪' : '未就绪'}`,
+                LOG_TYPES.RIDE, { uid, accountId: rider.accountId, rideId, room: ride.roomName });
 
               // 检查是否所有用户都已回复
               if (ride.readyStatus.size === ride.riders.length && !ride.imageNegotiationStarted) {
@@ -3352,7 +3431,6 @@ async function handleReceivedMessage(socket, message) {
                     if (!ride.readyStatus.get(seat.uid)) RideManager.pendingOnlineRequests.delete(seat.uid);
                   }
                   RideManager.handleRideCancel(rideId, '房主或队员未就绪');
-                  sendRoomsStatusToAll();
                   break;
                 }
                 await prepareRideLaunch(rideId, ride);
@@ -3365,6 +3443,9 @@ async function handleReceivedMessage(socket, message) {
           }
           break;
         }
+        case 'ride-cleaned':
+          RideManager.confirmLaunchCleanup(socket, message);
+          break;
         case 'ride-started': {
           const { rideId, uid, success } = message;
           const ride = RideManager.activeRides.get(rideId);
@@ -3373,9 +3454,13 @@ async function handleReceivedMessage(socket, message) {
               typeof success !== 'boolean' || !ride.launchAckSeats.has(uid) || ride.startedSeats.has(uid)) break;
           const seat = ride.riders.find(r => r.uid === uid);
           if (!seat || seat.accountId !== sender.accountId || seat.socketId !== socket.id) break;
+          const position = ride.riders.indexOf(seat) + 1;
+          log(`席位 ${position} 启动${success ? '成功' : '失败'}`, LOG_TYPES.RIDE, { rideId, uid, accountId: seat.accountId });
           if (!success) {
-            RideManager.handleRideCancel(rideId, '队员启动失败');
+            if (!ride.cleanupSeats.has(uid)) RideManager.clearProtection(socket.id);
+            RideManager.handleRideCancel(rideId, `${position}号席位启动失败`);
           } else {
+            RideManager.protectSocket(socket.id);
             ride.startedSeats.add(uid);
             completeStartedRide(rideId, ride);
           }
@@ -3391,7 +3476,7 @@ async function handleReceivedMessage(socket, message) {
           }
           const imageRide = RideManager.activeRides.get(imageRideId);
           if (imageRide) {
-            const imageRider = imageRide.riders.find(r => r.uid === uid && r.accountId === imageSender.accountId);
+            const imageRider = imageRide.riders.find(r => r.uid === uid && r.accountId === imageSender.accountId && r.socketId === socket.id);
             if (!imageRider) {
               emitSocketError(socket, '无权提交该发车的图片');
               break;
@@ -3445,7 +3530,7 @@ async function handleReceivedMessage(socket, message) {
             type: 'available-rooms',
             data: availableRooms
           });
-          log(`发送可用房间列表给用户 ${accountId}`, LOG_TYPES.INFO, { accountId: accountId });
+          log(`发送可用房间列表给用户 ${accountId}`, LOG_TYPES.DEBUG, { accountId: accountId });
           break;
         // 管理员相关事件
         case 'get-server-control':
@@ -3527,6 +3612,18 @@ async function handleReceivedMessage(socket, message) {
         case 'report-gain':
           handleReportGain(message, socket);
           break;
+        case 'custom-message': {
+          const sender = requireAuthenticated(socket);
+          if (!sender || sender.isAdmin || sender.connection.isMobile) break;
+          if (typeof message.content !== 'string' || !message.content.trim() || message.content.length > 4096) {
+            emitSocketError(socket, '文件指令消息为空或过长');
+            break;
+          }
+          // AutoMojang 的发送目标是本服务端，不向其他连接广播或记录用户原文。
+          log('收到文件指令消息，长度 ' + message.content.length + ' 字符', LOG_TYPES.INFO, { accountId: sender.accountId });
+          socket.emit('message', { type: 'info', message: '服务端已收到文件指令消息' });
+          break;
+        }
         case 'get-ride-records':
           await handleGetRideRecords(message, socket);
           break;
@@ -3584,15 +3681,12 @@ async function handleReceivedMessage(socket, message) {
         case 'upload-group-purchasing-package':
           await handleUploadGroupPurchasingPackage(message, socket);
           break;
-        case 'upload-asar':
-          await handleUploadAsar(message, socket);
-          break;
         default:
           log(`未知消息类型: ${message.type}`, LOG_TYPES.ERROR, { messageType: message.type });
           break;
       }
     } else {
-      log('收到无类型的消息', LOG_TYPES.SOCKET);
+      log('收到无类型的消息', LOG_TYPES.SOCKET, { socketId: socket.id });
     }
   } catch (error) {
     handleError(error, `handleReceivedMessage - message type: ${message?.type || 'unknown'}`);
@@ -3674,7 +3768,7 @@ async function handleCreateRoom(data, socket) {
     type: 'room-created',
     message: '房间创建成功'
   });
-  log(`创建新房间: ${roomName}, 发车模式: ${roomMode}, 发车人数: ${roomCount}`);
+  log(`创建新房间: ${roomName}, 发车模式: ${roomMode}, 发车人数: ${roomCount}`, LOG_TYPES.ADMIN);
   
   // 发送更新后的房间状态给所有客户端
   sendRoomsStatusToAll();
@@ -3744,6 +3838,7 @@ async function handleDeleteRoom(data, socket) {
   await saveData(USER_ACCOUNTS_FILE, userAccounts);
   resetDataChangeTimer();
   
+  RideManager.invalidateRoom(roomName, '房间已删除');
   // 从roomUsers中删除该房间
   roomUsers.delete(roomName);
   
@@ -3751,7 +3846,7 @@ async function handleDeleteRoom(data, socket) {
     type: 'room-deleted',
     message: '房间删除成功'
   });
-  log(`删除房间: ${roomName}`);
+  log(`删除房间: ${roomName}`, LOG_TYPES.ADMIN);
   
   // 发送更新后的房间状态给所有客户端
   sendRoomsStatusToAll();
@@ -3842,7 +3937,7 @@ function handleGetRoomUsers(data, socket) {
       count: roomInfo.count
     }
   });
-  log(`发送房间 ${roomName} 的用户列表和属性给管理员`);
+  log(`发送房间 ${roomName} 的用户列表和属性给管理员`, LOG_TYPES.DEBUG);
 }
 
 /**
@@ -3924,6 +4019,10 @@ async function handleMoveUser(data, socket) {
     return;
   }
   
+  if (roomUsers.get(toRoom)?.users.some(user => user.uid === uid)) {
+    return emitSocketError(socket, '该用户已在目标房间中', 'move-user');
+  }
+
   // 检查用户是否具有目标房间的权限
   const userAccount = userAccounts[userAccountId];
   const hasRoomPermission = userAccount && userAccount.rooms && userAccount.rooms.includes(toRoom);
@@ -3963,6 +4062,7 @@ async function handleMoveUser(data, socket) {
   const toRoomObj = getOrCreateRoom(toRoom);
   
   // 添加用户到目标房间
+  RideManager.queueOrder.delete(userToMove);
   toRoomObj.users.push(userToMove);
   const userConnection = getConnectionBySocketId(userToMove.socketId);
   if (userConnection?.uid === uid && userConnection.roomName === fromRoom) {
@@ -4044,6 +4144,7 @@ async function handleEditRoomName(data, socket) {
   await saveData(ROOMS_FILE, rooms);
   resetDataChangeTimer();
   
+  RideManager.invalidateRoom(roomName, '房间已改名');
   // 从roomUsers中更新房间名称
   if (roomUsers.has(roomName)) {
     const roomData = roomUsers.get(roomName);
@@ -4067,7 +4168,7 @@ async function handleEditRoomName(data, socket) {
     message: '房间名称修改成功'
   });
   
-  log(`将房间 ${roomName} 改名为 ${newRoomName}`);
+  log(`将房间 ${roomName} 改名为 ${newRoomName}`, LOG_TYPES.ADMIN);
   
   // 发送更新后的房间状态给所有客户端
   sendRoomsStatusToAll();
@@ -4143,6 +4244,7 @@ async function handleEditRoomProperties(data, socket) {
   
   // 如果房间名称改变，更新roomUsers中的房间名称
   if (newRoomName !== roomName) {
+    RideManager.invalidateRoom(roomName, '房间已改名');
     if (roomUsers.has(roomName)) {
       const roomData = roomUsers.get(roomName);
       roomUsers.delete(roomName);
@@ -4166,7 +4268,7 @@ async function handleEditRoomProperties(data, socket) {
     message: '房间属性修改成功'
   });
   
-  log(`更新房间 ${roomName} 的属性: 新名称=${newRoomName}, 发车模式=${roomMode}, 发车人数=${roomCount}`);
+  log(`更新房间 ${roomName} 的属性: 新名称=${newRoomName}, 发车模式=${roomMode}, 发车人数=${roomCount}`, LOG_TYPES.ADMIN);
   
   // 发送更新后的房间状态给所有客户端
   sendRoomsStatusToAll();
@@ -4190,7 +4292,7 @@ function scheduleRideCheck(roomName) {
   if (roomRideCheckTimers.has(roomName)) {
     const existingTimer = roomRideCheckTimers.get(roomName);
     timerManager.clearTimeout(existingTimer);
-    log(`房间 ${roomName} 的发车检查计时器已重置`);
+    log(`房间 ${roomName} 的发车检查计时器已重置`, LOG_TYPES.DEBUG);
   }
 
   const timerId = timerManager.setTimeout(async () => {
@@ -4200,7 +4302,7 @@ function scheduleRideCheck(roomName) {
   }, 1000);
 
   roomRideCheckTimers.set(roomName, timerId);
-  log(`房间 ${roomName} 的发车检查已安排，1秒后执行`);
+  log(`房间 ${roomName} 的发车检查已安排，1秒后执行`, LOG_TYPES.DEBUG);
 }
 
 function scheduleQueuedRideChecks() {
@@ -4216,47 +4318,43 @@ function scheduleQueuedRideChecks() {
 async function checkAndHandleRideInternal(roomName) {
   // 已排定的检查可能在冻结发车或受理重启后才执行。
   if (groupPurchasingFrozen || restartPending) return;
-  if (RideManager.roomLocks.get(roomName)) {
-    log(`房间 ${roomName} 正在检查发车中，跳过`);
-    return;
-  }
-  RideManager.roomLocks.set(roomName, true);
-  log(`房间 ${roomName} 发车检查已锁定`, LOG_TYPES.RIDE, { room: roomName });
-
-  // 检查房间的发车模式，如果是不发车，则直接返回
+  if (RideManager.roomLocks.get(roomName)) return;
   const roomInfo = rooms.find(room => room.name === roomName);
-  if (roomInfo && roomInfo.mode === 'none') {
-    log(`房间 ${roomName} 设置为不发车模式，跳过发车检查`, LOG_TYPES.RIDE, { room: roomName });
-    RideManager.roomLocks.set(roomName, false);
-    log(`房间 ${roomName} 发车检查已解锁`, LOG_TYPES.RIDE, { room: roomName });
-    return;
-  }
+  const room = roomUsers.get(roomName);
+  if (!roomInfo || !room || roomInfo.mode === 'none') return;
 
+  RideManager.roomLocks.set(roomName, true);
   try {
-    const room = roomUsers.get(roomName);
-    if (!room) {
-      RideManager.roomLocks.set(roomName, false);
-      log(`房间 ${roomName} 发车检查已解锁（房间不存在）`, LOG_TYPES.RIDE, { room: roomName });
-      return;
+    // 一个桌面连接同一时间只能为一个 BetterGI 进程准备一席，同账号的其他连接不受影响。
+    const busy = new Set(RideManager.protectedSockets.keys());
+    for (const recovery of RideManager.launchRecoveries.values()) busy.add(recovery.seat.socketId);
+    for (const ride of RideManager.activeRides.values()) {
+      for (const rider of ride.riders) busy.add(rider.socketId);
     }
-
-    // 收集所有在线用户
-    const onlineUsers = room.users.filter(item => !item.disconnected && userAccounts[item.accountId] && !userAccounts[item.accountId].isFrozen);
+    const onlineUsers = room.users.filter(item => !item.disconnected && userAccounts[item.accountId] &&
+      !userAccounts[item.accountId].isFrozen && io.sockets.sockets.has(item.socketId) && !busy.has(item.socketId));
+    function selectMembers(host, candidates) {
+      const connections = new Set([host.socketId]);
+      const selected = [];
+      for (const candidate of candidates) {
+        if (connections.has(candidate.socketId) || candidate.uid === host.uid) continue;
+        connections.add(candidate.socketId);
+        selected.push(candidate);
+        if (selected.length === roomInfo.count - 1) break;
+      }
+      return selected;
+    }
 
     // 检查人数是否大于等于房间的发车人数
     if (onlineUsers.length < roomInfo.count) {
-      log(`房间 ${roomName} 在线用户数 ${onlineUsers.length}，需要至少 ${roomInfo.count} 人才能发车`, LOG_TYPES.RIDE, { room: roomName, current: onlineUsers.length, required: roomInfo.count });
-      RideManager.roomLocks.set(roomName, false);
-      log(`房间 ${roomName} 发车检查已解锁（用户不足）`, LOG_TYPES.RIDE, { room: roomName });
+      log(`房间 ${roomName} 在线用户数 ${onlineUsers.length}，需要至少 ${roomInfo.count} 人才能发车`, LOG_TYPES.DEBUG, { room: roomName, current: onlineUsers.length, required: roomInfo.count });
       return;
     }
 
     // 检查是否所有人都不当房主
     const hostEligibleUsers = onlineUsers.filter(user => !user.notHost);
     if (hostEligibleUsers.length === 0) {
-      log(`房间 ${roomName} 没有符合条件担任房主的用户`, LOG_TYPES.RIDE, { room: roomName });
-      RideManager.roomLocks.set(roomName, false);
-      log(`房间 ${roomName} 发车检查已解锁（无合格房主）`, LOG_TYPES.RIDE, { room: roomName });
+      log(`房间 ${roomName} 没有符合条件担任房主的用户`, LOG_TYPES.DEBUG, { room: roomName });
       return;
     }
 
@@ -4269,7 +4367,7 @@ async function checkAndHandleRideInternal(roomName) {
       host = hostEligibleUsers[0];
 
       // 选择其他用户作为队员
-      teamMembers = onlineUsers.filter(user => user.uid !== host.uid).slice(0, roomInfo.count - 1);
+      teamMembers = selectMembers(host, onlineUsers);
     } else if (roomInfo.mode === 'points') { // 积分优先
       // 选择积分最高且没有勾选不当房主的用户作为房主
       // 如果积分相同，则选择相同积分中进入房间最早的
@@ -4286,7 +4384,7 @@ async function checkAndHandleRideInternal(roomName) {
       host = hostEligibleUsers[0];
 
       // 选择其他用户作为队员
-      teamMembers = onlineUsers.filter(user => user.uid !== host.uid).slice(0, roomInfo.count - 1);
+      teamMembers = selectMembers(host, onlineUsers);
     } else if (roomInfo.mode === 'vip') { // VIP包间
       // 分为两组：没勾选不当房主的（第一组，只能当房主），勾选了的（第二组，只能当队员）
       const group1 = onlineUsers.filter(user => !user.notHost); // 只能当房主
@@ -4294,25 +4392,27 @@ async function checkAndHandleRideInternal(roomName) {
 
       // 检查是否满足发车条件：第一组人数>=1，第二组人数>=发车人数-1
       if (group1.length < 1 || group2.length < roomInfo.count - 1) {
-        log(`房间 ${roomName} VIP模式条件不满足: 第一组=${group1.length}, 第二组=${group2.length}, 需要第一组>=1且第二组>=${roomInfo.count - 1}`, LOG_TYPES.RIDE, { room: roomName, group1: group1.length, group2: group2.length, required: roomInfo.count - 1 });
-        RideManager.roomLocks.set(roomName, false);
-        log(`房间 ${roomName} 发车检查已解锁（VIP模式条件不满足）`, LOG_TYPES.RIDE, { room: roomName });
+        log(`房间 ${roomName} VIP模式条件不满足: 第一组=${group1.length}, 第二组=${group2.length}, 需要第一组>=1且第二组>=${roomInfo.count - 1}`, LOG_TYPES.DEBUG, { room: roomName, group1: group1.length, group2: group2.length, required: roomInfo.count - 1 });
         return;
       }
 
-      // 按照先来后到的原则选择房主（第一组中的第一个）
-      host = group1[0];
-
-      // 按照先来后到的原则选择队员（第二组中的前roomInfo.count-1个）
-      teamMembers = group2.slice(0, roomInfo.count - 1);
+      // 按原顺序选择能与独立队员连接组满一车的首位房主。
+      for (const candidate of group1) {
+        host = candidate;
+        teamMembers = selectMembers(host, group2);
+        if (teamMembers.length === roomInfo.count - 1) break;
+      }
     }
 
     // 检查是否已经有该房间的活跃发车任务
     const existingRide = RideManager.getRoomActiveRide(roomName);
     if (existingRide) {
-      log(`房间 ${roomName} 已有活跃发车 (${existingRide.rideId})，跳过`, LOG_TYPES.RIDE, { room: roomName });
-      RideManager.roomLocks.set(roomName, false);
-      log(`房间 ${roomName} 发车检查已解锁（已有活跃发车）`, LOG_TYPES.RIDE, { room: roomName });
+      log(`房间 ${roomName} 已有活跃发车 (${existingRide.rideId})，跳过`, LOG_TYPES.DEBUG, { room: roomName });
+      return;
+    }
+
+    if (!host || teamMembers.length !== roomInfo.count - 1) {
+      log(`房间 ${roomName} 可用的独立桌面连接不足`, LOG_TYPES.DEBUG, { room: roomName });
       return;
     }
 
@@ -4329,8 +4429,6 @@ async function checkAndHandleRideInternal(roomName) {
           }
         }
         log(`骑手 ${rider.username} (${rider.uid}) 已在房间 ${existingRoomName} 的发车中`, LOG_TYPES.RIDE, { username: rider.username, uid: rider.uid, room: existingRoomName });
-        RideManager.roomLocks.set(roomName, false);
-        log(`房间 ${roomName} 发车检查已解锁（骑手已在其他发车中）`, LOG_TYPES.RIDE, { room: roomName });
         return;
       }
     }
@@ -4349,8 +4447,6 @@ async function checkAndHandleRideInternal(roomName) {
       })),
       room: roomName
     };
-
-    log(`房间 ${roomName} 开始发车，房主: ${host.username} (${host.uid})`, LOG_TYPES.RIDE, { room: roomName, host: host.username, hostUid: host.uid, members: teamMembers.length });
 
     // 生成发车标识：日期-房间-第几次发车
     const createdAt = Date.now();
@@ -4388,7 +4484,8 @@ async function checkAndHandleRideInternal(roomName) {
     }
 
     // 发送发车消息
-    log(`发送发车消息给所有骑手`);
+    log(`开始发车，${allRiders.length} 席，房主 ${host.username}`, LOG_TYPES.RIDE,
+      { rideId, room: roomName, accountId: host.accountId, uid: host.uid });
 
     allRiders.forEach(rider => {
       const socket = io.sockets.sockets.get(rider.socketId);
@@ -4400,15 +4497,18 @@ async function checkAndHandleRideInternal(roomName) {
           rideInfo: rideInfo,
           rideIdentifier: rideId // 发送发车标识给客户端
         });
-        log(`向用户 ${rider.username} (${rider.uid}) 发送发车消息`);
+        log(`通知 ${allRiders.indexOf(rider) + 1} 号席位准备`, LOG_TYPES.RIDE,
+          { rideId, accountId: rider.accountId, uid: rider.uid, socketId: rider.socketId });
       } else {
-        log(`未找到用户 ${rider.username} (${rider.uid}) 的连接，socketId: ${rider.socketId}`);
+        log('发车通知未送达：连接不存在', LOG_TYPES.WARN, { rideId, uid: rider.uid, socketId: rider.socketId });
       }
     });
 
+    // 发车已从所有排队房间取出席位，客户端重连时不能再按旧列表恢复它们。
+    sendRoomsStatusToAll();
+
     // 设置30秒超时
     rideData.timeoutId = timerManager.setTimeout(() => {
-      log(`发车超时: ${rideId}`);
       const ride = RideManager.activeRides.get(rideId);
       if (ride && ride.status === RideManager.STATUS.WAITING_FOR_READY) {
         // 处理发车取消
@@ -4417,9 +4517,7 @@ async function checkAndHandleRideInternal(roomName) {
     }, 30000);
 
   } finally {
-    // 释放锁
-    RideManager.roomLocks.set(roomName, false);
-    log(`房间 ${roomName} 发车检查已解锁`, LOG_TYPES.RIDE, { room: roomName });
+    RideManager.roomLocks.delete(roomName);
   }
 }
 
@@ -4452,36 +4550,32 @@ function handleGetUserConnectionsForMobile(socket) {
   }
 
   const connections = [];
-  log(`遍历用户连接，总数: ${userConn.connections.length}`, LOG_TYPES.INFO);
+  log(`遍历用户连接，总数: ${userConn.connections.length}`, LOG_TYPES.DEBUG);
   for (const conn of userConn.connections) {
-    log(`检查连接: ${conn.connectionId}, isMobile: ${conn.isMobile}, socketId: ${conn.socketId}`, LOG_TYPES.INFO);
+    log(`检查连接: ${conn.connectionId}, isMobile: ${conn.isMobile}, socketId: ${conn.socketId}`, LOG_TYPES.DEBUG);
     // 跳过移动端连接本身
     if (conn.isMobile) {
-      log(`跳过移动端连接: ${conn.connectionId}`, LOG_TYPES.INFO);
+      log(`跳过移动端连接: ${conn.connectionId}`, LOG_TYPES.DEBUG);
       continue;
     }
 
     // 检查socket是否有效
     const socketInstance = io.sockets.sockets.get(conn.socketId);
     if (!socketInstance) {
-      log(`跳过无效连接: ${conn.connectionId}`, LOG_TYPES.INFO);
+      log(`跳过无效连接: ${conn.connectionId}`, LOG_TYPES.DEBUG);
       continue;
     }
 
-    // 获取连接状态
-    let status = 'offline';
-    const room = roomUsers.get(conn.roomName);
-    if (room && room.users.some(u => u.uid === conn.uid)) {
-      status = 'online';
-    }
-
+    // 同一连接可排队多个房间，最近一次操作的 UID 不代表当前队列。
+    const queued = findUsersBySocketId(conn.socketId);
+    const current = queued.find(item => item.uid === conn.uid && item.roomName === conn.roomName) || queued[0];
     connections.push({
       connectionId: conn.connectionId || '连接',
       connectionName: conn.connectionName || conn.connectionId || '连接',
       accountId: socketData.accountId,
-      uid: conn.uid || '',
-      roomName: conn.roomName || '',
-      status: status
+      uid: current?.uid || '',
+      roomName: current?.roomName || '',
+      status: current ? 'online' : 'offline'
     });
   }
 
@@ -4530,12 +4624,13 @@ function handleMobileCommandData(message, socket) {
   const senderData = getConnectionBySocketId(socket.id);
   const mobileData = targetSocketId ? getConnectionBySocketId(targetSocketId) : null;
   const mobileSocket = targetSocketId ? io.sockets.sockets.get(targetSocketId) : null;
-  if (!senderData || senderData.isAdmin || !mobileSocket || !mobileData || mobileData.isAdmin ||
+  if (typeof requestId !== 'string' || requestId.length < 1 || requestId.length > 96) return;
+  if (!senderData || senderData.isAdmin || senderData.connection?.isMobile || !mobileSocket || !mobileData || mobileData.isAdmin ||
       !mobileData.connection?.isMobile || senderData.accountId !== mobileData.accountId) {
-    log(`拒绝无效的远程数据回传: socket=${socket.id}, target=${targetSocketId}`, LOG_TYPES.WARN);
+    if (payload === undefined) emitRemoteChunkAck(socket, requestId, sequence, false, '远程请求已失效');
+    if (mobileSocket) log('拒绝无效的远程数据回传', LOG_TYPES.WARN, { socketId: socket.id });
     return;
   }
-  if (typeof requestId !== 'string' || requestId.length < 1 || requestId.length > 96) return;
   if (!getRemoteCommand(targetSocketId, requestId, socket.id)) {
     log(`拒绝未绑定的远程数据回传: socket=${socket.id}, target=${targetSocketId}, request=${requestId}`, LOG_TYPES.WARN);
     if (payload === undefined) emitRemoteChunkAck(socket, requestId, sequence, false, '远程请求已失效');
@@ -4580,6 +4675,7 @@ function handleMobileCommandData(message, socket) {
       requestId,
       totalChunks,
       received: new Set(),
+      pendingAcks: new Set(),
       forwarded: 0,
       sent: 0,
       bytes: 0,
@@ -4598,6 +4694,7 @@ function handleMobileCommandData(message, socket) {
     return;
   }
   transfer.received.add(sequence);
+  transfer.pendingAcks.add(sequence);
   transfer.bytes += buffer.length;
   transfer.updatedAt = Date.now();
   const completesInput = transfer.received.size === totalChunks;
@@ -4638,13 +4735,14 @@ function handleMobileCommandData(message, socket) {
     bytes: buffer.length,
     send: () => {
       const forwarded = forward();
-      emitRemoteChunkAck(socket, requestId, sequence, forwarded, forwarded ? '' : '服务端传输队列已满');
+      if (transfer.pendingAcks.delete(sequence)) {
+        emitRemoteChunkAck(socket, requestId, sequence, forwarded, forwarded ? '' : '服务端传输队列已满');
+      }
     },
     onError: () => cancelRemoteTransfer(key, '入口流量调度失败')
   });
   if (!accepted) {
     transfer.failed = true;
-    emitRemoteChunkAck(socket, requestId, sequence, false, '服务端入口队列已满');
     cancelRemoteTransfer(key, '服务端入口队列已满');
     return;
   }
@@ -4669,17 +4767,8 @@ async function handleMobileCommand(message, socket) {
   
   const target = resolveMobileTarget(socket, targetConnectionId);
   const targetSocket = target?.targetSocket;
-  const targetConnData = target ? { accountId: socketData.accountId, connection: target.targetConn, userInfo: userConnections.get(socketData.accountId)?.userInfo } : null;
-  
-  if (!targetSocket || !targetConnData) {
-    socket.emit('message', {
-      type: 'mobile-command-result',
-      data: {
-        success: false,
-        message: '未找到目标连接'
-      }
-    });
-    return;
+  if (!targetSocket) {
+    return emitMobileCommandError(socket, requestId, '未找到目标连接');
   }
   if (command === 'execute-cmd' && (typeof params?.command !== 'string' || params.command.length === 0 || params.command.length > 8192)) {
     emitMobileCommandError(socket, requestId, 'CMD命令长度无效');
@@ -4688,67 +4777,38 @@ async function handleMobileCommand(message, socket) {
   
   // 执行命令
   switch (command) {
-    case 'online': {
-      const { uid, roomName, username, notHost } = params || {};
-      if (uid && roomName) {
-        // 转发上线命令给用户端，由用户端自己执行上线
-        targetSocket.emit('message', {
-          type: 'mobile-online-command',
-          data: {
-            uid,
-            roomName,
-            username: username || '移动端',
-            notHost: notHost || false,
-            targetSocketId: socket.id
-          }
-        });
-        socket.emit('message', {
-          type: 'mobile-command-result',
-          data: {
-            success: true,
-            executed: false,
-            message: '上线命令已发送，等待目标连接处理'
-          }
-        });
-      } else {
-        socket.emit('message', {
-          type: 'mobile-command-result',
-          data: {
-            success: false,
-            message: '该连接未设置UID或房间，无法上线'
-          }
-        });
-      }
+    case 'cancel-screenshot': {
+      if (typeof requestId !== 'string' || !requestId || requestId.length > 96) return;
+      const pending = getRemoteCommand(socket.id, requestId, targetSocket.id);
+      if (pending?.command !== 'get-screenshot') return;
+      cancelRemoteTransfer(makeRemoteTransferKey(targetSocket.id, socket.id, requestId), '', false);
+      clearRemoteCommand(socket.id, requestId, targetSocket.id);
+      targetSocket.emit('message', { type: 'mobile-control-command', command, requestId, params: { targetSocketId: socket.id } });
       break;
     }
+    case 'online':
     case 'offline': {
-      const { uid, roomName, username } = params || {};
-      if (uid && roomName) {
-        handleUserOffline({
-          type: 'user-offline',
-          username: username || '',
-          uid: uid,
-          room: roomName,
-          operatorAccountId: targetConnData.accountId,
-          reason: '移动端手动下线'
-        }, targetSocket);
-        socket.emit('message', {
-          type: 'mobile-command-result',
-          data: {
-            success: true,
-            executed: false,
-            message: '下线命令已发送，等待目标连接处理'
-          }
-        });
+      const { uid, roomName, username, notHost } = params || {};
+      if (!uid || !roomName) return emitMobileCommandError(socket, requestId, '缺少 UID 或房间');
+      // 用已验证的目标桌面连接执行排队逻辑，手机和桌面收到同一次操作的实际结果。
+      const action = { uid: String(uid), room: roomName, operatorAccountId: socketData.accountId };
+      let result;
+      if (command === 'online') {
+        result = handleUserOnline({ ...action, username: username || '移动端', notHost: Boolean(notHost) }, targetSocket);
       } else {
-        socket.emit('message', {
-          type: 'mobile-command-result',
-          data: {
-            success: false,
-            message: '该连接未设置UID或房间，无法下线'
-          }
-        });
+        const queued = roomUsers.get(roomName)?.users.find(item => item.uid === action.uid);
+        const active = RideManager.getRoomActiveRide(roomName)?.ride.riders.find(item => item.uid === action.uid);
+        const recovery = RideManager.launchRecoveries.get(action.uid);
+        const pendingSeat = recovery?.removedUsersCache.some(item => item.originalRoom === roomName) ? recovery.seat : null;
+        if (params.cancelledRideId !== undefined && params.cancelledRideId !== recovery?.record.rideId) {
+          return emitMobileCommandError(socket, requestId, '本车自动重排已结束');
+        }
+        if ((queued || active || pendingSeat)?.socketId !== targetSocket.id) {
+          return emitMobileCommandError(socket, requestId, '该用户不在所选连接的指定房间中');
+        }
+        result = handleUserOffline({ ...action, cancelledRideId: params.cancelledRideId, reason: '移动端手动下线' }, targetSocket);
       }
+      socket.emit('message', { type: 'mobile-command-result', data: { ...result, command, requestId, targetConnectionId } });
       break;
     }
     case 'yjl':
@@ -4833,7 +4893,7 @@ function handleMobileCommandExecutionResult(message, socket) {
   const mobileData = targetSocketId ? getConnectionBySocketId(targetSocketId) : null;
 
   // 仅允许同一账户的用户端回报给其移动端连接，避免伪造其他用户的结果
-  if (!senderData || senderData.isAdmin || !mobileSocket || !mobileData || mobileData.isAdmin ||
+  if (!senderData || senderData.isAdmin || senderData.connection?.isMobile || !mobileSocket || !mobileData || mobileData.isAdmin ||
       senderData.accountId !== mobileData.accountId || !mobileData.connection?.isMobile) {
     log(`拒绝无效的移动端命令回报: socket=${socket.id}, target=${targetSocketId}`, LOG_TYPES.WARN);
     return;
@@ -4848,7 +4908,8 @@ function handleMobileCommandExecutionResult(message, socket) {
     type: 'mobile-command-result',
     data: {
       success: Boolean(success),
-      executed: true,
+      executed: Boolean(success),
+      targetConnectionId: senderData.connection.connectionId,
       command: command || '',
       requestId: requestId || '',
       message: resultMessage || (success ? '目标连接已处理命令' : '目标连接处理命令失败')
@@ -4941,7 +5002,7 @@ function handleGetOnlineUsers(socket) {
     type: 'online-users',
     data: sortedSocketUsers
   });
-  log(`发送在线用户连接信息给客户端，包含 ${sortedSocketUsers.length} 个用户`);
+  log(`发送在线用户连接信息给客户端，包含 ${sortedSocketUsers.length} 个用户`, LOG_TYPES.DEBUG);
 }
 
 // -------------------- 炸车报告处理 --------------------
@@ -5005,6 +5066,8 @@ function getTodayDateStr() {
 
 // 回执仅在报告落盘后确认。旧客户端继续接收原有成功/错误消息。
 function replyReport(socket, reportId, success, message, retryable = false, legacyType = 'success') {
+  if (!success) log(`拒绝报告：${message}`, retryable ? LOG_TYPES.ERROR : LOG_TYPES.WARN,
+    { accountId: getConnectionBySocketId(socket.id)?.accountId, socketId: socket.id });
   if (reportId !== undefined) {
     socket.emit('message', { type: 'report-ack', reportId, success, retryable, message });
   } else {
@@ -5053,6 +5116,8 @@ function handleReportGain(message, socket) {
     records[sender.accountId].push(gain);
     saveDataSync(path.join(gainRecordsDir, date + '.json'), records);
     if (reportId) gainReportKeys.add(key);
+    log(`收益已记录：${date}，经验=${gain.expGain ?? '未识别'}，摩拉=${gain.moraGain ?? '未识别'}`,
+      LOG_TYPES.INFO, { accountId: sender.accountId, rideId: message.rideIdentifier });
     reply(true, '收益报告成功');
     cleanupOldRecords(gainRecordsDir, 42);
   } catch (error) {
@@ -5086,27 +5151,35 @@ function handleReportCrash(message, socket) {
     if (!sender || sender.isAdmin || !validReportId(reportId)) return reply(false, '炸车报告身份或编号无效');
     const body = message.crashInfo?.crashInfo || message.crashInfo;
     const rideId = message.rideIdentifier || message.crashInfo?.rideIdentifier;
+    if (message.rideIdentifier && message.crashInfo?.rideIdentifier && message.rideIdentifier !== message.crashInfo.rideIdentifier) {
+      return reply(false, '炸车报告车次不一致');
+    }
     const pending = pendingCrashRides.get(rideId);
     let ride = pending?.ride || rideRecords.find(record => record.rideId === rideId);
+    // 历史车可能已从缓存淘汰。账本已提交但日文件尚未补写时，以账本中的车次为准。
+    if (!ride && typeof rideId === 'string') {
+      const anchor = Object.values(userAccounts).find(account => Object.hasOwn(account.pendingRideWrites || {}, rideId));
+      ride = anchor?.pendingRideWrites[rideId].ride;
+    }
     if (!ride && typeof rideId === 'string' && /^\d{4}-\d{2}-\d{2}-/.test(rideId)) {
       const day = readRideDay(path.join(rideRecordsDir, rideId.slice(0, 10) + '.json'));
       ride = day.find(record => record.rideId === rideId);
     }
     if (!ride || !body) return reply(false, '未找到可上报的车次');
-    const owned = ride.riders.filter(seat => seat.accountId === sender.accountId);
-    const uid = body.reporter?.uid == null && owned.length === 1 ? owned[0].uid : String(body.reporter?.uid);
-    if (!owned.some(seat => seat.uid === uid)) return reply(false, '无法验证报告席位');
+    const owned = ride.riders.filter(seat => seat.accountId === sender.accountId && isOriginalRideAccount(ride, seat.accountId));
+    const uid = String(body.reporter?.uid ?? (owned.length === 1 ? owned[0].uid : ''));
+    if (!owned.some(seat => String(seat.uid) === uid)) return reply(false, '无法验证报告席位');
     if (ride.status === 'crashed' || ride.crashReports?.length) return reply(true, '该车次已处理');
     if (!(ride.charged || (ride.charged === undefined && ride.status === 'completed'))) {
       return reply(false, '该车次没有已结算的发车记录');
     }
-    const isHost = uid === ride.riders[0].uid;
+    const isHost = uid === String(ride.riders[0].uid);
     const type = body.crashType;
     const isHostReport = type === 'waitForExpectedPlayers' || type === '房主超时未等到预期人数';
     if ((isHost && !isHostReport) || (!isHost && type !== 'playerTimeoutEnterWorld')) {
       return reply(false, '报告类型与参车席位不符');
     }
-    if (pending?.reports.some(r => r.uid === uid)) return reply(true, '此席位报告已记录');
+    if (pending?.reports.some(r => String(r.uid) === uid)) return reply(true, '此席位报告已记录');
     if (pending && Date.now() >= ride.crashDeadline) {
       timerManager.clearTimeout(pending.timeoutId);
       processCrashReports(rideId);
@@ -5115,10 +5188,12 @@ function handleReportCrash(message, socket) {
     const guests = ride.riders.slice(1);
     const report = { accountId: sender.accountId, uid, crashType: type, reportId, reportedAt: Date.now() };
     if (isHost) {
-      const ids = new Set(guests.map(seat => seat.uid));
+      const ids = new Set(guests.map(seat => String(seat.uid)));
       // 旧版按匹配到的名称推测缺席名单，不能据此追责。
-      const entered = body.evidenceVersion === 2 && body.enteredUids;
-      const missing = body.evidenceVersion === 2 && body.missingUids;
+      const readUids = list => body.evidenceVersion === 2 && Array.isArray(list) && list.length <= guests.length &&
+        list.every(id => typeof id === 'string' || Number.isSafeInteger(id)) ? list.map(String) : null;
+      const entered = readUids(body.enteredUids);
+      const missing = readUids(body.missingUids);
       if (Array.isArray(entered) && entered.length > 0 && new Set(entered).size === entered.length &&
           entered.every(id => ids.has(id))) report.enteredUids = entered;
       if (report.enteredUids && Array.isArray(missing)) {
@@ -5134,6 +5209,8 @@ function handleReportCrash(message, socket) {
     Object.assign(ride, patch);
     if (pending) pending.reports = reports;
     else restoreCrashWindow(ride, ++crashReportSequence);
+    log(`炸车报告已记录：${type}，已入场=${report.enteredUids?.join('/') || '未确认'}，缺席=${report.missingUids ? report.missingUids.join('/') || '无' : '未确认'}，收证截止=${new Date(patch.crashDeadline).toISOString()}`,
+      LOG_TYPES.RIDE, { rideId, uid, accountId: sender.accountId });
     reply(true, '炸车报告已记录');
   } catch (error) {
     handleError(error, 'handleReportCrash');
@@ -5141,14 +5218,20 @@ function handleReportCrash(message, socket) {
   }
 }
 
+// 账户删除后同名重新注册，旧车次不能向新账户追补积分或累计责任。
+function isOriginalRideAccount(ride, accountId) {
+  const account = userAccounts[accountId];
+  return account && (!account.registeredAt || account.registeredAt <= ride.createdAt);
+}
+
 function determineFaultUids(ride, reports) {
   const [host, ...guests] = ride.riders;
-  const hostReport = reports.find(report => report.uid === host.uid);
-  if (Array.isArray(hostReport?.missingUids)) return new Set(hostReport.missingUids);
+  const hostReport = reports.find(report => String(report.uid) === String(host.uid));
+  if (Array.isArray(hostReport?.missingUids)) return new Set(hostReport.missingUids.map(String));
   // 房主未能确认缺席名单时，已核实入场的席位排除；其余使用队员各自的入场失败报告。
-  const entered = new Set(hostReport?.enteredUids || []);
-  const failed = new Set(reports.filter(r => r.crashType === 'playerTimeoutEnterWorld' && !entered.has(r.uid)).map(r => r.uid));
-  return guests.length && guests.every(seat => failed.has(seat.uid)) ? new Set([host.uid]) : failed;
+  const entered = new Set((hostReport?.enteredUids || []).map(String));
+  const failed = new Set(reports.filter(r => r.crashType === 'playerTimeoutEnterWorld' && !entered.has(String(r.uid))).map(r => String(r.uid)));
+  return guests.length && guests.every(seat => failed.has(String(seat.uid))) ? new Set([String(host.uid)]) : failed;
 }
 
 /**
@@ -5169,54 +5252,50 @@ function processCrashReports(rideKey) {
     };
     if (atFaultUids.size) {
       const host = ride.riders[0];
-      const hostReport = rideReports.find(report => report.uid === host.uid);
+      const hostReport = rideReports.find(report => String(report.uid) === String(host.uid));
       if (Array.isArray(hostReport?.missingUids)) crashVerdict.reason = 'verified-missing';
-      else if (atFaultUids.has(host.uid)) crashVerdict.reason = 'all-guests-failed';
+      else if (atFaultUids.has(String(host.uid))) crashVerdict.reason = 'all-guests-failed';
       else crashVerdict.reason = 'reported-failures';
     }
 
     // 记录炸车信息日志
     const atFaultUsers = Array.from(atFaultUids).map(uid => {
-      const rider = ride.riders.find(r => r.uid === uid);
+      const rider = ride.riders.find(r => String(r.uid) === uid);
       return rider ? `${rider.username} (${uid})` : uid;
     });
 
-    log(`炸车处理结果: 发车ID ${ride.rideId}, 过错方: ${atFaultUsers.length > 0 ? atFaultUsers.join(', ') : '证据不足，无法确定'}`, LOG_TYPES.RIDE, { rideId: ride.rideId, atFault: atFaultUsers });
-
     // 回退发车时的积分变动并执行补偿
     const updatedAccounts = Object.create(null);
-    const participants = new Set(ride.riders.map(rider => rider.accountId).filter(id => userAccounts[id]));
+    const participants = new Set(ride.riders.map(rider => rider.accountId).filter(id => isOriginalRideAccount(ride, id)));
     for (const accountId of participants) {
       updatedAccounts[accountId] = { ...userAccounts[accountId] };
     }
 
     const pointChanges = [];
-    function adjustPoints(accountId, change, description) {
+    function adjustPoints(accountId, change, kind) {
       if (!participants.has(accountId)) return;
-      const account = updatedAccounts[accountId];
-      account.points = (account.points || 0) + change;
-      pointChanges.push({ accountId, points: account.points, change, description });
+      pointChanges.push(applyPointChange(updatedAccounts[accountId], kind, change, { accountId }));
     }
 
     // 旧版仅已完成的车次可按当时的基础计费规则还原；首程奖励保留。
     const basePoints = ride.basePoints ?? (ride.charged === undefined && ride.status === 'completed'
       ? basePointDeltas(ride.riders) : {});
     for (const [id, base] of Object.entries(basePoints)) {
-      adjustPoints(id, -base, `炸车退还原基础积分: ${id}`);
+      adjustPoints(id, -base, 'refund');
     }
 
     // 3. 过错方补偿：过错方-6分，其余人+2分，每个账户只处理一次。
     const atFaultAccountIds = new Set();
     for (const uid of atFaultUids) {
-      const rider = ride.riders.find(rider => rider.uid === uid);
+      const rider = ride.riders.find(rider => String(rider.uid) === uid);
       if (rider?.accountId) atFaultAccountIds.add(rider.accountId);
     }
     for (const accountId of participants) {
       if (!atFaultAccountIds.size) break;
       if (atFaultAccountIds.has(accountId)) {
-        adjustPoints(accountId, -6, `炸车补偿: 过错方 ${accountId} 扣除 6 分`);
+        adjustPoints(accountId, -6, 'penalty');
       } else {
-        adjustPoints(accountId, 2, `炸车补偿: 非过错方 ${accountId} 获得 2 分`);
+        adjustPoints(accountId, 2, 'compensation');
       }
     }
 
@@ -5225,7 +5304,7 @@ function processCrashReports(rideKey) {
     if (currentProcessRideIds.has(ride.rideId)) {
       for (const accountId of atFaultAccountIds) {
         const account = userAccounts[accountId];
-        if (!account || account.isFrozen) continue;
+        if (!participants.has(accountId) || account.isFrozen) continue;
         const state = crashFreezeState.get(account) || { count: 0, ignoredThrough: 0 };
         if (firstReportSequence <= state.ignoredThrough) continue;
 
@@ -5241,6 +5320,7 @@ function processCrashReports(rideKey) {
     // 判责结论、积分和自动冻结一起落盘。写入失败时保留待判车次，重试不会重复计数或扣分。
     try {
       commitRidePoints(ride, { status: 'crashed', crashReports: rideReports, crashVerdict,
+        pointEntries: [...(ride.pointEntries || []), ...pointChanges],
         pendingCrashReports: [], crashDeadline: null }, updatedAccounts);
     } catch (error) {
       pending.timeoutId = timerManager.setTimeout(() => processCrashReports(rideKey), 2 * 60 * 1000);
@@ -5251,8 +5331,16 @@ function processCrashReports(rideKey) {
     }
     pendingCrashRides.delete(rideKey);
 
-    for (const { accountId, points, change, description } of pointChanges) {
-      log(`${description}，当前积分: ${points}`, LOG_TYPES.POINTS, { accountId, points, change });
+    log(`炸车处理结果: 发车ID ${ride.rideId}, 过错方: ${atFaultUsers.length ? atFaultUsers.join(', ') : '证据不足，无法确定'}，依据=${crashVerdict.reason}`,
+      LOG_TYPES.RIDE, { rideId: ride.rideId });
+    const reasons = { refund: '炸车退还原基础积分', penalty: '炸车补偿：过错方扣分', compensation: '炸车补偿：非过错方加分' };
+    for (const { accountId, before, after, kind } of pointChanges) {
+      logPointsChange(accountId, before, after, reasons[kind], ride);
+    }
+    for (const accountId of participants) {
+      const state = countsToCommit.get(userAccounts[accountId]);
+      if (state) log(`有责炸车计数：本轮累计=${state.count}`, LOG_TYPES.RIDE, { rideId: rideKey, accountId });
+      sendAccountState(accountId);
     }
     for (const accountId of newlyFrozen) {
       const { count } = crashFreezeState.get(userAccounts[accountId]);
@@ -5336,40 +5424,16 @@ function handleGetRoomsStatus(socket) {
     };
   });
 
-  // 构建所有在线用户列表
-  const allOnlineItems = [];
-  for (const [roomName, roomData] of roomUsers.entries()) {
-    if (roomData && roomData.users) {
-      roomData.users.forEach(user => {
-        // 查找该用户的连接信息，获取 connectionId
-        let connectionId = '连接';
-        if (user.socketId) {
-          const connData = getConnectionByAccountIdAndSocketId(user.accountId, user.socketId);
-          if (connData) {
-            connectionId = connData.connectionId || '连接';
-          }
-        }
-        
-        allOnlineItems.push({
-          accountId: user.accountId,
-          username: user.username,
-          uid: user.uid,
-          room: roomName,
-          notHost: user.notHost,
-          connectionId: connectionId,
-          socketId: user.socketId,
-          isCurrentSocket: user.socketId === socket.id
-        });
-      });
-    }
-  }
+  // 私有排队列表的范围及字段与主动推送一致，房间概览仍由 roomsStatus 提供。
+  const allOnlineItems = socketData ? collectUserOnlineItems(userAccountId, socket.id) : [];
 
   socket.emit('message', {
     type: 'rooms-status',
     data: roomsStatus,
-    allOnlineItems: allOnlineItems
+    allOnlineItems,
+    ...(socketData?.connection?.isMobile ? { pendingRequeues: mobileRequeueItems(userAccountId) } : {})
   });
-  log(`发送房间状态给客户端，包含 ${Object.keys(roomsStatus).length} 个房间，${allOnlineItems.length} 个在线用户`);
+  log(`发送房间状态给客户端，包含 ${Object.keys(roomsStatus).length} 个房间，${allOnlineItems.length} 个在线用户`, LOG_TYPES.DEBUG);
 }
 
 /**
@@ -5439,12 +5503,13 @@ function sendRoomsStatusToAll() {
       socket.emit('message', {
         type: 'rooms-status',
         data: roomsStatus,
-        allOnlineItems: allOnlineItems
+        allOnlineItems,
+        ...(connData.isMobile ? { pendingRequeues: mobileRequeueItems(connData.accountId) } : {})
       });
     }
   }
 
-  log('发送房间状态给活跃客户端');
+  log('发送房间状态给活跃客户端', LOG_TYPES.DEBUG);
 }
 
 /**
@@ -5471,7 +5536,7 @@ function handleGetPointsRanking(socket) {
     data: ranking
   });
 
-  log(`发送积分排行榜数据给客户端，包含 ${ranking.length} 个用户`);
+  log(`发送积分排行榜数据给客户端，包含 ${ranking.length} 个用户`, LOG_TYPES.DEBUG);
 }
 
 /**
@@ -5491,34 +5556,26 @@ function handleGetMyRideRecords(message, socket) {
     return;
   }
 
-  if (!accountId) {
-    socket.emit('message', {
-      type: 'my-ride-records',
-      success: false,
-      message: '缺少账户ID'
-    });
-    return;
-  }
-
-  // 筛选该用户参与的发车记录
-  const myRecords = rideRecords.filter(record => {
-    if (!record.riders || !Array.isArray(record.riders)) {
-      return false;
-    }
-    // 检查用户是否在发车记录的骑手中
-    return record.riders.some(rider => rider.accountId === accountId);
-  });
+  // 用户端只返回当前账号的流水，不能随车次下发其他人的余额。
+  const myRecords = rideRecords.filter(record =>
+    isOriginalRideAccount(record, accountId) && record.riders?.some(rider => rider.accountId === accountId)
+  ).map(({ pointEntries = [], ...record }) => ({
+    ...record,
+    myPointChanges: socketData.isAdmin ? [] : pointEntries.filter(entry => entry.accountId === accountId)
+      .map(({ accountId: _, ...entry }) => entry)
+  }));
 
   // 按时间倒序排列（最新的在前）
   myRecords.sort((a, b) => b.createdAt - a.createdAt);
 
   socket.emit('message', {
     type: 'my-ride-records',
+    accountId,
     success: true,
     data: myRecords
   });
 
-  log(`发送发车记录给用户 ${accountId}，共 ${myRecords.length} 条记录`);
+  log(`发送发车记录给用户 ${accountId}，共 ${myRecords.length} 条记录`, LOG_TYPES.DEBUG);
 }
 
 /**
@@ -5563,11 +5620,14 @@ async function handleEditUserPoints(message, socket) {
   const oldPoints = account.points || 0;
   const receipts = account.pointAdjustments || {};
   if (Object.hasOwn(receipts, operationId)) {
-    if (receipts[operationId] !== pointsChange) return emitSocketError(socket, '该操作编号已用于其他调分');
+    const saved = receipts[operationId];
+    if ((typeof saved === 'number' ? saved : saved.change) !== pointsChange) return emitSocketError(socket, '该操作编号已用于其他调分');
     socket.emit('message', { type: 'success', operationId, message: '该次积分操作已完成' });
     return;
   }
-  const updated = { ...account, points: oldPoints + pointsChange, pointAdjustments: { ...receipts, [operationId]: pointsChange } };
+  const updated = { ...account };
+  const entry = applyPointChange(updated, 'admin', pointsChange, { change: pointsChange });
+  updated.pointAdjustments = { ...receipts, [operationId]: entry };
   saveDataSync(USER_ACCOUNTS_FILE, { ...userAccounts, [accountId]: updated });
   Object.assign(account, updated);
 
@@ -5578,7 +5638,8 @@ async function handleEditUserPoints(message, socket) {
     message: `用户 ${accountId} 的积分已更新，从 ${oldPoints} 变为 ${account.points}`
   });
 
-  log(`用户 ${accountId} 的积分已更新，从 ${oldPoints} 变为 ${account.points}`);
+  logPointsChange(accountId, oldPoints, account.points, `管理调分，操作编号=${operationId}，管理员=${getConnectionBySocketId(socket.id).accountId}`);
+  sendAccountState(accountId);
 }
 
 
@@ -5624,7 +5685,7 @@ function handleGetAllAccounts(socket) {
     type: 'all-accounts',
     data: accounts
   });
-  log('发送所有用户列表给管理员');
+  log('发送所有用户列表给管理员', LOG_TYPES.DEBUG);
 }
 
 /**
@@ -5702,6 +5763,24 @@ async function handleUpdateRoomPermission(data, socket) {
 
   saveDataSync(USER_ACCOUNTS_FILE, { ...userAccounts, [accountId]: { ...account, rooms: updatedRooms } });
   account.rooms = updatedRooms;
+  if (!isGranted) {
+    RideManager.stopLaunchRecoveries(seat => seat.accountId === accountId, '房间权限已移除', room);
+    for (const [uid, pending] of RideManager.pendingOnlineRequests) {
+      if (pending.accountId !== accountId) continue;
+      pending.byRoom.delete(room);
+      if (!pending.byRoom.size) RideManager.pendingOnlineRequests.delete(uid);
+    }
+    for (const [rideId, ride] of RideManager.activeRides) {
+      ride.removedUsersCache = ride.removedUsersCache.filter(item => item.user.accountId !== accountId || item.originalRoom !== room);
+      if (ride.roomName === room && !ride.record.charged && ride.riders.some(seat => seat.accountId === accountId)) {
+        RideManager.handleRideCancel(rideId, '参车账户房间权限已移除');
+      }
+    }
+    const queued = roomUsers.get(room)?.users.filter(item => item.accountId === accountId) || [];
+    for (const item of queued) {
+      handleUserOffline({ room, uid: item.uid, operatorAccountId: accountId, reason: '房间权限已移除' }, null);
+    }
+  }
   socket.emit('message', {
     type: 'permission-updated',
     accountId,
@@ -5710,7 +5789,7 @@ async function handleUpdateRoomPermission(data, socket) {
     message: isGranted ? '房间权限已添加' : '房间权限已移除'
   });
   resetDataChangeTimer();
-  log(`更新用户 ${accountId} 的房间 ${room} 权限为 ${isGranted}`);
+  log(`更新用户 ${accountId} 的房间 ${room} 权限为 ${isGranted}`, LOG_TYPES.ADMIN);
 }
 
 /**
@@ -5728,7 +5807,7 @@ function handleGetAllRooms(socket) {
     type: 'all-rooms',
     data: roomNames
   });
-  log('发送所有房间列表给客户端');
+  log('发送所有房间列表给客户端', LOG_TYPES.DEBUG);
 }
 
 /**
@@ -5798,7 +5877,7 @@ function handleToggleUserStatus(data, socket) {
     reason: '管理员强制下线'
   }, socket);
 
-  log(`管理员强制下线用户 ${uid} 在房间 ${roomName}`);
+  log(`管理员强制下线用户 ${uid} 在房间 ${roomName}`, LOG_TYPES.ADMIN);
 }
 
 
@@ -6030,6 +6109,10 @@ function setupDailyOfflineTask() {
   // 执行下线任务
   async function executeOfflineTask() {
     log('开始执行每天凌晨4点的自动下线任务', LOG_TYPES.CLEANUP);
+    RideManager.stopLaunchRecoveries(() => true, '凌晨自动下线');
+    RideManager.pendingOnlineRequests.clear();
+    // 已下发的车仍可正常结算，但清场后再取消不能恢复凌晨四点前的排队项。
+    for (const ride of RideManager.activeRides.values()) ride.removedUsersCache = [];
 
     // 清除60天前的日志和发车记录文件
     cleanupOldFiles();
@@ -6051,6 +6134,7 @@ function setupDailyOfflineTask() {
     }
 
     // 发车历史由容量上限管理；待判责报告和冻结计数持续到实际重启。
+    sendRoomsStatusToAll();
     log('自动下线任务执行完成', LOG_TYPES.CLEANUP);
 
     // 安排下一次执行
@@ -6111,8 +6195,8 @@ function finishServerRestart(error) {
 }
 
 async function executeServerRestart() {
-  if (RideManager.activeRides.size > 0) {
-    log(`发现 ${RideManager.activeRides.size} 个正在进行的发车任务，延迟重启`, LOG_TYPES.INFO, { activeRides: RideManager.activeRides.size });
+  if (RideManager.activeRides.size || RideManager.launchRecoveries.size) {
+    log(`等待 ${RideManager.activeRides.size} 辆发车和 ${RideManager.launchRecoveries.size} 个取消车席位处理完毕再重启`, LOG_TYPES.INFO);
     timerManager.setTimeout(executeServerRestart, 30000);
     return;
   }
@@ -6210,7 +6294,7 @@ app.get('/api/version', (req, res) => {
  */
 function handleCheckVersion(socket) {
   try {
-    log(`处理版本检查请求, socketId: ${socket.id}`, LOG_TYPES.VERSION);
+    log(`处理版本检查请求, socketId: ${socket.id}`, LOG_TYPES.DEBUG);
     // 返回最新版本号
     socket.emit('message', {
       type: 'version-check-result',
@@ -6220,7 +6304,7 @@ function handleCheckVersion(socket) {
         serverVersion: SERVER_VERSION
       }
     });
-    log(`发送版本信息给客户端, 客户端版本: ${versions.clientVersion}, 团购版本: ${versions.groupPurchasingVersion}`, LOG_TYPES.VERSION);
+    log(`发送版本信息给客户端, 客户端版本: ${versions.clientVersion}, 团购版本: ${versions.groupPurchasingVersion}`, LOG_TYPES.DEBUG);
   } catch (error) {
     handleError(error, 'handleCheckVersion');
   }
@@ -6241,7 +6325,7 @@ function getServerUrl() {
  */
 function handleGetVersions(socket) {
   try {
-    log(`处理获取版本信息请求, socketId: ${socket.id}`, LOG_TYPES.INFO);
+    log(`处理获取版本信息请求, socketId: ${socket.id}`, LOG_TYPES.DEBUG);
     socket.emit('message', {
       type: 'versions-result',
       data: {
@@ -6266,7 +6350,7 @@ async function handleUpdateVersions(data, socket) {
   try {
     if (!requireAdmin(socket)) return;
     const { clientVersion, groupPurchasingVersion } = data;
-    log(`处理更新版本信息请求, socketId: ${socket.id}`, LOG_TYPES.INFO);
+    log(`处理更新版本信息请求, socketId: ${socket.id}`, LOG_TYPES.DEBUG);
 
     if ((clientVersion !== undefined && !isValidVersion(clientVersion)) ||
         (groupPurchasingVersion !== undefined && !isValidVersion(groupPurchasingVersion))) {
@@ -6326,7 +6410,7 @@ async function handleUploadClientPackage(data, socket) {
       return;
     }
     
-    log(`处理上传用户端安装包: ${fileName}, isFirstChunk: ${isFirstChunk}, isLastChunk: ${isLastChunk}, socketId: ${socket.id}`, LOG_TYPES.INFO);
+    log(`处理上传用户端安装包: ${fileName}, isFirstChunk: ${isFirstChunk}, isLastChunk: ${isLastChunk}, socketId: ${socket.id}`, LOG_TYPES.DEBUG);
 
     const storage = uploadStorage.clientPackage;
 
@@ -6356,8 +6440,6 @@ async function handleUploadClientPackage(data, socket) {
         emitSocketError(socket, '上传分片不完整', requestType);
         return;
       }
-      downloadLocks.client = false;
-      log(`用户端下载已解锁`, LOG_TYPES.INFO);
       const filePath = path.join(__dirname, 'client', 'mojang.zip');
       const tempPath = `${filePath}.${process.pid}.tmp`;
       fs.writeFileSync(tempPath, fullBuffer);
@@ -6372,7 +6454,7 @@ async function handleUploadClientPackage(data, socket) {
         }
       });
 
-      log(`用户端安装包已更新: ${filePath}, 大小: ${fullBuffer.length} bytes`, LOG_TYPES.INFO);
+      log(`用户端安装包已更新，下载已解锁，大小: ${fullBuffer.length} bytes`, LOG_TYPES.FILE, { socketId: socket.id });
     } else {
       socket.emit('message', {
         type: 'upload-progress',
@@ -6412,7 +6494,7 @@ async function handleUploadGroupPurchasingPackage(data, socket) {
       return;
     }
     
-    log(`处理上传团购安装包: ${fileName}, isFirstChunk: ${isFirstChunk}, isLastChunk: ${isLastChunk}, socketId: ${socket.id}`, LOG_TYPES.INFO);
+    log(`处理上传团购安装包: ${fileName}, isFirstChunk: ${isFirstChunk}, isLastChunk: ${isLastChunk}, socketId: ${socket.id}`, LOG_TYPES.DEBUG);
 
     const storage = uploadStorage.groupPurchasingPackage;
 
@@ -6442,8 +6524,6 @@ async function handleUploadGroupPurchasingPackage(data, socket) {
         emitSocketError(socket, '上传分片不完整', requestType);
         return;
       }
-      downloadLocks.groupPurchasing = false;
-      log(`团购下载已解锁`, LOG_TYPES.INFO);
       const filePath = path.join(__dirname, 'JsScript', 'ArtifactsGroupPurchasing.zip');
       const tempPath = `${filePath}.${process.pid}.tmp`;
       fs.writeFileSync(tempPath, fullBuffer);
@@ -6458,7 +6538,7 @@ async function handleUploadGroupPurchasingPackage(data, socket) {
         }
       });
 
-      log(`团购安装包已更新: ${filePath}, 大小: ${fullBuffer.length} bytes`, LOG_TYPES.INFO);
+      log(`团购安装包已更新，下载已解锁，大小: ${fullBuffer.length} bytes`, LOG_TYPES.FILE, { socketId: socket.id });
     } else {
       socket.emit('message', {
         type: 'upload-progress',
@@ -6474,263 +6554,41 @@ async function handleUploadGroupPurchasingPackage(data, socket) {
   }
 }
 
-/**
- * 从 asar 二进制中提取指定文件列表的源码内容（无需外部依赖）
- * asar 格式: [4字节 header长度(uint32 LE)][JSON header][padding][文件数据体]
- */
-function extractAsarSources(asarBuffer, wantedFiles) {
-  try {
-    // 新版 asar 格式可能有额外的整数头（多个 uint32），直接扫描 { 定位 JSON
-    const jsonStart = asarBuffer.indexOf('{', 0, 'utf8');
-    if (jsonStart === -1) {
-      log(`extractAsarSources: 未找到 JSON 起始位置`, LOG_TYPES.ERROR);
-      return null;
-    }
-    log(`extractAsarSources: JSON 起始偏移=${jsonStart}, bufferSize=${asarBuffer.length}`, LOG_TYPES.DEBUG);
-    
-    // 从 JSON 起始位置读取，找到完整的 } 作为结尾
-    const jsonStr = asarBuffer.toString('utf8', jsonStart);
-    let depth = 0;
-    let jsonEnd = -1;
-    for (let i = 0; i < jsonStr.length; i++) {
-      if (jsonStr[i] === '{') depth++;
-      else if (jsonStr[i] === '}') {
-        depth--;
-        if (depth === 0) { jsonEnd = jsonStart + i; break; }
-      }
-    }
-    if (jsonEnd === -1) {
-      log(`extractAsarSources: 未找到 JSON 结尾的 }`, LOG_TYPES.ERROR);
-      return null;
-    }
-    log(`extractAsarSources: JSON 结尾偏移=${jsonEnd}`, LOG_TYPES.DEBUG);
-    
-    // JSON header 按 4 字节对齐
-    const headerEnd = ((jsonEnd + 1 + 3) & ~3);
-    const header = JSON.parse(jsonStr.substring(0, jsonEnd + 1 - jsonStart));
-    
-    // body 起始偏移 = headerEnd（按 4 对齐后）
-    const bodyOffset = headerEnd;
-    log(`extractAsarSources: bodyOffset=${bodyOffset}`, LOG_TYPES.DEBUG);
-    
-    // 递归查找文件
-    function findFiles(node, path = '', files = {}) {
-      if (node.files) {
-        for (const [name, info] of Object.entries(node.files)) {
-          const fullPath = path ? `${path}/${name}` : name;
-          if (info.files) {
-            findFiles(info, fullPath, files);
-          } else {
-            const offset = parseInt(info.offset);
-            const size = parseInt(info.size);
-            files[fullPath] = { offset: bodyOffset + offset, size };
-            log(`extractAsarSources: 找到文件 ${fullPath}, offset=${bodyOffset + offset}, size=${size}`, LOG_TYPES.DEBUG);
-          }
-        }
-      }
-      return files;
-    }
-    
-    const fileMap = findFiles(header);
-    log(`extractAsarSources: 找到文件列表: ${Object.keys(fileMap).join(', ')}`, LOG_TYPES.DEBUG);
-    
-    let combinedSource = '';
-    for (const name of wantedFiles) {
-      let info = fileMap[name];
-      if (!info) {
-        for (const [fullPath, fi] of Object.entries(fileMap)) {
-          if (fullPath.endsWith('/' + name) || fullPath === name) {
-            info = fi;
-            break;
-          }
-        }
-      }
-      if (info) {
-        const content = asarBuffer.toString('utf8', info.offset, info.offset + info.size);
-        log(`extractAsarSources: 读取文件 ${name}, offset=${info.offset}, size=${info.size}, 内容前50字符=${content.substring(0, 50)}`, LOG_TYPES.DEBUG);
-        combinedSource += content;
-      } else {
-        log(`extractAsarSources: 未找到文件 ${name}`, LOG_TYPES.WARN);
-      }
-    }
-    
-    if (!combinedSource) {
-      return null;
-    }
-    log(`extractAsarSources: 合并源码长度=${combinedSource.length}`, LOG_TYPES.DEBUG);
-    return combinedSource;
-  } catch (e) {
-    log(`extractAsarSources 异常: ${e.message}`, LOG_TYPES.ERROR);
-    return null;
-  }
-}
-
-/**
- * 处理上传 app.asar
- */
-async function handleUploadAsar(data, socket) {
-  const requestType = 'upload-asar';
-  try {
-    if (!requireAdmin(socket)) return;
-    const { fileName, fileData, isFirstChunk, isLastChunk, offset, totalSize, version } = data;
-    
-    if (fileName !== 'app.asar') {
-      emitSocketError(socket, '文件名必须为 app.asar', requestType);
-      return;
-    }
-    
-    if (!isValidVersion(version)) {
-      emitSocketError(socket, '版本号格式无效', requestType);
-      return;
-    }
-
-    const storageKey = `asar_${version}`;
-    if (!uploadStorage[storageKey]) {
-      uploadStorage[storageKey] = { chunks: [] };
-    }
-    const storage = uploadStorage[storageKey];
-
-    if (!validateUploadChunk(data, storage, 'app.asar', socket)) {
-      if (!storage.ownerSocketId && isValidVersion(version)) resetUploadStorage(`asar_${version}`);
-      emitSocketError(socket, '上传分片无效、已过期或未按顺序上传', requestType);
-      return;
-    }
-    const currentChunk = storage.chunks[storage.chunks.length - 1].data;
-    await scheduleUploadIngress(storage, storageKey, socket.id, Buffer.byteLength(fileData, 'utf8'), isLastChunk);
-
-    socket.emit('message', {
-      type: 'upload-progress',
-      data: { progress: Math.round(((offset + currentChunk.length) / totalSize) * 100) }
-    });
-
-    if (isLastChunk) {
-      const fullBuffer = assembleUploadBuffer(storage);
-      if (!fullBuffer) {
-        resetUploadStorage(storageKey);
-        emitSocketError(socket, '上传分片不完整', requestType);
-        return;
-      }
-      
-      const versionDir = path.join(ASAR_DIR, version);
-      if (!fs.existsSync(versionDir)) {
-        fs.mkdirSync(versionDir, { recursive: true });
-      }
-      const filePath = path.join(versionDir, 'app.asar');
-      const tempPath = `${filePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tempPath, fullBuffer);
-      fs.renameSync(tempPath, filePath);
-      
-      // 从 asar 中提取源码并保存 source.txt（纯 Node.js 解析，无需额外依赖）
-      const sourceText = extractAsarSources(fullBuffer, ['index.html', 'main.js', 'preload.js']);
-      if (sourceText) {
-        const sourcePath = path.join(versionDir, 'source.txt');
-        const sourceTempPath = `${sourcePath}.${process.pid}.tmp`;
-        fs.writeFileSync(sourceTempPath, sourceText, 'utf8');
-        fs.renameSync(sourceTempPath, sourcePath);
-        log(`从 app.asar 中提取源码成功，保存到 ${sourcePath}，大小: ${sourceText.length} 字符`, LOG_TYPES.INFO);
-      } else {
-        log(`警告: 无法从版本 ${version} 的 app.asar 中提取源码（extractAsarSources 返回 null）`, LOG_TYPES.ERROR);
-      }
-      
-      resetUploadStorage(storageKey);
-
-      socket.emit('message', {
-        type: 'upload-asar-result',
-        data: { success: true, message: `版本 ${version} 的 app.asar 上传成功` }
-      });
-      log(`app.asar 已上传: ${filePath}, 大小: ${fullBuffer.length} bytes`, LOG_TYPES.ADMIN);
-    }
-  } catch (error) {
-    if (data && isValidVersion(data.version)) resetUploadStorage(`asar_${data.version}`);
-    handleError(error, 'handleUploadAsar');
-    emitSocketError(socket, '上传 app.asar 失败', requestType);
-  }
-}
-
 // 应用带宽限制中间件
 app.use(bandwidthLimitMiddleware);
 
-// 兼容旧客户端的用户端安装包路径，仅暴露明确文件
-app.get('/server/client/mojang.zip', (req, res) => {
-  if (downloadLocks.client) {
-    return res.status(503).json({ error: 'download-locked', message: '正在上传中，请稍后再试' });
-  }
-  res.sendFile(path.join(__dirname, 'client', 'mojang.zip'));
-});
-
-// 用户端下载中间件（带下载锁检查和跟踪）
-app.use('/client/mojang.zip', (req, res, next) => {
-  if (downloadLocks.client) {
-    log(`用户端下载被锁定，拒绝请求`, LOG_TYPES.WARN);
-    return res.status(503).json({
-      error: 'download-locked',
-      message: '正在上传中，请稍后再试'
+// 新旧下载路径共用锁及跟踪。响应正常结束也会触发 close，每个请求只记录一次最终结果。
+function servePackage(type, folder, fileName) {
+  const label = type === 'client' ? '用户端' : '团购';
+  return (req, res) => {
+    if (downloadLocks[type]) {
+      log(`${label}下载被锁定，拒绝请求`, LOG_TYPES.WARN);
+      return res.status(503).json({ error: 'download-locked', message: '正在上传中，请稍后再试' });
+    }
+    const id = crypto.randomBytes(12).toString('hex');
+    activeDownloads.set(id, { id, type, startTime: Date.now(), response: res });
+    log(`${label}下载开始: ${id} ${req.method} ${req.path}`, LOG_TYPES.FILE);
+    function finish() {
+      if (!activeDownloads.delete(id)) return;
+      const code = res.statusCode;
+      const ok = code >= 200 && code < 400;
+      const result = !res.writableFinished ? '中断' : !ok ? '失败' :
+        req.method === 'HEAD' || code === 304 ? '检查完成' : code === 206 ? '分段完成' : '完成';
+      log(`${label}下载${result}: ${id} HTTP ${code}`, ok && res.writableFinished ? LOG_TYPES.FILE : LOG_TYPES.WARN);
+    }
+    res.once('finish', finish);
+    res.once('close', finish);
+    res.sendFile(path.join(__dirname, folder, fileName), error => {
+      if (!error || res.destroyed || !activeDownloads.has(id)) return;
+      if (res.headersSent) return res.destroy();
+      res.status(error.statusCode || error.status || 500).end();
     });
-  }
-  
-  // 生成唯一下载ID
-  const downloadId = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-  const downloadInfo = {
-    id: downloadId,
-    type: 'client',
-    startTime: Date.now(),
-    response: res
   };
-  
-  // 存储下载信息
-  activeDownloads.set(downloadId, downloadInfo);
-  
-  // 监听响应结束事件，清理下载信息
-  res.on('finish', () => {
-    activeDownloads.delete(downloadId);
-    log(`用户端下载完成: ${downloadId}`, LOG_TYPES.INFO);
-  });
-  
-  // 监听响应关闭事件，清理下载信息
-  res.on('close', () => {
-    activeDownloads.delete(downloadId);
-    log(`用户端下载中断: ${downloadId}`, LOG_TYPES.INFO);
-  });
-  
-  next();
-});
+}
 
-// 团购下载中间件（带下载锁检查和跟踪）
-app.use('/JsScript/ArtifactsGroupPurchasing.zip', (req, res, next) => {
-  if (downloadLocks.groupPurchasing) {
-    log(`团购下载被锁定，拒绝请求`, LOG_TYPES.WARN);
-    return res.status(503).json({
-      error: 'download-locked',
-      message: '正在上传中，请稍后再试'
-    });
-  }
-  
-  // 生成唯一下载ID
-  const downloadId = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-  const downloadInfo = {
-    id: downloadId,
-    type: 'groupPurchasing',
-    startTime: Date.now(),
-    response: res
-  };
-  
-  // 存储下载信息
-  activeDownloads.set(downloadId, downloadInfo);
-  
-  // 监听响应结束事件，清理下载信息
-  res.on('finish', () => {
-    activeDownloads.delete(downloadId);
-    log(`团购下载完成: ${downloadId}`, LOG_TYPES.INFO);
-  });
-  
-  // 监听响应关闭事件，清理下载信息
-  res.on('close', () => {
-    activeDownloads.delete(downloadId);
-    log(`团购下载中断: ${downloadId}`, LOG_TYPES.INFO);
-  });
-  
-  next();
-});
+app.get(['/server/client/mojang.zip', '/client/mojang.zip'], servePackage('client', 'client', 'mojang.zip'));
+app.get('/JsScript/ArtifactsGroupPurchasing.zip',
+  servePackage('groupPurchasing', 'JsScript', 'ArtifactsGroupPurchasing.zip'));
 
 // 额外的静态文件服务，确保 /client 路径也能访问
 app.use('/client', express.static(path.join(__dirname, 'client')));
@@ -6780,14 +6638,164 @@ function handleGetLogFiles(socket) {
       type: 'log-files',
       data: files
     });
-    log('发送日志文件列表给管理员');
+    log('发送日志文件列表给管理员', LOG_TYPES.DEBUG);
   } catch (error) {
     socket.emit('message', {
       type: 'error',
       message: '获取日志文件列表失败'
     });
-    log(`获取日志文件列表失败: ${error.message}`);
+    log(`获取日志文件列表失败: ${error.message}`, LOG_TYPES.ERROR);
   }
+}
+
+// 只保留每个管理连接当前的查询和命中位置。日志追加时沿用第一次查询的文件长度。
+const activeLogQueries = new WeakMap();
+const logSearchIndexes = new WeakMap();
+const LOG_BLOCK_BYTES = 32 * 1024;
+const LOG_LINE_LIMIT = 1024 * 1024;
+
+// 正向、反向读取都以完整行作为边界。先拼接字节再解码，避免截断中文和跨块的 CRLF。
+async function scanLogLines(file, start, end, reverse, isCurrent, visit) {
+  let offset = reverse ? end : start;
+  let carry = Buffer.alloc(0);
+  function emit(buffer, position) {
+    if (buffer.length > LOG_LINE_LIMIT) throw new Error('LOG_LINE_TOO_LONG');
+    return visit(buffer.toString('utf8').replace(/\r?\n$/, ''), position, buffer.length);
+  }
+  while (reverse ? offset > start : offset < end) {
+    if (!isCurrent()) return;
+    const length = Math.min(reverse ? offset - start : end - offset, LOG_BLOCK_BYTES);
+    const position = reverse ? offset - length : offset;
+    const block = Buffer.allocUnsafe(length);
+    const { bytesRead } = await file.read(block, 0, length, position);
+    if (bytesRead !== length) throw new Error('LOG_CHANGED');
+    if (reverse) {
+      const data = carry.length ? Buffer.concat([block, carry]) : block;
+      let tail = data.length;
+      while (tail > 1) {
+        const lf = data.lastIndexOf(10, tail - 2);
+        if (lf < 0) break;
+        if (!emit(data.subarray(lf + 1, tail), position + lf + 1)) return;
+        tail = lf + 1;
+      }
+      carry = data.subarray(0, tail);
+      offset = position;
+    } else {
+      const data = carry.length ? Buffer.concat([carry, block]) : block;
+      const base = position - carry.length;
+      let head = 0;
+      for (let lf = data.indexOf(10); lf >= 0; lf = data.indexOf(10, head)) {
+        if (!emit(data.subarray(head, lf + 1), base + head)) return;
+        head = lf + 1;
+      }
+      carry = data.subarray(head);
+      offset += length;
+    }
+    if (carry.length > LOG_LINE_LIMIT) throw new Error('LOG_LINE_TOO_LONG');
+  }
+  if (carry.length && isCurrent()) emit(carry, reverse ? start : end - carry.length);
+}
+
+function matchesLogEvent(line, event) {
+  return event === 'all' || /^\[\d{1,2}:\d{2}:\d{2}\] \[([A-Z]+)\]/.exec(line)?.[1] === event;
+}
+
+// 与文本查看器相同，按从前到后、不重叠的字面匹配计数，同一行可有多处命中。
+async function getLogSearchIndex(file, filePath, query, size, isCurrent, socket) {
+  const { event, keyword } = query;
+  const cached = socket && logSearchIndexes.get(socket);
+  if (query.snapshot != null && cached?.filePath === filePath && cached.size === size &&
+      cached.event === event && cached.keyword === keyword) return cached;
+
+  const index = { filePath, event, keyword, size, offsets: [], counts: [], total: 0 };
+  await scanLogLines(file, 0, size, false, isCurrent, (line, offset) => {
+    if (!matchesLogEvent(line, event)) return true;
+    const prior = index.total;
+    for (let at = line.indexOf(keyword); at >= 0; at = line.indexOf(keyword, at + keyword.length)) index.total++;
+    if (index.total !== prior) {
+      index.offsets.push(offset);
+      index.counts.push(index.total);
+    }
+    return true;
+  });
+  if (socket && isCurrent()) logSearchIndexes.set(socket, index);
+  return index;
+}
+
+function lowerLogBound(values, target) {
+  let low = 0, high = values.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (values[mid] < target) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+async function readLogPage(filePath, query, isCurrent, socket) {
+  const { before, after, event, keyword, match } = query;
+  const file = await fs.promises.open(filePath, 'r');
+  try {
+    const { size } = await file.stat();
+    const snapshot = query.snapshot ?? size;
+    const end = before ?? snapshot;
+    if (snapshot > size || end > snapshot || after > snapshot) return { error: '日志文件已变更，请刷新' };
+    if (socket && !keyword) logSearchIndexes.delete(socket);
+    const index = keyword && query.searchMode
+      ? await getLogSearchIndex(file, filePath, query, snapshot, isCurrent, socket) : null;
+    if (!isCurrent()) return null;
+    const total = index?.total || 0;
+    const rows = [];
+    let first = snapshot, nextBefore = null, nextAfter = null;
+    const limit = query.bulk ? 2000 : 200;
+    const byteLimit = query.bulk ? 192 * 1024 : 64 * 1024;
+    async function collect(start, stop, reverse, count, bytes) {
+      let taken = 0, used = 0;
+      await scanLogLines(file, start, stop, reverse, isCurrent, (line, offset, length) => {
+        if (!matchesLogEvent(line, event)) return true;
+        if (keyword && query.searchMode !== 'context' && !line.includes(keyword)) return true;
+        if (taken >= count || (taken && used + length > bytes)) {
+          if (reverse) nextBefore = offset + length;
+          else nextAfter = offset;
+          return false;
+        }
+        rows.push(line);
+        used += length;
+        taken++;
+        first = Math.min(offset, first);
+        return true;
+      });
+      if (reverse) rows.reverse();
+    }
+    if (match != null && total) {
+      if (match > total) return { error: '匹配位置已变更，请刷新' };
+      const center = index.offsets[lowerLogBound(index.counts, match)];
+      await collect(0, center, true, 100, byteLimit / 2);
+      await collect(center, snapshot, false, 100, byteLimit / 2);
+    } else if (after != null) {
+      await collect(after, snapshot, false, limit, byteLimit);
+    } else if (!index || total || query.searchMode === 'context') {
+      await collect(0, end, true, limit, byteLimit);
+    }
+    if (!isCurrent()) return null;
+    const hitBase = index ? index.counts[lowerLogBound(index.offsets, first) - 1] || 0 : 0;
+    return { content: rows.join('\n'), before: end, snapshot, nextBefore, nextAfter, lines: rows.length, total, hitBase };
+  } catch (error) {
+    if (error.message === 'LOG_LINE_TOO_LONG') return { error: '日志单行过长，请下载完整文件查看' };
+    if (error.message === 'LOG_CHANGED') return { error: '日志文件已变更，请刷新' };
+    throw error;
+  } finally {
+    await file.close();
+  }
+}
+
+// 浏览器支持原生 gzip 解压时才压缩正文，小响应和旧管理端继续使用文本。
+async function encodeLogContent(content, compress) {
+  if (compress && Buffer.byteLength(content) >= 1024) {
+    const zipped = await gzipLog(content);
+    if (zipped.length < Buffer.byteLength(content)) return { content: zipped, encoding: 'gzip' };
+  }
+  return { content };
 }
 
 /**
@@ -6833,6 +6841,40 @@ async function handleGetLogFileContent(data, socket) {
     return;
   }
 
+  if (data.page != null) {
+    const { id, before, after, snapshot, event, keyword, match, searchMode, bulk, gzip } = data.page;
+    const invalidOffset = value => value != null && (!Number.isSafeInteger(value) || value < 0);
+    if (!Number.isSafeInteger(id) || [before, after, snapshot].some(invalidOffset) ||
+        [before, after, match].filter(value => value != null).length > 1 ||
+        typeof event !== 'string' || !/^(?:all|[A-Z]{1,16})$/.test(event) ||
+        typeof keyword !== 'string' || keyword.length > 256 || /[\r\n]/.test(keyword) ||
+        (searchMode != null && !['context', 'matches'].includes(searchMode)) ||
+        (match != null && (!keyword || !searchMode || !Number.isSafeInteger(match) || match < 1))) {
+      return emitSocketError(socket, '日志分页参数无效');
+    }
+    const query = { id, before, after, snapshot, event, keyword, match, searchMode, bulk: bulk === true };
+    activeLogQueries.set(socket, query);
+    const current = () => activeLogQueries.get(socket) === query && socket.connected !== false &&
+      getConnectionBySocketId(socket.id)?.isAdmin;
+    try {
+      const result = await readLogPage(filePath, query, current, socket);
+      if (result && current()) {
+        const { content = '', ...page } = result;
+        const body = await encodeLogContent(content, gzip === true);
+        if (current()) socket.emit('message', { type: 'log-file-content', fileName, ...body, page: { id, ...page } });
+      }
+    } catch (error) {
+      const missing = error.code === 'ENOENT';
+      if (!missing) handleError(error, '读取分段日志');
+      if (current()) socket.emit('message', { type: 'log-file-content', fileName, content: '',
+        page: { id, error: missing ? '该日期无日志文件' : '读取日志文件失败' } });
+    } finally {
+      if (activeLogQueries.get(socket) === query) activeLogQueries.delete(socket);
+    }
+    return;
+  }
+
+  // 兼容尚未升级的管理页面。新版浏览始终传入分页参数，主动下载走独立接口。
   try {
     const content = await fs.promises.readFile(filePath, 'utf8');
     socket.emit('message', {
@@ -6840,13 +6882,13 @@ async function handleGetLogFileContent(data, socket) {
       fileName: fileName,
       content: content
     });
-    log(`发送日志文件 ${fileName} 内容给管理员`);
+    log(`发送日志文件 ${fileName} 内容给管理员`, LOG_TYPES.ADMIN);
   } catch (error) {
     socket.emit('message', {
       type: 'error',
       message: '读取日志文件失败'
     });
-    log(`读取日志文件 ${fileName} 失败: ${error.message}`);
+    log(`读取日志文件 ${fileName} 失败: ${error.message}`, LOG_TYPES.ERROR);
   }
 }
 
@@ -6897,19 +6939,16 @@ async function handleDownloadLogFile(data, socket) {
     // 读取文件内容
     const content = await fs.promises.readFile(filePath, 'utf8');
 
-    // 发送文件内容给客户端
-    socket.emit('message', {
-      type: 'log-file-download',
-      fileName: fileName,
-      content: content
-    });
-    log(`发送日志文件 ${fileName} 下载给管理员`);
+    const body = await encodeLogContent(content, data.gzip === true);
+    if (!getConnectionBySocketId(socket.id)?.isAdmin) return;
+    socket.emit('message', { type: 'log-file-download', fileName, ...body });
+    log(`发送日志文件 ${fileName} 下载给管理员`, LOG_TYPES.ADMIN);
   } catch (error) {
     socket.emit('message', {
       type: 'error',
       message: '下载日志文件失败'
     });
-    log(`下载日志文件 ${fileName} 失败: ${error.message}`);
+    log(`下载日志文件 ${fileName} 失败: ${error.message}`, LOG_TYPES.ERROR);
   }
 }
 
@@ -6938,29 +6977,25 @@ async function handleGetRideRecords(data, socket) {
   try {
     const filePath = resolvePathWithin(rideRecordsDir, `${date}.json`);
 
+    const records = new Map();
     if (fs.existsSync(filePath)) {
-      const content = await fs.promises.readFile(filePath, 'utf8');
-      let records = [];
-      if (content) {
-        try {
-          records = JSON.parse(content);
-        } catch (parseError) {
-          log(`解析发车记录文件失败: ${parseError.message}`, LOG_TYPES.RIDE);
-          records = [];
-        }
-      }
-      socket.emit('message', {
-        type: 'ride-records',
-        data: records
-      });
-      log(`发送 ${date} 的发车记录给管理员，共 ${records.length} 条`);
-    } else {
-      socket.emit('message', {
-        type: 'ride-records',
-        data: []
-      });
-      log(`未找到 ${date} 的发车记录文件`);
+      const list = JSON.parse(await fs.promises.readFile(filePath, 'utf8'));
+      for (const record of list) records.set(record.rideId, record);
     }
+    // 账户结算可能先于日文件写成功。查询时覆盖旧状态，避免把已判责的车显示为仍在收证。
+    for (const account of Object.values(userAccounts)) {
+      for (const { ride } of Object.values(account.pendingRideWrites || {})) {
+        if (getRideDateString(ride.createdAt) === date) records.set(ride.rideId, ride);
+      }
+    }
+    for (const ride of rideRecords) {
+      if (getRideDateString(ride.createdAt) === date) records.set(ride.rideId, ride);
+    }
+    socket.emit('message', {
+      type: 'ride-records', date,
+      data: Array.from(records.values(), ({ pointEntries, ...record }) => record)
+    });
+    log(`发送 ${date} 的发车记录给管理员，共 ${records.size} 条`, LOG_TYPES.DEBUG);
   } catch (error) {
     handleError(error, 'handleGetRideRecords');
     socket.emit('message', {
@@ -7074,7 +7109,7 @@ async function handleGetGainRecords(data, socket) {
           }
         }
       } catch (parseError) {
-        log(`解析收益记录文件失败: ${parseError.message}`, LOG_TYPES.POINTS);
+        log(`解析收益记录文件失败: ${parseError.message}`, LOG_TYPES.ERROR);
       }
     }
 
@@ -7082,19 +7117,27 @@ async function handleGetGainRecords(data, socket) {
     // 规则：小于0的项归零，经验+摩拉大于26万的双双归零
     for (const [userKey, userData] of userDateMap.entries()) {
       for (const [date, dailyRecord] of userData.dailyData.entries()) {
-        // 小于0的项归零
+        // 查询排行榜会反复读取相同历史。只记录首次异常或数值变化，正常后可再次告警。
+        const key = JSON.stringify([userKey, date]);
+        const value = `${dailyRecord.expGain},${dailyRecord.moraGain}`;
+        const changed = gainWarningValues.get(key) !== value;
+        if (dailyRecord.expGain < 0 || dailyRecord.moraGain < 0 || dailyRecord.expGain + dailyRecord.moraGain > 260000) {
+          gainWarningValues.set(key, value);
+        } else {
+          gainWarningValues.delete(key);
+        }
         if (dailyRecord.expGain < 0) {
-          log(`用户 ${userKey} ${date} 经验收益(${dailyRecord.expGain})为负数，已归零`, LOG_TYPES.WARN);
+          if (changed) log(`用户 ${userKey} ${date} 经验收益(${dailyRecord.expGain})为负数，已归零`, LOG_TYPES.WARN);
           dailyRecord.expGain = 0;
         }
         if (dailyRecord.moraGain < 0) {
-          log(`用户 ${userKey} ${date} 摩拉收益(${dailyRecord.moraGain})为负数，已归零`, LOG_TYPES.WARN);
+          if (changed) log(`用户 ${userKey} ${date} 摩拉收益(${dailyRecord.moraGain})为负数，已归零`, LOG_TYPES.WARN);
           dailyRecord.moraGain = 0;
         }
         
         // 经验+摩拉大于26万的双双归零
         if (dailyRecord.expGain + dailyRecord.moraGain > 260000) {
-          log(`用户 ${userKey} ${date} 单日收益(${dailyRecord.expGain}+${dailyRecord.moraGain}=${dailyRecord.expGain + dailyRecord.moraGain})超过26万，已归零`, LOG_TYPES.WARN);
+          if (changed) log(`用户 ${userKey} ${date} 单日收益(${dailyRecord.expGain}+${dailyRecord.moraGain}=${dailyRecord.expGain + dailyRecord.moraGain})超过26万，已归零`, LOG_TYPES.WARN);
           dailyRecord.expGain = 0;
           dailyRecord.moraGain = 0;
         }
@@ -7163,7 +7206,7 @@ async function handleGetGainRecords(data, socket) {
       type: 'gain-records',
       data: resultData
     });
-    log(`发送收益排行榜(${displayType})给客户端，共 ${resultData.length} 条（合并后）`);
+    log(`发送收益排行榜(${displayType})给客户端，共 ${resultData.length} 条（合并后）`, LOG_TYPES.DEBUG);
   } catch (error) {
     handleError(error, 'handleGetGainRecords');
     socket.emit('message', {
@@ -7177,7 +7220,7 @@ async function handleGetGainRecords(data, socket) {
 io.on('connection', (socket) => {
   // 连接限制
   const totalConnections = getTotalConnections();
-  log(`新连接: ${socket.id}，当前总数: ${totalConnections + 1}`);
+  log('收到新连接', LOG_TYPES.SOCKET, { socketId: socket.id });
 
   // 超过最大连接数，拒绝连接
   if (totalConnections >= MAX_CONNECTIONS) {
@@ -7207,6 +7250,15 @@ io.on('connection', (socket) => {
 
   // Handle disconnection
   socket.on('disconnect', () => {
+    activeLogQueries.delete(socket);
+    logSearchIndexes.delete(socket);
+    // 截图可能仍在桌面采集中，尚未产生任何分片。手机离线也要停止对应请求。
+    for (const command of remoteCommandTimers.values()) {
+      if (command.mobileSocketId === socket.id && command.command === 'get-screenshot') {
+        io.sockets.sockets.get(command.desktopSocketId)?.emit('message', { type: 'mobile-control-command',
+          command: 'cancel-screenshot', requestId: command.requestId, params: { targetSocketId: socket.id } });
+      }
+    }
     for (const [key, transfer] of remoteTransfers.entries()) {
       if (transfer.desktopSocketId === socket.id || transfer.mobileSocketId === socket.id) {
         cancelRemoteTransfer(key, '远程连接已断开', transfer.mobileSocketId !== socket.id);
@@ -7224,14 +7276,17 @@ io.on('connection', (socket) => {
     }
     if (socket.authTimeout) timerManager.clearTimeout(socket.authTimeout);
     loginKeys.delete(socket.id);
+    RideManager.clearProtection(socket.id);
+    RideManager.stopLaunchRecoveries(seat => seat.socketId === socket.id, '原桌面连接已断开');
 
     // 按连接 ID 清理，管理员和普通账号可能同名。
     if (hasConnection(socket.id)) {
+      const disconnected = getConnectionBySocketId(socket.id);
       deleteConnection(socket.id);
 
       // 计算当前连接数
       const totalConnections = getTotalConnections();
-      log(`用户断开连接: ${socket.id}，当前总数: ${totalConnections}`);
+      log(`断开连接，当前总数: ${totalConnections}`, LOG_TYPES.SOCKET, { accountId: disconnected.accountId, socketId: socket.id });
 
       for (const [key, storage] of Object.entries(uploadStorage)) {
         if (storage.ownerSocketId === socket.id) {
@@ -7271,7 +7326,6 @@ io.on('connection', (socket) => {
 
         // 执行下线操作，传入null因为socket已断开
         handleUserOffline(offlineData, null);
-        log(`用户 ${user.username} (${user.uid}) 因断开连接已自动下线`);
       });
 
       // 发送更新后的房间状态给所有客户端
@@ -7286,19 +7340,13 @@ let shuttingDown = false;
 // 未捕获异常后停止接收新请求，由外部进程管理器负责重启
 process.on('uncaughtException', (error) => {
   handleError(error, 'uncaughtException');
-  if (!shuttingDown) {
-    shuttingDown = true;
-    cleanupAndExit();
-  }
+  cleanupAndExit();
 });
 
 process.on('unhandledRejection', (reason, promise) => {
   const error = reason instanceof Error ? reason : new Error(String(reason));
   handleError(error, 'unhandledRejection');
-  if (!shuttingDown) {
-    shuttingDown = true;
-    cleanupAndExit();
-  }
+  cleanupAndExit();
 });
 
 // 未捕获的异常监听器（Node.js 12+）
@@ -7318,19 +7366,26 @@ process.on('SIGINT', () => {
 });
 
 function cleanupAndExit() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   try {
     timerManager.clearAll();
     log('定时器清理完成');
 
-    io.close(() => {
-      log('Socket.IO 服务器已关闭');
-      process.exit(0);
-    });
-
-    setTimeout(() => {
-      log('强制退出');
+    const fallback = setTimeout(() => {
+      log('退出等待超时，强制退出', LOG_TYPES.WARN);
       process.exit(1);
     }, 5000);
+    io.close(() => {
+      log('Socket.IO 服务器已关闭');
+      // 关闭连接也会产生日志，最后一批写入回调完成后再结束进程。
+      const finish = () => {
+        clearTimeout(fallback);
+        process.exit(0);
+      };
+      if (writingLogs) onLogsDrained = finish;
+      else finish();
+    });
   } catch (error) {
     handleError(error, 'cleanupAndExit');
     process.exit(1);
@@ -7340,9 +7395,9 @@ function cleanupAndExit() {
 // -------------------- 警告监听器 --------------------
 // 警告监听器
 process.on('warning', (warning) => {
-  log(`[WARNING] ${warning.name}: ${warning.message}`, 'warning');
+  log(`${warning.name}: ${warning.message}`, LOG_TYPES.WARN);
   if (warning.stack) {
-    log(`[WARNING] 堆栈: ${warning.stack}`, 'warning');
+    log(`警告堆栈: ${warning.stack}`, LOG_TYPES.DEBUG);
   }
 });
 
@@ -7355,7 +7410,7 @@ function initGainRecordsFile() {
     // 使用通用函数获取或创建收益记录
     getOrCreateGainRecords(getTodayDateStr());
   } catch (error) {
-    log(`初始化收益记录文件失败: ${error.message}`, LOG_TYPES.POINTS);
+    log(`初始化收益记录文件失败: ${error.message}`, LOG_TYPES.ERROR);
     throw error;
   }
 }
