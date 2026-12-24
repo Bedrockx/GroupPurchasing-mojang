@@ -1234,3 +1234,35 @@ if (process.env.MOJANG_UPDATE_DIR) {
         assert.ok(assets.some(name => name.includes('[') && name.endsWith('.png')), '缺少含方括号的素材路径');
     });
 }
+
+test('发车脚本与主目录不一致不能就绪，就绪后删调度、改目标或改主目录不执行旧任务',async () => {
+    const { d, files } = rideDesktop();
+    d.run("getBgiFolderPath = () => 'D:/新目录';schedules[0].action.config.jsFolder='D:/旧目录/User/JsScript/ArtifactsGroupPurchasing'");
+    await d.run("prepare('错车')");
+    assert.equal(d.sent.at(-1).ready,false);
+    assert.equal(files.size,0);
+    d.run("getBgiFolderPath = () => 'd:/旧目录/'");
+    await d.run("prepare('正确')");
+    assert.equal(d.sent.at(-1).ready,true);
+    for (const change of ['schedules=[]',"schedules[0].action.config.configName='另一个'","getBgiFolderPath=()=> '切换目录'"]) {
+        const {d,operations} = rideLaunchDesktop();
+        await d.run("prepare('本车')");
+        d.run(change);
+        await d.run("depart('本车')");
+        assert.equal(d.sent.at(-1).success,false);
+        assert.deepEqual(operations,[]);
+    }
+});
+
+test('写入匹配信息和关闭旧 BGI 期间删除调度均会中止发车',async () => {
+    const {d} = rideDesktop();
+    d.api.writeFile = (_file,_data,done) => { d.run('schedules=[]'); done(); };
+    await d.run("prepare('本车')");
+    assert.equal(d.sent.at(-1).ready,false);
+    const ready = rideLaunchDesktop();
+    await ready.d.run("prepare('本车')");
+    ready.d.api.closeProcess = async () => { ready.d.run('schedules=[]'); return true; };
+    await ready.d.run("depart('本车')");
+    assert.equal(ready.d.sent.at(-1).success,false);
+    assert.deepEqual(ready.operations,[]);
+});

@@ -4373,7 +4373,8 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             const generation = loginGeneration;
             const checkActive = () => {
                 if (ride && preparedRide !== ride) throw new Error('发车已取消');
-                if (generation !== loginGeneration || !isScheduleCurrent(schedule)) throw new Error('账号或调度已变更');
+                if (ride && ride.folder !== getBgiFolderPath()) throw new Error('BGI 主目录已变更');
+                if (generation !== loginGeneration || !isScheduleCurrent(ride?.schedule || schedule)) throw new Error('账号或调度已变更');
             };
             checkActive();
             const bgiFolder = getBgiFolderPath();
@@ -5452,6 +5453,12 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             resetScheduleForm();
         }
         
+        function rideDirectoryMatches(jsFolder, folder) {
+            const normalize = value => String(value || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+            const match = normalize(jsFolder).match(/^(.*)\/user\/jsscript\/[^/]+$/);
+            return !match || match[1] === normalize(folder);
+        }
+
         // 处理发车消息1
         async function handleRideMessage1(data) {
             const { rideId, rideInfo, rideIdentifier } = data;
@@ -5478,12 +5485,18 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             }
             if (launchRecovery?.finished && Date.now() >= launchRecovery.until) releaseLaunchRecovery(launchRecovery);
             const settings = matchedSchedule?.action?.config;
-            if (!settings?.configName || !settings.jsFolder || settings.jsFolder === '未选择文件夹' ||
-                !getBgiFolderPath() || preparedRide || launchRecovery || timerType === 'protection') {
+            const folder = getBgiFolderPath();
+            if (settings?.jsFolder && !rideDirectoryMatches(settings.jsFolder, folder)) {
+                addLog('联机脚本和 BGI 主目录不一致，请检查发车调度', 'error');
                 sendMessageToServer({ ...reply, ready: false });
                 return;
             }
-            const ride = { rideId, uid, username: currentRider.username, jsFolder: settings.jsFolder, configName: settings.configName,
+            if (!settings?.configName || !settings.jsFolder || settings.jsFolder === '未选择文件夹' ||
+                !folder || preparedRide || launchRecovery || timerType === 'protection') {
+                sendMessageToServer({ ...reply, ready: false });
+                return;
+            }
+            const ride = { rideId, uid, folder, schedule: JSON.parse(JSON.stringify(matchedSchedule)), username: currentRider.username, jsFolder: settings.jsFolder, configName: settings.configName,
                 images: Promise.resolve(), readyReply: null, launching: false };
             preparedRide = ride;
             ride.timeout = setTimeout(() => { if (preparedRide === ride) resetPreparedRide(); }, 120000);
@@ -5595,6 +5608,8 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                 window.electronAPI.writeFile(matchInfoPath, matchInfoContent, error => error ? reject(new Error(error)) : resolve());
             }));
             if (preparedRide !== ride) return;
+            if (ride.folder !== getBgiFolderPath()) throw new Error('BGI 主目录已变更');
+            if (!isScheduleCurrent(ride.schedule)) throw new Error('发车调度已变更');
             ride.readyReply = { ...reply, ready: true,
                 ...(isMember ? { imageMeta: rideImageMeta } : { imageManifest: rideImageManifest }) };
             sendMessageToServer(ride.readyReply);
