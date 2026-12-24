@@ -737,6 +737,68 @@
         ::-webkit-scrollbar-track { background: #eaf4ff; border-radius: 1rem; }
         ::-webkit-scrollbar-thumb { background: #9bc9f2; border: .125rem solid #eaf4ff; border-radius: 1rem; }
         ::-webkit-scrollbar-thumb:hover { background: #6daee8; }
+
+        /* C 方案：归责与积分靠前，成员信息置于下方 */
+        .ride-card { border-left: 0.25rem solid #77b4df; padding: 0.8125rem 0.875rem; }
+        .ride-actions { padding: 0; border-top: 0; gap: 0.375rem; }
+        .ride-verdict { color: #144f7e; font-size: 0.875rem; padding: 0.5rem 0.625rem; background: #eaf5ff; border-radius: 0.4375rem; margin: 0; }
+        .ride-card .ride-actions details { margin: 0 !important; border-radius: 0.4375rem; background: #f4faff; }
+        .ride-card .ride-actions summary { padding: 0.4375rem 0.625rem; margin-bottom: 0; }
+        .ride-card .ride-actions .point-row { margin: 0 0.625rem; padding: 0.5rem 0; }
+        .ride-team { margin-top: 0.625rem; border-top: 0.0625rem solid #dbeaf6; padding-top: 0.5rem; }
+        .point-row { background: #fff; border: 0.0625rem solid #d0e4f2; border-radius: 0.5625rem; padding: 0.625rem; margin: 0.4375rem 0; align-items: center; }
+        .point-row > div:last-child { order: -1; text-align: center; border-radius: 0.4375rem; padding: 0.3125rem 0.4375rem; background: #eff7ff; min-width: 4.25rem; }
+        .point-row > div:last-child b { font-size: 1.0625rem; }
+        .point-row > div:first-child { flex: 1; }
+        .ride-card .ride-actions .point-row { border-width: 0.0625rem 0 0; border-radius: 0; background: transparent; }
+        #my-point-balance { padding: 0.5rem 0.625rem; display: block; border-left: 0.1875rem solid #71b6e5; background: #e6f4ff; border-radius: 0.375rem; }
+        .ride-actions { display:grid; grid-template-columns: repeat(2,minmax(0,1fr)); align-items:start; }
+        .ride-verdict, .ride-actions details:only-child, .ride-actions details[open] { grid-column:1/-1; }
+
+        /* C：先看房间与当前车次，调度移到信息区下方。 */
+        .login-container { width: min(28.25rem, calc(100% - 1.75rem)); border-top: 0.3125rem solid #469acf; }
+        .login-container h1, .login-container h2 { text-align: center; }
+        .app-title { font-size: 1.5rem; }
+        .content-area { grid-template-columns: clamp(20rem, 27vw, 23.375rem) minmax(0, 1fr); }
+        .online-section, .integrated-section { border-color: #8ebfe4; }
+        .integrated-section { height: clamp(26.25rem, 65vh, 40rem); }
+        .integrated-header { border-radius: 0.5625rem; padding: 0.25rem 0.375rem; border: 0.0625rem solid #cfebff; }
+        .integrated-tabs { gap: 0.1875rem; }
+        .integrated-tabs .nav-button { min-height: 2.1875rem; border-bottom: none !important; border-radius: 0.4375rem; }
+        .integrated-tabs .nav-button.active { background: #d9edfd !important; color: #155b91 !important; }
+        .room-card { border-left: 0.1875rem solid #8ac1e7; }
+        .room-card > :first-child { display: grid !important; gap: 0.3125rem; }
+        .room-properties span { background: #eef7ff; padding: 0.1875rem 0.5rem; border-radius: 0.375rem; }
+        .room-card > :nth-child(2) { display: none; }
+        .room-user-item { padding: 0.25rem 0; }
+        .points-ranking-item { gap: 0.75rem; }
+        .points-ranking-rank { padding: 0.25rem; background: #deeffd; text-align: center; border-radius: 0.4375rem; }
+        .points-ranking-item.self { box-shadow: inset 0.1875rem 0 #4285b6; }
+        #gain-records-container tbody tr[style*="background-color"] { box-shadow: inset 0.1875rem 0 #dea32d; }
+        #online-button { flex: 1; max-width: 55%; }
+        .waiting-online { border-left: 0.1875rem solid #569ed2; }
+        .schedule-list { max-height: clamp(11.875rem, 32vh, 21.875rem); }
+        .schedule-item { border-left: 0.1875rem solid #a6d4f5; }
+        .schedule-actions > span { background: #eef8ff; padding: 0.3125rem 0.4375rem; border-radius: 0.375rem; }
+        .schedule-actions > .subuser-delete { background: #fff2f3; }
+        .schedule-actions { gap: 0.375rem; }
+        .account-actions .button-danger { order: 1; grid-column: 1 / -1; margin-top: 0.375rem; }
+        .account-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .remote-config-grid { background: #f3faff; padding: 0.75rem; border: 0.0625rem solid #d5eafa; border-radius: 0.625rem; }
+        .remote-config-status { font-size: 0.8125rem; }
+        #preset-modal > div { width: min(36.875rem, 90vw); }
+        #preset-form > div:first-child { padding: 0.75rem; border: 0.0625rem solid #badbf2; background: #f1f9ff; border-radius: 0.5625rem; }
+        #schedule-modal h4 { padding-bottom: 0.5rem; border-bottom: 0.0625rem solid #cde4f5; }
+        #schedule-modal #action-config { background: #f6faff; }
+        #schedule-modal #trigger-config { background: #eaf6ff; }
+        :is(#preset-modal,#schedule-modal,#change-password-modal,#version-check-modal,#custom-modal) > div, .remote-whitelist-dialog { border-top: 0.25rem solid #69b0df; }
+        .dialog-actions { gap: 0.75rem; }
+        .dialog-actions .button { min-width: 6.625rem; }
+        @media (aspect-ratio <= 9/8) {
+            .integrated-tabs .nav-button { font-size: 0.8125rem !important; padding-inline: 0.375rem !important; }
+            .schedule-actions > span { padding: 0.25rem 0.3125rem; }
+        }
+        @media (aspect-ratio <= 7/8) { .content-area { grid-template-columns: minmax(0,1fr); } }
     </style>
 </head>
 <body>
@@ -882,20 +944,6 @@
         
         <!-- 右侧显示区 -->
         <div class="right-panel">
-            <!-- 上面：任务调度窗口 -->
-            <div class="section schedule-section">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.625rem;">
-                    <h2>任务调度</h2>
-                    <div style="display: flex; gap: 0.625rem;">
-                        <button class="button button-secondary" onclick="fillPresetSchedules()">填充预设</button>
-                        <button class="button button-success" onclick="openAddScheduleModal()">新增调度</button>
-                    </div>
-                </div>
-                <div class="schedule-list" id="schedule-list">
-                    <div style="padding: 0.625rem; color: #999; text-align: center;">暂无调度任务</div>
-                </div>
-            </div>
-            
             <!-- 集成功能面板 -->
             <div class="section integrated-section">
                 <!-- 导航栏 -->
@@ -993,6 +1041,20 @@
                     <div id="gain-records-container">
                         <p style="color: #999; text-align: center; margin-top: 3.125rem;">请选择日期查询收益排行榜</p>
                     </div>
+                </div>
+            </div>
+
+            <!-- 任务调度窗口 -->
+            <div class="section schedule-section">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.625rem;">
+                    <h2>任务调度</h2>
+                    <div style="display: flex; gap: 0.625rem;">
+                        <button class="button button-secondary" onclick="fillPresetSchedules()">填充预设</button>
+                        <button class="button button-success" onclick="openAddScheduleModal()">新增调度</button>
+                    </div>
+                </div>
+                <div class="schedule-list" id="schedule-list">
+                    <div style="padding: 0.625rem; color: #999; text-align: center;">暂无调度任务</div>
                 </div>
             </div>
 
@@ -4388,11 +4450,11 @@
                         <span class="ride-badge ${knownStatus ? status : ''}">${knownStatus ? statusMap[status] : escapeText(status || '未知')}</span>
                     </div>
                     <div class="ride-meta"><span>我的身份 · ${roles.join('、') || '未知席位'}</span><time>${startTime}</time></div>
-                    <div class="ride-team">${members}</div>
                     <div class="ride-actions">
                         ${renderRidePointDetails(record)}
                         ${renderRideCrashDetails(record, accountId)}
                     </div>
+                    <div class="ride-team">${members}</div>
                 `;
                 recordDiv.dataset.rideId = record.rideId || '';
                 const opened = state?.opened.get(record.rideId);
