@@ -638,7 +638,7 @@ ipcMain.handle('save-image-file', async (_event, { filePath, base64 }) => {
 const releaseOrigin = 'http://121.41.2.163:41013';
 let activeUpdate = null;
 
-// 路径只通过参数传递。重启的新客户端必须按正常 Electron 模式启动。
+// 路径只通过参数传入。重启的新客户端必须按正常 Electron 模式启动。
 const updaterHost = `
   delete process.env.ELECTRON_RUN_AS_NODE;
   const result = require('node:child_process').spawnSync('powershell.exe',
@@ -683,7 +683,7 @@ ipcMain.handle('install-update', async (event, { id, kind, folder }) => {
       controller.signal.throwIfAborted();
       const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
         '-File', path.join(installDir, 'updater.ps1'), archive, target, kind, String(isMain), 'handshake'];
-      // Windows PowerShell 直接脱离控制台可能在执行脚本前退出。桌面自更新由独立的
+      // Windows PowerShell 直接使用 detached 模式可能在执行脚本前退出。桌面自更新由独立的
       // Electron Node 进程等待安装结束，避免客户端退出时带走更新器或占用 app.asar。
       const child = isMain
         ? spawn(process.execPath, ['-e', updaterHost, '--', ...args], {
