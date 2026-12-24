@@ -2904,6 +2904,8 @@ ToiBp8QjHuU3ekE6NQY89tw8N2PGUU8WOs3S2Q3dcWZ8u8MzEBaquNdxHkuDrnU08UnzdmNL86CBEDc+
             remoteRequests.clear();
             remoteTransfers.clear();
             if (!clearResults) return;
+            document.getElementById('remote-output').textContent = '';
+            document.getElementById('remote-cmd-input').value = '';
             if (remoteScreenshotUrl) URL.revokeObjectURL(remoteScreenshotUrl);
             remoteScreenshotUrl = '';
             document.getElementById('remote-screenshot-status').textContent = '开启后，每张显示完成再等 1 秒刷新';
@@ -3224,7 +3226,14 @@ ToiBp8QjHuU3ekE6NQY89tw8N2PGUU8WOs3S2Q3dcWZ8u8MzEBaquNdxHkuDrnU08UnzdmNL86CBEDc+
             const kb = Math.min(4096, Math.max(1, Number(document.getElementById('remote-log-kb').value) || 64));
             document.getElementById('remote-log-kb').value = String(kb);
             const requestId = remoteRequest(kind === 'bgi' ? 'get-bgi-log-tail' : 'get-client-log-tail', { filePath, kb });
-            if (requestId) remoteRequests.set(requestId, { command: 'log-tail', filePath, createdAt: Date.now() });
+            if (!requestId) return;
+            // 只保留最新日志请求，旧文件的分片和空文件回执均不再更新预览。
+            for (const [id, request] of remoteRequests) {
+                if (request.command !== 'log-tail') continue;
+                remoteRequests.delete(id);
+                remoteTransfers.delete(id);
+            }
+            remoteRequests.set(requestId, { command: 'log-tail', filePath, createdAt: Date.now() });
         }
 
         function splitRemotePath(value) {
