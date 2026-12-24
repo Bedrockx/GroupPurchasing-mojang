@@ -1190,10 +1190,14 @@ function isValidRoomName(value) {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= 64 && !/[\\/\u0000-\u001f]/.test(value);
 }
 
+function uploadExpired(storage, now = Date.now()) {
+  return storage.startedAt && now - (storage.updatedAt || storage.startedAt) > UPLOAD_TIMEOUT;
+}
+
 function validateUploadChunk(data, storage, expectedFileName, socket) {
   const { fileName, fileData, isFirstChunk, isLastChunk, offset, totalSize } = data || {};
   let hasActiveUpload = Boolean(storage.ownerSocketId && storage.startedAt);
-  if (hasActiveUpload && Date.now() - (storage.updatedAt || storage.startedAt) > UPLOAD_TIMEOUT) {
+  if (hasActiveUpload && uploadExpired(storage)) {
     resetUploadStorageState(storage);
     hasActiveUpload = false;
   }
@@ -1775,7 +1779,7 @@ function cleanupData() {
   try {
     const now = Date.now();
     for (const [key, storage] of Object.entries(uploadStorage)) {
-      if (storage.startedAt && now - storage.startedAt > UPLOAD_TIMEOUT) {
+      if (uploadExpired(storage, now)) {
         resetUploadStorage(key);
         log(`清理过期上传缓存: ${key}`, LOG_TYPES.CLEANUP);
       }

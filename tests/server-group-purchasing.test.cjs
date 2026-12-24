@@ -1424,3 +1424,32 @@ test('收益查询只回本连接最后选择的榜单，旧版榜不覆盖日�
   assert.deepEqual(values('A'),[10]);
   assert.deepEqual(values('B'),[20]);
 });
+
+test('持续上传超过十分钟仍可续传，只有真正空闲超时才释放分片与下载锁',async t=>{
+  const app=await boot(temporaryData(t));
+  const data=app.get('uploadStorage'),locks=app.get('downloadLocks');
+  const validate=app.get('validateUploadChunk'),cleanup=app.get('cleanupData');
+  for(const [kind,fileName] of [['client','mojang.zip'],['groupPurchasing','ArtifactsGroupPurchasing.zip']]){
+    const storage=data[kind+'Package'],socket={id:'管理端'};
+    const send=offset=>validate({fileName,offset,totalSize:6,isFirstChunk:offset===0,isLastChunk:offset===5,
+      fileData:Buffer.from([offset]).toString('base64')},storage,fileName,socket);
+    for(let i=0;i<4;i++){
+      if(i)app.clock.now+=210000;
+      assert.equal(send(i),true);
+      locks[kind]=true;
+    }
+    cleanup();
+    assert.equal(storage.ownerSocketId,socket.id);
+    assert.equal(locks[kind],true);
+    assert.equal(send(4),true);
+    app.clock.now+=600000;
+    cleanup();
+    assert.equal(locks[kind],true);
+    app.clock.now++;
+    cleanup();
+    assert.equal(storage.chunks.length,0);
+    assert.equal(storage.ownerSocketId,null);
+    assert.equal(locks[kind],false);
+    assert.equal(send(5),false);
+  }
+});
