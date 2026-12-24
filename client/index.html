@@ -2377,12 +2377,13 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                             
                             const rooms = data.data;
                             const roomSelects = [
-                                document.getElementById('preset-room'),
+                                document.getElementById('schedule-online-room'),
                                 document.getElementById('online-room')
                             ];
                             
                             roomSelects.forEach(roomSelect => {
                                 if (roomSelect) {
+                                    const currentRoom = roomSelect.value;
                                     roomSelect.innerHTML = '';
                                     if (rooms.length === 0) {
                                         const option = document.createElement('option');
@@ -2396,6 +2397,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                                             option.textContent = room;
                                             roomSelect.appendChild(option);
                                         });
+                                        if (rooms.includes(currentRoom)) roomSelect.value = currentRoom;
                                     }
                                 }
                             });
@@ -3230,7 +3232,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             const generation = loginGeneration;
             const observedRide = preparedRide?.rideId || currentRideIdentifier;
             const actions = [];
-            let rideId = '';
+            const rideIds = new Set();
             for (let suffix = ''; command['command' + suffix]; suffix += '*') {
                 const params = command['params' + suffix] || {};
                 const problem = fileCommandProblem(command['command' + suffix], params);
@@ -3243,7 +3245,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                 else if (!['report-gain', 'report-crash'].includes(command['command' + suffix])) {
                     actions.push({ type: command['command' + suffix], params });
                 }
-                if (params.rideIdentifier) rideId = params.rideIdentifier;
+                if (params.rideIdentifier) rideIds.add(params.rideIdentifier);
             }
             // 没有可执行内容时保留原文件；混合指令中有效的收益或炸车报告仍须送达。
             if (!ids.length && !actions.length) return false;
@@ -3254,9 +3256,14 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                 startRetryTimer();
                 return false;
             }
-            if (actions.length && snapshot.modified >= desktopStartedAt) {
-                pendingFileControls.set(snapshot.id, { actions, next: 0, nextAt: 0, owner, generation, outcome,
-                    ride: rideId || observedRide, expires: snapshot.modified + FILE_CONTROL_TTL });
+            // 旧脚本仅在报告中带车号。同一批有多车时，没有明确车号的控制动作不可执行。
+            const batchRide = rideIds.size === 1 ? [...rideIds][0] : observedRide;
+            const currentActions = actions.filter(action => action.params.rideIdentifier
+                ? action.params.rideIdentifier === observedRide : rideIds.size <= 1 && batchRide === observedRide);
+            if (currentActions.length !== actions.length) outcome.problem ||= '已跳过车次不一致的文件指令';
+            if (currentActions.length && snapshot.modified >= desktopStartedAt) {
+                pendingFileControls.set(snapshot.id, { actions: currentActions, next: 0, nextAt: 0, owner, generation, outcome,
+                    ride: observedRide, expires: snapshot.modified + FILE_CONTROL_TTL });
             }
             for (const id of ids) sendQueuedReport(id);
             startRetryTimer();

@@ -1744,3 +1744,41 @@ test('主进程在下载或预解压期间移除团购目录，不会提交安�
         assert.deepEqual(writes,step==='正常'?['.commit']:step==='解压后'?['.cancel']:[]);
     }
 });
+
+test('混合车次指令逐条判断，后附报告不改变控制动作的车次，独立报告保留',async()=>{
+    for(const reverse of [true,false]){
+        const d=desktop();
+        d.snapshot('多车');
+        d.reconnect();
+        d.run("const executed=[];addDragonTask=name=>{executed.push(name);return true}");
+        const parts=[
+            ['start-dragon',{dragonName:'旧收尾',rideIdentifier:'旧车'}],
+            ['start-dragon',{dragonName:'新收尾',rideIdentifier:'车一'}],
+            ['start-dragon',{dragonName:'归属不明'}],
+            ['report-gain',{gameAccount:'旧账号',rideIdentifier:'旧车',reportId:'旧报告',expGain:10}],
+            ['report-gain',{gameAccount:'新账号',rideIdentifier:'车一',reportId:'新报告',expGain:20}]
+        ];
+        const data={'mojiang-command':true};
+        (reverse?parts.reverse():parts).forEach(([type,params],i)=>{data['command'+'*'.repeat(i)]=type;data['params'+'*'.repeat(i)]=params;});
+        d.run('text=>{snapshot.content=text}')(JSON.stringify(data));
+        await d.consume();
+        for(let i=0;i<4;i++){d.advance(500);d.run('drainFileControls()');}
+        assert.deepEqual([...d.run('executed')],['新收尾']);
+        assert.deepEqual(d.sent.map(m=>m.reportId).sort(),['新报告','旧报告'].sort());
+    }
+});
+
+test('服务器返回的可用房间同步到手动上线与调度，刷新保留仍可用的选择',async()=>{
+    const d=desktopConnection();
+    const update=rooms=>d.run('hooks.message')({type:'available-rooms',data:rooms});
+    const selects=['online-room','schedule-online-room'].map(id=>d.run('id=>document.getElementById(id)')(id));
+    await update(['大澡堂','候补房']);
+    for(const select of selects){
+        assert.deepEqual(select.children.map(o=>o.value),['大澡堂','候补房']);
+        select.value='候补房';
+    }
+    await update(['新房','候补房']);
+    for(const select of selects) assert.equal(select.value,'候补房');
+    await update([]);
+    for(const select of selects) assert.deepEqual(select.children.map(o=>o.value),['大澡堂']);
+});
