@@ -978,8 +978,28 @@ function handlePlaceholder(socket, message) {
     });
   }
 
+  function validRelease() {
+    return isHost && host.player === 1 && Array.isArray(message.released) && message.released.length <= 3 &&
+      message.released.every(p => Number.isInteger(p) && p >= 2 && p <= state.seats.length);
+  }
+
+  function applyRelease() {
+    // 进场顺序不一定等于发车顺序。按最初识别的 P 位转发，已踢出的成员不会因递补再次收到新通知。
+    for (let p = 2; p <= state.seats.length; p++) {
+      if (state.released.has(p) || (!message.released.includes(p) && message.all !== true)) continue;
+      state.released.set(p, message.abnormal === true);
+      const member = state.seats.find(item => item.player === p);
+      const result = member ? notify(member) : '保留通知等待登记';
+      log(`房主已确认原 ${p}P 离场，${result}`, LOG_TYPES.RIDE, context);
+    }
+  }
+
   if (type === 'placeholder-finished') {
     if (!seat.finished) {
+      if (message.released !== undefined) {
+        if (!validRelease()) return reply(false);
+        applyRelease();
+      }
       seat.finished = true;
       seat.until = 0;
       if (seat.timer) timerManager.clearTimeout(seat.timer);
@@ -1028,19 +1048,10 @@ function handlePlaceholder(socket, message) {
     return;
   }
 
-  if (type !== 'placeholder-release' || !isHost || host.player !== 1 ||
-      !Array.isArray(message.released) || message.released.length > 3 ||
-      message.released.some(p => !Number.isInteger(p) || p < 2 || p > state.seats.length)) return reply(false);
+  if (type !== 'placeholder-release' || !validRelease()) return reply(false);
   seat.socketId = socket.id;
   const hostWasBusy = hostGuardDeadline() > Date.now();
-  // 进场顺序不一定等于发车顺序。按最初识别的 P 位转发，已踢出的成员不会因递补再次收到新通知。
-  for (let p = 2; p <= state.seats.length; p++) {
-    if (state.released.has(p) || (!message.released.includes(p) && message.all !== true)) continue;
-    state.released.set(p, message.abnormal === true);
-    const member = state.seats.find(item => item.player === p);
-    const result = member ? notify(member) : '保留通知等待登记';
-    log(`房主已确认原 ${p}P 离场，${result}`, LOG_TYPES.RIDE, context);
-  }
+  applyRelease();
   refreshHostGuard();
   // 队员可能离线，不能依赖他的结束回执唤醒房主所在的其他队列。
   if (hostWasBusy && hostGuardDeadline() <= Date.now()) {

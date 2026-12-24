@@ -2059,3 +2059,29 @@ test('已确认清场时房主后续任务正常启动，断网后先重发真�
     assert.equal(d.run('placeholderTask'),null);
     assert.equal(d.sent.some(m=>m.type==='placeholder-finished'),false);
 });
+
+test('断线时房主只确认原2P后关闭 BGI，重启补发已确认的席位，不冒充全部清场', async () => {
+    for (const all of [false, true]) {
+        const storage=new Map(), d=await placeholderDesktop(true,storage);
+        await d.declare();
+        await d.run('ack()');
+        d.advance(210000);
+        d.run('endProtection();socket.connected=isLoggedIn=false');
+        await d.put('release',{ released:[2], all, abnormal:true });
+        if (all) d.run('stopAccountTasks()');
+        else await d.run('closeBGI()');
+        assert.equal(d.run('placeholderTask'),null);
+        const again=desktop(storage);
+        again.run('isLoggedIn=socket.connected=true;restorePlaceholder()');
+        const [end]=again.sent;
+        assert.equal(end.type,'placeholder-finished');
+        assert.equal(end.player,1);
+        assert.deepEqual([...end.released],[2]);
+        assert.equal(end.all,all);
+        assert.equal(end.abnormal,true);
+        assert.equal(end.channel,undefined);
+        await again.run('handlePlaceholderMessage')({ ...end,type:'placeholder-ack',request:end.type,accepted:true });
+        again.run('processRetryQueue()');
+        assert.equal(again.sent.length,1);
+    }
+});

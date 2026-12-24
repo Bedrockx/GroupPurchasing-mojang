@@ -5575,13 +5575,23 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             } catch { addLog('占位结束回执保存失败', 'warning'); }
         }
 
+        function transmitPlaceholderEnd(entry) {
+            const fields = { success: entry.success };
+            if (entry.player === 1 && entry.release) {
+                fields.released = entry.release.released;
+                fields.all = entry.release.all;
+                fields.abnormal = entry.release.abnormal;
+            }
+            sendPlaceholder(entry, 'placeholder-finished', fields);
+        }
+
         function retryPlaceholderEnds() {
             for (const [id, entry] of pendingPlaceholderEnds) {
                 if (!(entry.deadline > Date.now())) {
                     pendingPlaceholderEnds.delete(id);
                     storePlaceholderEnds();
                 } else if (entry.owner === accountId) {
-                    sendPlaceholder(entry, 'placeholder-finished', { success: entry.success });
+                    transmitPlaceholderEnd(entry);
                 }
             }
         }
@@ -5604,15 +5614,18 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
 
         function sendPlaceholderEnd(task, success) {
             const { owner, rideId, uid, player, key } = task;
-            if (!key || !rideId || !uid || task.localOnly || task.release?.all ||
+            if (!key || !rideId || !uid || task.localOnly || task.releaseConfirmed ||
                 (task.host ? player !== 1 : ![2, 3, 4].includes(player))) return;
             const deadline = task.host ? Math.max(task.created + 2 * 60 * 60 * 1000, task.guardUntil || 0) : task.deadline;
+            const entry = { owner, rideId, uid, player, key, deadline, success };
+            // 断网时可能只确认了部分席位。房主停止脚本也要补发这部分通知。
+            if (task.host && task.release) entry.release = task.release;
             if (deadline > Date.now()) {
-                pendingPlaceholderEnds.set(rideId, { owner, rideId, uid, player, key, deadline, success });
+                pendingPlaceholderEnds.set(rideId, entry);
                 storePlaceholderEnds();
                 startRetryTimer();
             }
-            sendPlaceholder(task, 'placeholder-finished', { success });
+            transmitPlaceholderEnd(entry);
         }
 
         function stopPlaceholder(task, success = false) {
@@ -5846,7 +5859,10 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                 return;
             }
             if (data.request === 'placeholder-release' && task.host && task.release) {
-                if (data.all && task.release.all) return stopPlaceholder(task);
+                if (data.all && task.release.all) {
+                    task.releaseConfirmed = true;
+                    return stopPlaceholder(task);
+                }
                 if (!task.release.all && task.release.released.every(p => data.released?.includes(p))) task.release = null;
                 return;
             }

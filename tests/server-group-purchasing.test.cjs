@@ -1720,3 +1720,25 @@ test('房主在第一名队员到位前被普通任务替换，后到者不得�
   assert.equal(app.ack().accepted,false);
   assert.equal(app.get('activePlaceholders().size'),0);
 });
+
+test('房主停止通知时只补发本车已确认的离场进度，拒绝伪造及重复释放', async t => {
+  for (const all of [false, true]) {
+    const app=await startPlaceholderRide(t);
+    await app.enter('A',1);
+    await app.enter('B',2);
+    await app.enter('C',3);
+    const end={type:'placeholder-finished',released:[2],all,abnormal:true};
+    await app.enter('C',3,end);
+    assert.equal(app.ack().accepted,false);
+    await app.enter('A',1,{...end,released:[1,2]});
+    assert.equal(app.ack().accepted,false);
+    assert.deepEqual(app.resumed(),[]);
+    await app.enter('A',1,end);
+    assert.equal(app.ack().accepted,true);
+    await app.enter('A',1,end);
+    assert.equal(app.ack().accepted,true);
+    assert.deepEqual(app.resumed(),all ? [['B',2],['C',3]] : [['B',2]]);
+    assert.ok(app.messages.filter(m=>m.data.type==='placeholder-resume').every(m=>m.data.abnormal));
+    assert.equal(app.points(),app.charged);
+  }
+});
