@@ -753,7 +753,8 @@ ipcMain.handle('cancel-update', (_event, id) => {
 ipcMain.handle('install-update', async (event, { id, kind, folder }) => {
   const isMain = kind === 'main';
   if (activeUpdate || (!isMain && kind !== 'groupPurchasing')) throw new Error('无法开始此更新');
-  if (!isMain && (!validPath(folder) || !groupDirectories().some(dir => key(dir) === key(folder)))) throw new Error('未配置团购目录');
+  const validTarget = () => isMain || (validPath(folder) && groupDirectories().some(dir => key(dir) === key(folder)));
+  if (!validTarget()) throw new Error('未配置团购目录');
   const localDirs = app.isPackaged ? [clientFolder] : [app.getAppPath(), clientFolder];
   const installDir = localDirs.find(dir => fs.existsSync(path.join(dir, 'updater.ps1')));
   if (!installDir) throw new Error('未找到安装目录中的 updater.ps1');
@@ -776,6 +777,7 @@ ipcMain.handle('install-update', async (event, { id, kind, folder }) => {
     stream.on('data', chunk => { bytes += chunk.length; progress({ bytes, total }); });
     await pipeline(stream, fs.createWriteStream(archive, { flags: 'wx' }), { signal: controller.signal });
     if (total && total !== bytes) throw new Error('更新包下载不完整');
+    if (!validTarget()) throw new Error('团购目录已变更，请重新检查更新');
     const target = isMain ? installDir : folder;
     await fs.promises.mkdir(target, { recursive: true });
     progress({ phase: '正在解压并校验更新包…' });
@@ -809,6 +811,10 @@ ipcMain.handle('install-update', async (event, { id, kind, folder }) => {
       timer = setInterval(() => {
         if (controller.signal.aborted || !fs.existsSync(archive + '.ready')) return;
         try {
+          if (!validTarget()) {
+            controller.abort();
+            return;
+          }
           fs.writeFileSync(archive + '.commit', 'install', { flag: 'wx' });
           update.committed = true;
           stop();

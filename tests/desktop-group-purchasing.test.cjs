@@ -1689,3 +1689,58 @@ test('下线后明确再次上线可恢复同一房间，切换账号清空取�
     d.run("goOffline('1','甲房');bindCommandAccount('乙')");
     assert.equal(d.run('reconnectOnlineUsers.length'),0);
 });
+
+test('团购手动和自动更新安装到读到版本的同一目录，缺失全部清单时仍允许首次安装',async()=>{
+    for (const mode of ['手动','启动','首次']) {
+        const d=desktopConnection(), installed=[];
+        d.api.getFileContent=async file=>{
+            if (mode==='首次' || file!=='目录乙/manifest.json') throw Error('未找到');
+            return JSON.stringify({version:'2.7.0'});
+        };
+        d.api.installUpdate=async options=>installed.push(options.folder);
+        d.run("groupFolders=()=>['目录甲','目录乙'];closeVersionCheckModal=showMainApp=()=>{}; startupGroupUpdateAllowed=true;setTimeout=fn=>{fn();return 1}");
+        if (mode==='启动') await d.run("handleVersionInfo({data:{version:VERSION,groupPurchasingVersion:'2.8.0'}})");
+        else await d.run('downloadGroupUpdate()');
+        assert.deepEqual(installed,[mode==='首次'?'目录甲':'目录乙']);
+    }
+});
+
+test('更新检查期间换目录，不能安装到新目录或已删除的旧目录',async()=>{
+    const d=desktop(), checked=deferred(), installed=[];
+    d.api.getFileContent=()=>checked.promise;
+    d.api.installUpdate=async options=>installed.push(options.folder);
+    d.run("groupFolders=()=>['目录甲','目录乙'];closeVersionCheckModal=()=>{}");
+    const job=d.run('downloadGroupUpdate()');
+    d.run("groupFolders=()=>['目录丙']");
+    checked.resolve(JSON.stringify({version:'2.7.0'}));
+    assert.equal((await job).success,false);
+    assert.deepEqual(installed,[]);
+});
+
+test('主进程在下载或预解压期间移除团购目录，不会提交安装',async()=>{
+    const {EventEmitter}=require('node:events');
+    const main=fs.readFileSync(path.join(__dirname,'..','client','main.js'),'utf8');
+    const start=main.indexOf("ipcMain.handle('install-update'");
+    const handler=main.slice(start,main.indexOf('\n});',start)+4);
+    for(const step of ['下载后','解压后','正常']) {
+        const noop=()=>{},folder=path.resolve('模拟团购'), writes=[], child=new EventEmitter();
+        let install, configured=true, spawned=false;
+        const ctx=vm.createContext({
+            ipcMain:{handle(_channel,fn){install=fn;}},app:{isPackaged:true},clientFolder:folder,
+            activeUpdate:null,path,AbortController,releaseOrigin:'模拟',os:{tmpdir:()=>folder},
+            validPath:path.isAbsolute,key:f=>f,groupDirectories:()=>configured?[folder]:[],
+            fetch:async()=>({ok:true,headers:{get:()=>0}}),require:()=>({Readable:{fromWeb:()=>new EventEmitter()}}),
+            pipeline:async()=>{if(step==='下载后')configured=false;},
+            spawn:()=>{spawned=true;return child;},
+            setInterval(fn){queueMicrotask(()=>{if(step==='解压后')configured=false;fn();child.emit('exit',0);});},
+            clearInterval:noop,fs:{existsSync:()=>true,createWriteStream:noop,writeFileSync:file=>writes.push(path.extname(file)),
+                promises:{mkdtemp:async()=>folder,mkdir:noop,unlink:async()=>{},rmdir:async()=>{}}}
+        });
+        vm.runInContext(handler,ctx);
+        const job=install({sender:{isDestroyed:()=>true}},{id:'测试',kind:'groupPurchasing',folder});
+        if(step==='正常') await job;
+        else await assert.rejects(job,/目录已变更|已取消更新/);
+        assert.equal(spawned,step!=='下载后');
+        assert.deepEqual(writes,step==='正常'?['.commit']:step==='解压后'?['.cancel']:[]);
+    }
+});

@@ -2515,7 +2515,8 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                                 window.groupUpdateUrl = `${SERVER_URL}/JsScript/ArtifactsGroupPurchasing.zip`;
                                 
                                 // 获取当前团购版本
-                                getGroupPurchasingVersion().then(currentGroupVersion => {
+                                const groupTarget = {};
+                                getGroupPurchasingVersion(groupTarget).then(currentGroupVersion => {
                                     document.getElementById('current-group-version').textContent = currentGroupVersion ? `v${currentGroupVersion}` : '未找到';
                                     
                                     // 版本号比较逻辑
@@ -2527,7 +2528,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                                         document.getElementById('update-group-button').textContent = '更新团购';
                                         document.getElementById('update-group-button').onclick = function() {
                                             console.log('点击更新团购按钮');
-                                            downloadGroupUpdate();
+                                            downloadGroupUpdate(groupTarget);
                                         };
                                         document.getElementById('update-group-button').disabled = false;
                                         document.getElementById('update-group-button').style.backgroundColor = '#2f8bd1';
@@ -2547,12 +2548,12 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                                     document.getElementById('current-group-version').textContent = error.message;
                                     
                                     // 路径存在但没找到manifest时允许更新，路径不存在时不允许更新
-                                    if (error.message === '未找到联机团购js的manifest文件') {
+                                    if (groupTarget.folder && error.message === '未找到联机团购 manifest 文件') {
                                         // 路径存在但没找到manifest，允许更新
                                         document.getElementById('update-group-button').textContent = '更新团购';
                                         document.getElementById('update-group-button').onclick = function() {
                                             console.log('点击更新团购按钮');
-                                            downloadGroupUpdate();
+                                            downloadGroupUpdate(groupTarget);
                                         };
                                         document.getElementById('update-group-button').disabled = false;
                                         document.getElementById('update-group-button').style.backgroundColor = '#2f8bd1';
@@ -6596,10 +6597,17 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             return Array.from(new Set(folders));
         }
 
-        async function checkLocalGroupVersion() {
-            for (const folder of groupFolders()) {
-                try { return JSON.parse(await window.electronAPI.getFileContent(folder + '/manifest.json')).version; }
-                catch (_) { /* 继续检查下一份配置 */ }
+        // 每次检查独立保存读取清单的目录，手动与自动更新都使用本次结果。
+        async function checkLocalGroupVersion(target = {}) {
+            target.folders = groupFolders();
+            target.folder = target.folders[0];
+            for (const folder of target.folders) {
+                try {
+                    const version = JSON.parse(await window.electronAPI.getFileContent(folder + '/manifest.json')).version;
+                    if (!version) continue;
+                    target.folder = folder;
+                    return version;
+                } catch (_) { /* 继续检查下一份配置 */ }
             }
             return null;
         }
@@ -6720,7 +6728,8 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                 addLog('开始检查自动更新团购...', 'info');
                 
                 if (!groupFolders().length || !socket?.connected || !isLoggedIn) return;
-                const localVersion = await checkLocalGroupVersion();
+                const groupTarget = {};
+                const localVersion = await checkLocalGroupVersion(groupTarget);
 
                 // 5. 向服务端请求最新版本
                 return new Promise((resolve) => {
@@ -6771,7 +6780,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                                 // 如果需要更新，触发下载
                                 if (needUpdate) {
                                     addLog('开始自动更新团购...', 'info');
-                                    downloadGroupUpdate().then(result => {
+                                    downloadGroupUpdate(groupTarget).then(result => {
                                         resolve(result);
                                     }).catch((err) => {
                                         addLog(`自动更新失败: ${err.message}`, 'error');
@@ -6934,9 +6943,10 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
 
                 // 获取本地团购版本
                 let localGroupVersion = null;
+                const groupTarget = {};
                 if (startupGroupUpdateAllowed) {
                     try {
-                        localGroupVersion = await checkLocalGroupVersion();
+                        localGroupVersion = await checkLocalGroupVersion(groupTarget);
                     } catch (error) {
                         addLog(`读取本地团购版本失败: ${error.message}`, 'warning');
                     }
@@ -6987,7 +6997,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                             document.getElementById('update-group-button').textContent = '更新团购';
                             document.getElementById('update-group-button').onclick = function() {
                                 console.log('点击更新团购按钮');
-                                downloadGroupUpdate();
+                                downloadGroupUpdate(groupTarget);
                             };
                             document.getElementById('update-group-button').disabled = false;
                             document.getElementById('update-group-button').style.backgroundColor = '#2f8bd1';
@@ -7021,7 +7031,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                         document.getElementById('update-group-button').textContent = '更新团购';
                         document.getElementById('update-group-button').onclick = function() {
                             console.log('点击更新团购按钮');
-                            downloadGroupUpdate();
+                            downloadGroupUpdate(groupTarget);
                         };
                         document.getElementById('update-group-button').disabled = false;
                         document.getElementById('update-group-button').style.backgroundColor = '#2f8bd1';
@@ -7055,7 +7065,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                         
                         // 设置团购更新URL
                         window.groupUpdateUrl = `${SERVER_URL}/JsScript/ArtifactsGroupPurchasing.zip`;
-                        const result = await downloadGroupUpdate();
+                        const result = await downloadGroupUpdate(groupTarget);
                         if (result.success) addLog(`自动更新完成，reconnectDisabled=${reconnectDisabled}`, 'info');
                     }
                 }
@@ -7120,14 +7130,14 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
         }
         
         // 获取团购版本
-        async function getGroupPurchasingVersion() {
-            const version = await checkLocalGroupVersion();
+        async function getGroupPurchasingVersion(target) {
+            const version = await checkLocalGroupVersion(target);
             if (!version) throw new Error('未找到联机团购 manifest 文件');
             return version;
         }
 
-        async function downloadGroupUpdate() {
-            return installUpdate('groupPurchasing', { startup: document.getElementById('main-container').classList.contains('hidden') });
+        async function downloadGroupUpdate(groupTarget) {
+            return installUpdate('groupPurchasing', { groupTarget, startup: document.getElementById('main-container').classList.contains('hidden') });
         }
 
         async function downloadUpdate(_url, options = {}) {
@@ -7165,7 +7175,21 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                 status.textContent = '已下载 ' + formatFileSize(event.bytes);
             });
             try {
-                await api.installUpdate({ id, kind, folder: kind === 'groupPurchasing' ? groupFolders()[0] : undefined });
+                let folder;
+                if (kind === 'groupPurchasing') {
+                    const target = options.groupTarget || {};
+                    if (!target.folders) {
+                        target.folders = groupFolders();
+                        if (target.folders.length > 1) await checkLocalGroupVersion(target);
+                        else target.folder = target.folders[0];
+                    }
+                    if (controller.cancelled) throw new Error('已取消更新');
+                    if (!target.folder || JSON.stringify(groupFolders()) !== JSON.stringify(target.folders)) {
+                        throw new Error('团购目录已变更，请重新检查更新');
+                    }
+                    folder = target.folder;
+                }
+                await api.installUpdate({ id, kind, folder });
                 if (kind === 'main') {
                     if (startup) { markClientUpdatePending(options.targetVersion); startupClientUpdateTriggered = true; }
                     reconnectDisabled = true;
