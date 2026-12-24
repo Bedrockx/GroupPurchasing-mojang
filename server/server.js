@@ -890,9 +890,14 @@ function rememberPlaceholderRide(rideId, ride) {
   // 给进场、跑占位路线和网络重连留出时间。每名队员仍从自己实际到位时计 90 分钟。
   const state = { seats, released: new Map(), createdAt: ride.record.createdAt };
   placeholderRides.set(rideId, state);
-  timerManager.setTimeout(() => {
-    if (placeholderRides.get(rideId) === state) placeholderRides.delete(rideId);
-  }, 2 * 60 * 60 * 1000);
+  function expire() {
+    if (placeholderRides.get(rideId) !== state) return;
+    // 跑路线耗时过长时，仍须给已登记席位完整的 90 分钟。
+    const remaining = Math.max(...seats.map(seat => seat.until)) - Date.now();
+    if (remaining > 0) return timerManager.setTimeout(expire, remaining);
+    placeholderRides.delete(rideId);
+  }
+  timerManager.setTimeout(expire, 2 * 60 * 60 * 1000);
 }
 
 function activePlaceholders(uids, except) {
@@ -938,7 +943,7 @@ function handlePlaceholder(socket, message) {
   });
   if (!state && RideManager.activeRides.has(rideId)) return reply(false, { retry: true });
   if (!seat || !seat.key || seat.key !== placeholderKey || seat.accountId !== sender.accountId ||
-      !isOriginalRideAccount(state, seat.accountId) || userAccounts[seat.accountId].isFrozen) return reply(false);
+      !isOriginalRideAccount(state, seat.accountId)) return reply(false);
   // 断网后的新连接可能先于旧连接心跳过期。既不抢占旧连接，也不丢失重试机会。
   if (seat.socketId !== socket.id && io.sockets.sockets.has(seat.socketId)) {
     return reply(false, { retry: true });
@@ -992,9 +997,14 @@ function handlePlaceholder(socket, message) {
     if (!isHost && !state.released.has(player) && (!host.player || !io.sockets.sockets.has(host.socketId))) {
       return reply(false, { retry: true });
     }
+    // 冻结阻止新接管，已登记的席位仍可接收离场通知和结束占位。
+    if (!seat.player && (userAccounts[seat.accountId].isFrozen || !isOriginalRideAccount(state, host.accountId) ||
+        userAccounts[host.accountId].isFrozen)) return reply(false);
+    if ((!seat.player || seat.socketId !== socket.id) && placeholderSeatInUse(state, seat, socket.id)) {
+      return reply(false, { retry: !!seat.player && !seat.superseded });
+    }
     if (!seat.player) {
-      if (placeholderSeatInUse(state, seat, socket.id) ||
-          (!isHost && !state.released.has(player) && placeholderSeatInUse(state, host, host.socketId))) return reply(false);
+      if (!isHost && !state.released.has(player) && placeholderSeatInUse(state, host, host.socketId)) return reply(false);
       if (!isHost) {
         const remaining = message.remainingMs;
         if (!Number.isFinite(remaining) || remaining <= 0 || remaining > PLACEHOLDER_MS) return reply(false);

@@ -1914,3 +1914,24 @@ test('房主拒绝错目录、错车、错通道或跳席通知，存储不足�
     assert.equal(d.run('placeholderTask.stage'),'host');
     assert.ok(d.logs.some(entry=>entry.msg.includes('房主占位状态保存失败')));
 });
+
+test('第35分钟到位的队员与房主，重启后仍保留最后五分钟的保护', async () => {
+    for (const host of [false,true]) {
+        const storage = new Map(), first=await placeholderDesktop(host,storage);
+        await first.declare();
+        first.advance(35*60000);
+        if (!host) await first.occupy();
+        await first.run('ack()');
+        if (host) await first.run("ack({type:'placeholder-guard',remainingMs:5400000})");
+        const again=desktop(storage);
+        const until=first.run(host?'placeholderTask.guardUntil':'placeholderTask.deadline');
+        again.advance(until - again.run('Date.now()') - 5*60000);
+        again.run("isLoggedIn=socket.connected=true;currentRideIdentifier='';getBgiFolderPath=()=> 'D:/模拟';schedules=" +
+            JSON.stringify(first.run('schedules')) + ';restorePlaceholder()');
+        assert.equal(again.run('placeholderBusy()'),true);
+        await again.run('checkPlaceholderTask(placeholderTask)');
+        assert.equal(again.sent.at(-1).type,'placeholder-ready');
+        if (!host) assert.equal(again.sent.at(-1).remainingMs,5*60000);
+        assert.equal(again.run('placeholderBusy()'),true);
+    }
+});

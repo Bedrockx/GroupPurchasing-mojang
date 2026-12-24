@@ -1258,8 +1258,8 @@ for (const recreated of [false, true]) {
     });
 }
 
-async function startPlaceholderRide(t, oldHost = false) {
-  const app = await boot(temporaryData(t));
+async function startPlaceholderRide(t, oldHost = false, options = {}) {
+  const app = await boot(temporaryData(t), options);
   const rideId = await app.openRide();
   const keys = new Map(seats.map(({uid}) => [uid, require('node:crypto').randomUUID()]));
   for (const {uid} of seats) await app.send(uid, {
@@ -1607,3 +1607,79 @@ for (const newer of ['同 UID 异桌面', '原桌面新 UID', '房主已换车']
     assert.equal(app.get('activePlaceholders().size'), 0);
   });
 }
+
+test('冻结期间限制新占位和上线，已登记的房主及队员仍能清场注销，解冻后没有旧锁', async t => {
+  for (const frozen of ['A', 'B']) {
+    const app = await startPlaceholderRide(t);
+    await app.enter('A', 1);
+    await app.enter('B', 2);
+    app.clock.now += 400000;
+    const account = app.get('userAccounts')[frozen];
+    account.isFrozen = true;
+    app.get('offlineFrozenAccount')(frozen);
+    const online = { type: 'user-online', uid: frozen, username: frozen, room: '测试房间', notHost: false };
+    await app.send(frozen, online);
+    assert.equal(app.ack().type, 'error');
+    await app.enter('C', 3);
+    assert.equal(app.ack().accepted, false);
+    await app.enter('B', 2, { placeholderKey: '无效' });
+    assert.equal(app.ack().accepted, false);
+    await app.enter('B', 2);
+    assert.equal(app.ack().accepted, true);
+    await app.release([2], true);
+    assert.equal(app.ack().accepted, true);
+    assert.deepEqual(app.resumed(), [['B',2]]);
+    await app.enter('B', 2, { type: 'placeholder-finished', success: true });
+    assert.equal(app.ack().accepted, true);
+    assert.equal(app.get('activePlaceholders().size'), 0);
+    await app.send(frozen, online);
+    assert.equal(app.ack().type, 'error');
+    app.get('unfreezeAccount')(account);
+    await app.send(frozen, online);
+    assert.ok(app.messages.some(m=>m.uid===frozen && m.data.type==='user-online-success'));
+  }
+});
+
+test('结算后35分钟才到位，服务端清理不会提前结束最后5分钟的占位', async t => {
+  const timers = [];
+  const app = await startPlaceholderRide(t, false, { onTimeout: (fn, ms) => timers.push({ fn, ms }) });
+  const minute = 60000;
+  await app.enter('A', 1);
+  app.clock.now += 35 * minute;
+  await app.enter('B', 2);
+  const state = app.get('placeholderRides').get(app.rideId);
+  assert.equal(state.seats[1].until, app.clock.now + 90 * minute);
+  app.clock.now += 85 * minute;
+  const expire = timers.find(item=>item.ms===120*minute);
+  expire.fn();
+  await new Promise(setImmediate);
+  assert.equal(app.get('placeholderRides').get(app.rideId), state);
+  assert.equal(app.get('activePlaceholders().size'), 2);
+  const remaining = timers.at(-1);
+  assert.equal(remaining.ms, 5 * minute);
+  app.clock.now += remaining.ms;
+  remaining.fn();
+  await new Promise(setImmediate);
+  assert.equal(app.get('placeholderRides').has(app.rideId), false);
+  assert.equal(app.get('activePlaceholders().size'), 0);
+});
+
+test('占位断线后不换绑到已准备其他车的桌面，冲突解除才可补收离场通知', async t => {
+  const app = await startPlaceholderRide(t);
+  await app.enter('A', 1);
+  await app.enter('B', 2);
+  const room = enqueueAfterCooldown(app, { ...seats[2], uid:'B2' });
+  app.get('io.sockets.sockets').delete('B');
+  await app.get('checkAndHandleRideInternal')(room.name);
+  const manager=app.get('RideManager');
+  assert.equal(manager.activeRides.size, 1);
+  await app.enter('B', 2, {}, 'C');
+  assert.equal(app.ack().accepted, false);
+  assert.equal(app.ack().retry, true);
+  assert.equal(app.get('placeholderRides').get(app.rideId).seats[1].socketId,'B');
+  await app.release([2], true);
+  assert.deepEqual(app.resumed(),[]);
+  manager.handleRideCancel([...manager.activeRides.keys()][0]);
+  await app.enter('B', 2, {}, 'C');
+  assert.deepEqual(app.resumed(),[['C',2]]);
+});

@@ -5627,6 +5627,11 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             planPlaceholderCheck(placeholderTask, 0);
         }
 
+        function placeholderExpired(task, now) {
+            const since = task.startedAt || task.created;
+            return now - since >= 2 * 60 * 60 * 1000 && !(task.host && task.guardUntil > now);
+        }
+
         function restorePlaceholder() {
             try {
                 const ends = JSON.parse(localStorage.getItem(PLACEHOLDER_STORE + '-ends') || '[]');
@@ -5641,7 +5646,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                     if (!['taking', 'holding', 'host'].includes(saved.stage) || !saved.key || !saved.channel ||
                         (currentRideIdentifier && currentRideIdentifier !== saved.rideId) ||
                         saved.folder !== getBgiFolderPath() || !saved.schedule || !isScheduleCurrent(saved.schedule) ||
-                        Date.now() - saved.created >= 2 * 60 * 60 * 1000) {
+                        placeholderExpired(saved, Date.now())) {
                         // 同账号重启后配置已变，旧车停止占位，只补回执，不再执行原任务。
                         if (['taking', 'holding'].includes(saved.stage) && saved.deadline > Date.now()) {
                             sendPlaceholderEnd(saved, false);
@@ -5772,7 +5777,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                     return stopPlaceholder(task);
                 }
                 if ((task.stage === 'declaring' && now - task.created >= 10 * 60 * 1000) ||
-                    (task.stage !== 'holding' && now - task.created >= 2 * 60 * 60 * 1000)) return stopPlaceholder(task);
+                    (task.stage !== 'holding' && placeholderExpired(task, now))) return stopPlaceholder(task);
                 if (task.player && now >= (task.nextSend || 0)) {
                     task.nextSend = now + 2500;
                     if (!task.registered) {
