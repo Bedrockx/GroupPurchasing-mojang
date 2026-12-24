@@ -257,3 +257,112 @@ test('占位路线重跑失败或取消时，主流程传播原异常并停止�
         assert.equal(writes.size, 0);
     }
 });
+
+test('队员在截止前已识别进场，最后一次等待跨过超时时间不会同时报炸车', async () => {
+    const { ctx, run } = loadScript(group);
+    let now = 0;
+    ctx.Date = class extends Date {
+        constructor() { super(now); }
+        static now() { return now; }
+    };
+    ctx.sleep = ms => { now += ms; };
+    ctx.readFolder = () => [];
+    ctx.getPlayerSign = () => 2;
+    ctx.notification.error = noop;
+    assert.equal(await ctx.autoEnter({ enterMode: '进入他人世界', enteringUID: '100000001', timeout: 0.005 }), true);
+    assert.equal(run('crashType'), null);
+    assert.equal(run('skipRunning'), false);
+});
+
+test('房主复核界面不可用时保留无名单报告，主动取消任务则继续抛出异常', async () => {
+    const { ctx } = loadScript(group, { p1UID: '100000001', p2UID: '100000002' });
+    ctx.keyPress = () => { throw new Error('无法打开多人界面'); };
+    assert.equal(await ctx.collectHostEvidence(), undefined);
+    ctx.keyPress = noop;
+    ctx.captureGameRegion = () => { throw new Error('A task was canceled.'); };
+    await assert.rejects(ctx.collectHostEvidence(), /A task was canceled/);
+});
+
+test('JSON 车次不带报告时，等待、重新上线和收尾指令均绑定原车', async () => {
+    for (const mode of ['正常', '占位超时', '收尾']) {
+        const { ctx, run, writes } = loadScript(group, {
+            groupMode: '使用JSON配置文件', waitingOneDragon: '等待', afterOneDragon: '收尾',
+            autoReonline: mode === '收尾' ? 1 : 2
+        });
+        run("matchInfo = {myPosition:'2', onlineInfo:{gameName:'乙',uid:'100000002',targetRoom:'房',memberOnly:true,rideIdentifier:'车一'}}");
+        await ctx.handleOnlineRecordAndReonline(mode === '占位超时', 'waitForPlayersArrive');
+        await ctx.generateCommandFile();
+        const cmd = JSON.parse(writes.get('command.json'));
+        assert.equal(cmd.command, mode === '收尾' ? 'start-dragon' : 'online');
+        assert.equal(cmd.params.rideIdentifier, '车一');
+        if (mode !== '收尾') assert.equal(cmd['params*'].rideIdentifier, '车一');
+    }
+});
+
+function timedEntry(settings = {}) {
+    const app = loadScript(group, settings);
+    const { ctx } = app;
+    let now = 100000;
+    ctx.Date = class extends Date {
+        constructor() { super(now); }
+        static now() { return now; }
+    };
+    ctx.sleep = ms => { now += ms; };
+    ctx.readFolder = () => [];
+    ctx.notification.error = ctx.inputText = noop;
+    ctx.captureGameRegion = () => ({ find: () => ({ isExist: () => false }), dispose: noop });
+    return app;
+}
+
+test('最后一次申请后的等待跨过截止时间，仅确认本人已是队员就应成功，0P 仍然超时', async () => {
+    for (const sign of [2, 3, 4, 0, -1]) {
+        const { ctx, run } = timedEntry();
+        let requested = false;
+        const keys = [];
+        ctx.keyPress = key => keys.push(key);
+        ctx.getPlayerSign = () => requested ? sign : 0;
+        ctx.waitForMainUI = (_state, ms) => { requested = true; ctx.sleep(ms); return true; };
+        const ok = await ctx.autoEnter({ enterMode: '进入他人世界', enteringUID: '100000001', timeout: 0.15 });
+        assert.equal(requested, true);
+        assert.equal(ok, sign > 1);
+        assert.equal(run('crashType'), sign > 1 ? null : 'playerTimeoutEnterWorld');
+        assert.deepEqual(keys, ['F2']);
+    }
+});
+
+test('房主最后一次放行跨过静默期，只有完整 F2 名单能免去超时，残缺名单仍上报', async () => {
+    for (const evidence of [
+        { enteredUids: ['100000002', '100000003'], missingUids: [] },
+        { enteredUids: ['100000002'], missingUids: ['100000003'] },
+        { enteredUids: ['100000002', '100000003'] },
+        { enteredUids: ['100000002'], missingUids: [] }, undefined
+    ]) {
+        const { ctx, run } = timedEntry({ p1UID: '100000001', p2UID: '100000002', p3UID: '100000003' });
+        ctx.getPlayerSign = () => 1;
+        ctx.captureGameRegion = () => ({ find: () => ({ isExist: () => true }), dispose: noop });
+        ctx.waitForMainUI = () => ctx.sleep(1200);
+        ctx.collectHostEvidence = () => evidence;
+        ctx.findTotalNumber = () => assert.fail('静默期内不应依赖普通人数识别');
+        const ok = await ctx.autoEnter({ enterMode: '等待他人进入', timeout: 0.03, maxEnterCount: 2 });
+        const complete = evidence?.missingUids?.length === 0 && evidence.enteredUids.length === 2;
+        assert.equal(ok, complete);
+        assert.equal(run('skipRunning'), !complete);
+        assert.equal(run('crashType'), complete ? null : 'waitForExpectedPlayers');
+    }
+});
+
+test('主流程开始占位时才识别到队员编号，也不把已进场队员报成炸车', async () => {
+    const { ctx, run } = timedEntry();
+    run("skipRunning = true; crashType = 'playerTimeoutEnterWorld'");
+    const signs = [2, 0, 0];
+    ctx.getPlayerSign = () => signs.shift();
+    ctx.isMainUI = () => true;
+    ctx.readFolder = folder => [{ fullPath: folder + '/路线.json' }];
+    ctx.genshin.getPositionFromMap = () => ({ x: 14031, y: 440 });
+    let joined;
+    ctx.runPath = file => { joined = file; };
+    await ctx.runGroupPurchasing(false);
+    assert.match(joined, /度假村.*占位/);
+    assert.equal(run('skipRunning'), false);
+    assert.equal(run('crashType'), null);
+});
