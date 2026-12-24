@@ -92,8 +92,20 @@ function mockElement(id = '') {
             node.innerHTML = '';
             content = value;
         },
-        addEventListener() {},
+        events: {},
+        addEventListener(name, fn) { node.events[name] = fn; },
+        scrollTop: 0, clientHeight: 0, scrollHeight: 5200,
+        getBoundingClientRect: () => ({ top: 0, height: 18 }),
+        get firstElementChild() { return node.children[0]; },
         appendChild(child) { node.children.push(child); },
+        prepend(child) { node.children.unshift(child); },
+        replaceChildren(...children) { node.textContent = ''; node.children.push(...children); },
+        querySelectorAll(selector) {
+            assert.equal(selector, '[data-hit]');
+            return Array.from(html.matchAll(/data-hit="(\d+)"/g), ([, hit]) => ({
+                ...mockElement(), dataset: { hit }, parentElement: mockElement()
+            }));
+        },
         querySelector(selector) {
             if (!descendants.has(selector)) {
                 const markup = selector.startsWith('#') ? `id="${selector.slice(1)}"` : `<${selector}`;
@@ -129,6 +141,7 @@ function adminBrowser() {
             return socket;
         },
         document: {
+            addEventListener() {},
             getElementById: element,
             createElement() { return mockElement(); },
             querySelectorAll(selector) {
@@ -142,6 +155,7 @@ function adminBrowser() {
         sessionStorage: mockStorage(),
         crypto: webcrypto,
         CryptoJS: { SHA256: digest },
+        Blob, Response, DecompressionStream,
         FileReader: class {
             readAsDataURL() { readers.push(this); }
         },
@@ -680,4 +694,246 @@ test('归责结论、UID 人员详情和旧报告内容均转义，未知 UID �
     assert.match(legacy, /已进入: &lt;img/);
     assert.match(legacy, /未进入: &lt;img/);
     assert.doesNotMatch(legacy, /<img/);
+});
+
+test('管理端忽略旧日期回执，收证中单列，共用账户说明不把无责席写成过错方', () => {
+    const browser = adminBrowser();
+    const socket = startAdminSession(browser);
+    browser.element('ride-record-date').value = '2026-12-23';
+    browser.element('ride-filter-room').value = 'all';
+    browser.element('ride-filter-status').value = 'collecting';
+    const record = crashRideRecord({ status: 'completed', crashReports: [], pendingCrashReports: [{ uid: '100000002' }] });
+    socket.receiveMessage({ type: 'ride-records', date: '2026-12-23', data: [record] });
+    socket.receiveMessage({ type: 'ride-records', date: '2026-12-22', data: [] });
+    assert.match(browser.element('ride-records-container').children[0].innerHTML, /炸车收证中/);
+    assert.equal(browser.evaluate('window.rideRecordsData.length'), 1);
+    const settled = crashRideRecord({ crashVerdict: { status: 'attributed', atFaultUids: ['100000002'] } });
+    settled.riders[2].accountId = settled.riders[1].accountId;
+    const html = renderCrashRide(settled);
+    assert.match(html, /席位 2、3 共用账号/);
+    assert.match(html, /最终过错方:<\/strong> 乙 \(UID: 100000002, 位置: 2\)<\/p>/);
+});
+
+function logViewer() {
+    const browser = adminBrowser();
+    const socket = startAdminSession(browser);
+    const el = browser.element;
+    const run = browser.evaluate;
+    const box = el('log-content-container');
+    el('log-date').value = '2026-12-23';
+    el('log-event-filter').value = 'all';
+    const request = () => socket.outbound.at(-1).message;
+    const respond = (msg, text, fields = {}, encoding) => socket.receiveMessage({
+        type: 'log-file-content', fileName: msg.fileName, content: text, encoding,
+        page: { id: msg.page.id, lines: 1, snapshot: 7000, nextBefore: null, nextAfter: null, hitBase: 0, total: 0, ...fields }
+    });
+    run('loadLogFilesByDate()');
+    return { socket, el, run, box, request, respond };
+}
+
+test('管理日志接近顶部预取一次，前插时锚定阅读位置，全部加载遵循字节游标和原筛选', () => {
+    const { el, run, box, request, respond, socket } = logViewer();
+    const latest = request();
+    assert.equal(latest.type, 'get-log-file-content');
+    assert.equal(latest.page.before, null);
+    assert.equal(latest.page.bulk, false);
+    assert.equal(latest.page.gzip, true);
+    respond(latest, '最新', { nextBefore: 6000 });
+    const root = box.children[0];
+    const original = root.children[0];
+    original.getBoundingClientRect = () => ({ top: root.children.indexOf(original) * 3300 - box.scrollTop });
+    box.clientHeight = 500;
+    box.scrollTop = 502;
+    const count = socket.outbound.length;
+    run('continueLogLoading()');
+    assert.equal(socket.outbound.length, count);
+    box.scrollTop = 485;
+    run('continueLogLoading(); continueLogLoading()');
+    assert.equal(socket.outbound.length, count + 1);
+    assert.equal(request().page.before, 6000);
+    assert.equal(request().page.snapshot, 7000);
+    box.scrollTop = 150;
+    respond(request(), '中间', { nextBefore: 3000 });
+    assert.equal(box.scrollTop, 3450);
+    assert.deepEqual(root.children.map(n => n.textContent), ['中间', '最新']);
+    run('loadAllLogs()');
+    assert.equal(request().page.bulk, true);
+    assert.equal(request().page.before, 3000);
+    respond(request(), '较早', { nextBefore: 120 });
+    assert.equal(request().page.before, 120);
+    respond(request(), '最早');
+    assert.deepEqual(root.children.map(n => n.textContent), ['最早', '较早', '中间', '最新']);
+    assert.equal(el('log-load-all').disabled, true);
+    assert.match(el('log-page-info').textContent, /4 行.*已全部加载/);
+    run('downloadLog()');
+    assert.equal(request().type, 'download-log-file');
+});
+
+test('全文查找按全日命中数定位，同一行多处命中，跨段跳转和仅命中行往返保留原文位置', () => {
+    const { el, run, box, request, respond, socket } = logViewer();
+    const first = request();
+    el('log-search-input').value = '<b>';
+    el('log-event-filter').value = 'POINTS';
+    run('searchLog()');
+    const query = request();
+    assert.equal(query.page.match, 1);
+    assert.equal(query.page.event, 'POINTS');
+    assert.equal(query.page.searchMode, 'context');
+    respond(first, '过期结果');
+    assert.equal(box.children[0].children.length, 0);
+    respond(query, '[11:22:34] [POINTS] 积分 <b> <b> <img>', { total: 1082, nextAfter: 1200 });
+    const html = box.children[0].children[0].innerHTML;
+    assert.match(html, /&lt;b&gt;/);
+    assert.doesNotMatch(html, /<img>|<b>/);
+    const counter = el('search-result');
+    assert.match(counter.textContent, /第 1 处.*共 1082 处/);
+    const count = socket.outbound.length;
+    run('searchLog(1)');
+    assert.equal(socket.outbound.length, count);
+    assert.match(counter.textContent, /第 2 处/);
+    run('searchLog(1)');
+    assert.equal(request().page.match, 3);
+    assert.equal(request().page.snapshot, 7000);
+    respond(request(), '第三处 <b>', { total: 1082, hitBase: 2 });
+    assert.match(counter.textContent, /第 3 处/);
+    el('log-matches-only').checked = true;
+    run('changeLogMatchMode()');
+    assert.equal(request().page.searchMode, 'matches');
+    respond(request(), '仅命中 <b>', { total: 1082, hitBase: 2 });
+    const root = box.children[0];
+    box.scrollTop = 612;
+    run('selectLogHit({target:{ closest: () => ({ dataset: { hit:"3" } }) }})');
+    assert.equal(request().page.searchMode, 'context');
+    respond(request(), '原文前后 <b>', { total: 1082, hitBase: 2 });
+    assert.equal(el('log-return').hidden, false);
+    run('returnToLogResults()');
+    assert.equal(box.scrollTop, 612);
+    assert.equal(box.children[0], root);
+    assert.equal(el('log-matches-only').checked, true);
+    run('searchLog(-1)');
+    assert.equal(request().page.match, 2);
+    respond(request(), '<b>\n<b>', { total: 1082, lines: 2 });
+    run('searchLog(-1);searchLog(-1)');
+    assert.equal(request().page.match, 1082);
+});
+
+test('日志查询失败保留已读内容，切换日期或登出丢弃旧响应，空结果有明确提示', () => {
+    const { el, run, box, request, respond, socket } = logViewer();
+    respond(request(), '最新', { nextBefore: 3000 });
+    run('loadAllLogs()');
+    respond(request(), '', { error: '日志文件已变更，请刷新' });
+    assert.equal(box.children[0].children[0].textContent, '最新');
+    assert.match(el('log-page-info').textContent, /请刷新/);
+    el('log-search-input').value = '缺失';
+    run('searchLog()');
+    const stale = request();
+    el('log-date').value = '2026-12-24';
+    run('loadLogFilesByDate()');
+    assert.equal(request().page.keyword, '缺失');
+    assert.equal(request().page.snapshot, null);
+    respond(stale, '旧文件');
+    assert.equal(box.children[0].children.length, 0);
+    respond(request(), '', { lines: 0 });
+    assert.match(el('search-result').textContent, /共 0 处/);
+    assert.equal(el('log-next').disabled, true);
+    run('loadLogFilesByDate()');
+    const old = request();
+    socket.receiveDisconnect();
+    respond(old, '旧账号');
+    assert.equal(box.children.length, 0);
+    assert.equal(el('log-search-input').value, '');
+});
+
+test('压缩日志异步解压期间重查，迟到结果不能覆盖新页面', async () => {
+    const { el, run, box, request, respond } = logViewer();
+    const compressed = require('node:zlib').gzipSync('第一轮');
+    respond(request(), compressed, {}, 'gzip');
+    el('log-search-input').value = '最新';
+    run('searchLog()');
+    respond(request(), require('node:zlib').gzipSync('最新结果'), { total: 1 }, 'gzip');
+    for (let i = 0; i < 100 && run('logView.loading'); i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.match(box.children[0].children[0].innerHTML, /最新/);
+    assert.match(el('search-result').textContent, /共 1 处/);
+});
+
+test('搜索框回车或失焦立即查找，修改关键词时保留原计数，紧接点击查找不会跳过首个匹配', () => {
+    const { run, el, request, respond, socket } = logViewer();
+    run('setupLogViewer()');
+    const input = el('log-search-input');
+    const status = el('search-result');
+    input.value = '甲';
+    input.events.keydown({ key: 'Enter', isComposing: true });
+    assert.equal(request().page.keyword, '');
+    input.events.keydown({ key: 'Enter' });
+    assert.equal(request().page.keyword, '甲');
+    respond(request(), '甲甲甲', { total: 3 });
+    input.value = '乙';
+    input.events.input();
+    assert.match(status.textContent, /共 3 处/);
+    input.events.blur();
+    assert.equal(request().page.keyword, '乙');
+    assert.match(status.textContent, /共 3 处/);
+    const count = socket.outbound.length;
+    run('searchLog(0)');
+    respond(request(), '乙乙', { total: 2 });
+    run('searchLog(0)');
+    assert.match(status.textContent, /第 1 处.*共 2 处/);
+    assert.equal(socket.outbound.length, count);
+    input.events.keydown({ key: 'Enter' });
+    assert.match(status.textContent, /第 2 处/);
+    input.events.keydown({ key: 'Enter', shiftKey: true });
+    assert.match(status.textContent, /第 1 处/);
+});
+
+test('管理员日志下载解压期间重连，旧会话完成时不再弹出下载', async () => {
+    const view = adminBrowser();
+    const socket = startAdminSession(view);
+    view.evaluate('let finishDownload, downloads=0; decodeLogContent=()=>new Promise(resolve=>finishDownload=resolve); downloadFile=()=>downloads++');
+    socket.receiveMessage({ type: 'log-file-download', fileName: '2026-12-23.log', encoding: 'gzip' });
+    socket.receiveDisconnect();
+    socket.receiveConnect('second');
+    checkChallenge(socket, 'second', 'second-key');
+    authorize(socket);
+    view.evaluate('finishDownload("旧内容")');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(view.evaluate('downloads'), 0);
+});
+
+test('大范围命中只在视口附近绘制高亮，离开后回收，跳到未绘制的命中不再发网络请求', () => {
+  const { el, run, request, respond, socket } = logViewer();
+  run('let observer; globalThis.IntersectionObserver = class {constructor(cb) {observer=this;this.cb=cb;this.observed=[]} observe(node){this.observed.push(node)} disconnect(){this.observed=[]} }');
+  el('log-search-input').value = '甲';
+  run('searchLog()');
+  const lines = Array.from({ length: 400 }, () => '甲'.repeat(20) + '<不可执行>');
+  respond(request(), lines.join('\n'), { total:8000, lines:400, hitBase:0 });
+  const received = socket.outbound.length;
+  assert.equal(run('logView.current'), 1);
+  assert.ok(run('logView.marks.size') <= 1024);
+  assert.ok(run('observer.observed.length') >= 5);
+  run('logView.root.contains = node => observer.observed.includes(node); observer.cb([{ target:observer.observed[0], isIntersecting:false }])');
+  assert.equal(run('logView.marks.size'), 0);
+  run('searchLog(-1)');
+  assert.equal(run('logView.current'), 8000);
+  run('searchLog(1)');
+  assert.equal(run('logView.current'), 1);
+  assert.equal(socket.outbound.length, received);
+  assert.match(run("logView.blocks[0].node.innerHTML"), /&lt;不可执行&gt;/);
+  run('resetLogView()');
+  assert.equal(run('observer.observed.length'), 0);
+});
+
+test('单行超密集匹配时也能从首处循环到末处，并显示准确的全日序号', () => {
+  const { el, run, request, respond, socket } = logViewer();
+  el('log-search-input').value = '1';
+  run('searchLog()');
+  respond(request(), '1'.repeat(25000), { total:25000 });
+  const count = socket.outbound.length;
+  assert.equal(run('logView.marks.size'), 1024);
+  run('searchLog(-1)');
+  assert.equal(run('logView.current'), 25000);
+  assert.match(el('search-result').textContent, /第 25000 处.*共 25000 处/);
+  assert.equal(run('logView.marks.size'), 1024);
+  run('searchLog(1)');
+  assert.equal(run('logView.current'), 1);
+  assert.equal(socket.outbound.length, count);
 });
