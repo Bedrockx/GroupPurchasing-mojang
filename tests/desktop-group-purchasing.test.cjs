@@ -1363,6 +1363,7 @@ test('接管后客户端重启仅同账号同调度恢复，保存原截止时�
     await first.occupy();
     await first.run('ack()');
     const deadline = first.run('placeholderTask.deadline');
+    const protectedUntil = first.run('dragonProtectedUntil');
     const again = desktop(storage);
     const operations = [];
     again.api.finishPlaceholder = async () => ({});
@@ -1375,6 +1376,11 @@ test('接管后客户端重启仅同账号同调度恢复，保存原截止时�
     assert.equal(again.sent.at(-1).type,'placeholder-ready');
     assert.equal(again.sent.at(-1).placeholderKey,first.sent[0].placeholderKey);
     await again.run("handlePlaceholderMessage({type:'placeholder-resume',rideId:'本车',uid:'2',player:3})");
+    assert.equal(again.run('placeholderTask.protectedUntil'), protectedUntil);
+    again.advance(protectedUntil - again.run('Date.now()') - 1);
+    await again.run('checkPlaceholderTask(placeholderTask)');
+    assert.deepEqual(operations, []);
+    again.advance(1);
     await again.run('checkPlaceholderTask(placeholderTask)');
     await new Promise(setImmediate);
     assert.deepEqual(operations,['自定收尾']);
@@ -1468,6 +1474,7 @@ test('占位收尾清理失败或进程未启动时不能回报启动成功',asy
         await d.declare();
         await d.occupy();
         await d.run('ack()');
+        d.advance(120000);
         d.run('endProtection()');
         const waited = deferred();
         if (fail === '清理失败') d.api.closeProcess = () => waited.promise;
@@ -1808,5 +1815,44 @@ test('手机触发常驻程序在 spawn 后即获成功回执，启动失败与�
         assert.equal(d.sent[0].success,ext==='.exe'||ext==='.EXE');
         assert.equal(d.sent[0].requestId,'本次');
         if(d.sent[0].success) assert.match(d.sent[0].resultMessage,/已启动/);
+    }
+});
+
+test('同账号重启时原调度或目录失效，只补占位结束回执，不把执行权交给另一个账号', async () => {
+    const original = new Map(), first = await placeholderDesktop(false, original);
+    await first.declare();
+    await first.occupy();
+    await first.run('ack()');
+    const saved = JSON.parse(original.get('mojang-placeholder-v1'));
+    const config = JSON.stringify(first.run('schedules'));
+    for (const stage of ['holding', 'taking']) {
+        for (const change of ["getBgiFolderPath=()=> '新路径'", "schedules=[]",
+            "schedules[0].action.config.configName='新联机'", "currentRideIdentifier='后车'"]) {
+            const storage = new Map(original);
+            storage.set('mojang-placeholder-v1', JSON.stringify({ ...saved, stage }));
+            const other = desktop(storage, '乙');
+            other.run('isLoggedIn=socket.connected=true; restorePlaceholder()');
+            assert.equal(other.sent.length, 0);
+            assert.ok(storage.get('mojang-placeholder-v1'));
+            const again = desktop(storage);
+            again.advance(400000);
+            again.run("isLoggedIn=socket.connected=true; currentRideIdentifier=''; getBgiFolderPath=()=> 'D:/模拟'; schedules=" +
+                config + ';' + change + ';restorePlaceholder()');
+            assert.equal(again.run('placeholderTask'), null);
+            assert.equal(storage.get('mojang-placeholder-v1'), '');
+            assert.equal(again.sent.length, 1);
+            const end = again.sent[0];
+            assert.equal(end.type, 'placeholder-finished');
+            assert.equal(end.success, false);
+            assert.equal(end.uid, saved.uid);
+            assert.equal(end.placeholderKey, saved.key);
+            assert.equal(end.rideId, saved.rideId);
+            assert.equal(JSON.parse(storage.get('mojang-placeholder-v1-ends')).length, 1);
+            again.run('processRetryQueue()');
+            assert.equal(again.sent[1].type, 'placeholder-finished');
+            await again.run('handlePlaceholderMessage')({ ...end, type: 'placeholder-ack', request: end.type, accepted: true });
+            again.run('processRetryQueue()');
+            assert.equal(again.sent.length, 2);
+        }
     }
 });

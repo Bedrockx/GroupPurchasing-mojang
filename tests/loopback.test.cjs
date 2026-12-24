@@ -994,7 +994,7 @@ test('真实回环贯通团购声明、四桌面与服务器，按原始 P 位�
             ack:request=>receive('placeholder-ack','placeholder-'+request),
             async declare() { await js.declarePlaceholder(); await step(); },
             async occupy(player) {
-                await js.writePlaceholderCommand('placeholder-ready',{player,startedAt:Date.now()});
+                await js.writePlaceholderCommand('placeholder-ready',{player,startedAt:run('Date.now()')});
                 assert.equal((await this.ack('ready')).accepted,true);
             }
         };
@@ -1011,7 +1011,9 @@ test('真实回环贯通团购声明、四桌面与服务器，按原始 P 位�
         await pc.run('handleRideMessage2')(starts[i]);
         team[i].send({type:'get-current-user-info'});
         await team[i].next('user-info');
-        pc.run("dragonTimer=null;timerType=null;resetPreparedRide()");
+        // 单独推进桌面时钟以越过原车保护期，服务端和 Socket.IO 仍使用真实时间。
+        pc.run("const RealDate=Date; Date=class extends RealDate {static now(){return RealDate.now()+120000}};" +
+            "dragonTimer=null;timerType=null;resetPreparedRide()");
         assert.deepEqual(pc.events,['BetterGI.exe','联机']);
         pc.events.length=0;
     }

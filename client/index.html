@@ -5595,19 +5595,22 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                 placeholderKey: task.key, ...fields });
         }
 
+        function sendPlaceholderEnd(task, success) {
+            const { owner, rideId, uid, player, key, deadline } = task;
+            if (task.host || !key || !rideId || !uid || ![2, 3, 4].includes(player)) return;
+            if (deadline > Date.now()) {
+                pendingPlaceholderEnds.set(rideId, { owner, rideId, uid, player, key, deadline, success });
+                storePlaceholderEnds();
+                startRetryTimer();
+            }
+            sendPlaceholder(task, 'placeholder-finished', { success });
+        }
+
         function stopPlaceholder(task, success = false) {
             if (!task || task !== placeholderTask) return;
             clearTimeout(placeholderTimer);
             placeholderTask = null;
-            if (!task.host && task.player) {
-                const { owner, rideId, uid, player, key, deadline } = task;
-                if (deadline > Date.now()) {
-                    pendingPlaceholderEnds.set(rideId, { owner, rideId, uid, player, key, deadline, success });
-                    storePlaceholderEnds();
-                    startRetryTimer();
-                }
-                sendPlaceholder(task, 'placeholder-finished', { success });
-            }
+            sendPlaceholderEnd(task, success);
             try { savePlaceholder(null); } catch { addLog('占位状态清理失败', 'warning'); }
         }
 
@@ -5617,7 +5620,8 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
             placeholderTask = {
                 owner: accountId, rideId: ride.rideId, uid: String(ride.uid), channel: ride.channel,
                 key: ride.readyReply.placeholderKey, host: ride.host, schedule: ride.schedule,
-                folder: ride.folder, jsFolder: ride.jsFolder, stage: 'declaring', created: Date.now()
+                folder: ride.folder, jsFolder: ride.jsFolder, stage: 'declaring', created: Date.now(),
+                protectedUntil: dragonProtectedUntil
             };
             planPlaceholderCheck(placeholderTask, 0);
         }
@@ -5635,8 +5639,14 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                 if (!placeholderTask) {
                     if (!['taking', 'holding', 'host'].includes(saved.stage) || !saved.key || !saved.channel ||
                         (currentRideIdentifier && currentRideIdentifier !== saved.rideId) ||
-                        saved.folder !== getBgiFolderPath() || !isScheduleCurrent(saved.schedule) ||
-                        Date.now() - saved.created >= 2 * 60 * 60 * 1000) return savePlaceholder(null);
+                        saved.folder !== getBgiFolderPath() || !saved.schedule || !isScheduleCurrent(saved.schedule) ||
+                        Date.now() - saved.created >= 2 * 60 * 60 * 1000) {
+                        // 同账号重启后配置已变，旧车停止占位，只补回执，不再执行原任务。
+                        if (['taking', 'holding'].includes(saved.stage) && saved.deadline > Date.now()) {
+                            sendPlaceholderEnd(saved, false);
+                        }
+                        return savePlaceholder(null);
+                    }
                     placeholderTask = saved;
                     currentRideIdentifier = saved.rideId;
                     if (saved.stage === 'taking') {
@@ -5721,7 +5731,7 @@ RdJUCfa4beKwhcspRiruFg1f2mC6TzOxxmQlJEQvmEm1VSJ+2Vgj4JSDSYfeAuaSm4edhIv/Vz6MRU5B
                 const now = Date.now();
                 if (task.stage === 'holding' && (task.reason || now >= task.deadline)) {
                     task.reason ||= 'timeout';
-                    if (timerType === 'protection' || activeDragonLaunch || dragonTimer) {
+                    if (now < task.protectedUntil || timerType === 'protection' || activeDragonLaunch || dragonTimer) {
                         return planPlaceholderCheck(task);
                     }
                     task.stage = 'finishing';
