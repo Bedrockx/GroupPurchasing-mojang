@@ -813,6 +813,8 @@ const RideManager = {
         log('启动取消，仅按原房间重排，丢弃发车中暂存的上线请求', LOG_TYPES.ONLINE, { rideId, uid: rider.uid });
         return;
       }
+      // 取消可能来自其他席位退出或超时，明确拒绝准备的席位不应通过暂存请求重新上线。
+      if (ride.readyStatus.get(rider.uid) === false) return;
       if (getConnectionBySocketId(pending.socket.id)?.accountId !== pending.accountId) return;
       for (const data of pending.byRoom.values()) handleUserOnline(data, pending.socket);
     });
@@ -3567,9 +3569,6 @@ async function handleReceivedMessage(socket, message) {
               // 检查是否所有用户都已回复
               if (ride.readyStatus.size === ride.riders.length && !ride.imageNegotiationStarted) {
                 if (!host || ride.riders.some(seat => !ride.readyStatus.get(seat.uid))) {
-                  for (const seat of ride.riders) {
-                    if (!ride.readyStatus.get(seat.uid)) RideManager.pendingOnlineRequests.delete(seat.uid);
-                  }
                   RideManager.handleRideCancel(rideId, '房主或队员未就绪');
                   break;
                 }
@@ -4480,6 +4479,7 @@ async function checkAndHandleRideInternal(roomName) {
     const onlineUsers = room.users.filter(item => !item.disconnected && userAccounts[item.accountId] &&
       !userAccounts[item.accountId].isFrozen && io.sockets.sockets.has(item.socketId) && !busy.has(item.socketId));
     function selectMembers(host, candidates) {
+      if (roomInfo.count === 1) return [];
       const connections = new Set([host.socketId]);
       const selected = [];
       for (const candidate of candidates) {

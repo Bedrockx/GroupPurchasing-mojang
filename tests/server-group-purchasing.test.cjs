@@ -1359,3 +1359,44 @@ test('占位期间仅保护本车连接与 UID，服务端重登记不能延长�
   assert.ok(a.get('roomUsers').get(online.room).users.some(user => user.uid === 'B'));
   assert.equal(a.get('activePlaceholders().size'),0);
 });
+
+for(const mode of ['random','points','vip']) {
+  test('单人房有多名候补时只选一位房主，其他人保留顺序：'+mode,async t=>{
+    const app=await boot(temporaryData(t));
+    const room={name:'测试房间',count:1,mode,users:seats.map(s=>({...s,notHost:!['A','D'].includes(s.uid)}))};
+    app.get('userAccounts').D.points=50;
+    app.get('rooms').push(room);
+    app.get('roomUsers').set(room.name,room);
+    await app.get('checkAndHandleRideInternal')(room.name);
+    const expected=mode==='points'?'D':'A';
+    const ride=[...app.get('RideManager.activeRides').values()][0];
+    assert.ok(ride);
+    assert.deepEqual(Array.from(ride.riders,s=>s.uid),[expected]);
+    assert.deepEqual(Array.from(room.users,s=>s.uid),seats.filter(s=>s.uid!==expected).map(s=>s.uid));
+    await app.send(expected,{type:'ride-ready',uid:expected,rideId:ride.record.rideId,ready:true});
+    assert.equal(ride.record.charged,true);
+  });
+}
+
+for(const mode of ['其他人超时','其他人退车','全部回执']) {
+  test('准备期明确未就绪的席位不回放多房暂存申请：'+mode,async t=>{
+    let expire;
+    const app=await boot(temporaryData(t),{onTimeout(fn,ms){ if(ms===30000) expire=fn; }});
+    const rideId=await app.openRide();
+    const manager=app.get('RideManager');
+    app.get('userAccounts').B.rooms.push('待机');
+    const ready=(uid,value)=>app.send(uid,{type:'ride-ready',rideId,uid,ready:value});
+    await ready('A',true);
+    await ready('B',false);
+    for(const room of ['测试房间','待机']) await app.send('B',{type:'user-online',uid:'B',username:'B',room,notHost:true});
+    assert.equal(manager.pendingOnlineRequests.get('B').byRoom.size,2);
+    if(mode==='其他人超时') await expire();
+    if(mode==='其他人退车') await app.send('D',{type:'user-offline',uid:'D',room:'测试房间'});
+    if(mode==='全部回执') {await ready('C',true);await ready('D',true);}
+    assert.equal(manager.activeRides.size,0);
+    assert.equal(manager.pendingOnlineRequests.size,0);
+    for(const room of app.get('roomUsers').values()) assert.ok(!room.users.some(s=>s.uid==='B'));
+    assert.ok(app.get('roomUsers').get('测试房间').users.some(s=>s.uid==='A'));
+    assert.equal(app.get('userAccounts').B.points,20);
+  });
+}
