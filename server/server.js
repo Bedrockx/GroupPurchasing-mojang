@@ -6799,6 +6799,7 @@ function handleGetLogFiles(socket) {
 
 // 只保留每个管理连接当前的查询和命中位置。日志追加时沿用第一次查询的文件长度。
 const activeLogQueries = new WeakMap();
+const activeGainQueries = new WeakMap();
 const logSearchIndexes = new WeakMap();
 const LOG_BLOCK_BYTES = 32 * 1024;
 const LOG_LINE_LIMIT = 1024 * 1024;
@@ -7163,6 +7164,9 @@ async function handleGetRideRecords(data, socket) {
  * @param {Object} socket - Socket.io连接对象
  */
 async function handleGetGainRecords(data, socket) {
+  // 版榜逐日读文件可能比日榜更晚返回。每个连接只发送最后一次选择的结果。
+  const query = Symbol();
+  activeGainQueries.set(socket, query);
   try {
     const { gainType, date, requestAccountId } = data;
     const type = gainType;
@@ -7227,8 +7231,10 @@ async function handleGetGainRecords(data, socket) {
     const userDateMap = new Map();
 
     for (const filePath of filesToRead) {
+      if (activeGainQueries.get(socket) !== query) return;
       try {
         const content = await fs.promises.readFile(filePath, 'utf8');
+        if (activeGainQueries.get(socket) !== query) return;
         if (content) {
           const records = JSON.parse(content);
           const date = path.basename(filePath, '.json'); // 从文件名提取日期
@@ -7351,12 +7357,14 @@ async function handleGetGainRecords(data, socket) {
       };
     });
 
+    if (activeGainQueries.get(socket) !== query) return;
     socket.emit('message', {
       type: 'gain-records',
       data: resultData
     });
     log(`发送收益排行榜(${displayType})给客户端，共 ${resultData.length} 条（合并后）`, LOG_TYPES.DEBUG);
   } catch (error) {
+    if (activeGainQueries.get(socket) !== query) return;
     handleError(error, 'handleGetGainRecords');
     socket.emit('message', {
       type: 'error',
@@ -7399,6 +7407,7 @@ io.on('connection', (socket) => {
 
   // Handle disconnection
   socket.on('disconnect', () => {
+    activeGainQueries.delete(socket);
     activeLogQueries.delete(socket);
     logSearchIndexes.delete(socket);
     // 截图可能仍在桌面采集中，尚未产生任何分片。手机离线也要停止对应请求。

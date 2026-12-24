@@ -1400,3 +1400,27 @@ for(const mode of ['其他人超时','其他人退车','全部回执']) {
     assert.equal(app.get('userAccounts').B.points,20);
   });
 }
+
+test('收益查询只回本连接最后选择的榜单，旧版榜不覆盖日榜且其他桌面不受影响',async t=>{
+  const dir=temporaryData(t), app=await boot(dir);
+  for(const date of ['2024-02-29','2024-03-01']){
+    fs.writeFileSync(path.join(dir,'gainRecords',date+'.json'),JSON.stringify({A:[{gameAccount:'示例',expGain:10,moraGain:0}]}));
+  }
+  const original=fs.promises.readFile;
+  let unblock, first=true;
+  const gate=new Promise(resolve=>{unblock=resolve;});
+  Object.defineProperty(app.disk,'promises',{value:{...fs.promises,async readFile(...args){
+    if(first){first=false;await gate;}
+    return original(...args);
+  }}});
+  const request=(uid,gainType)=>app.send(uid,{type:'get-gain-records',gainType,date:'2024-03-01'});
+  const old=request('A','version');
+  assert.equal(first,false);
+  await request('B','week');
+  await request('A','day');
+  unblock();
+  await old;
+  const values=uid=>app.messages.filter(m=>m.uid===uid&&m.data.type==='gain-records').map(m=>m.data.data.find(x=>x.gameAccount==='示例').expGain);
+  assert.deepEqual(values('A'),[10]);
+  assert.deepEqual(values('B'),[20]);
+});
