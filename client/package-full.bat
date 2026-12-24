@@ -59,22 +59,7 @@ if exist "modelUser" (
     echo Skipping this step
 )
 echo.
-echo Step 5: Copying LCB template User folder to mojang...
-if exist "modelUserLcb" (
-    echo Found modelUserLcb directory, copying...
-    xcopy /s /e /i /y "modelUserLcb" "mojang\modelUserLcb\"
-    if errorlevel 1 (
-        echo Failed to copy LCB template User folder
-        pause
-        exit /b 1
-    )
-    echo LCB Template User folder copied successfully
-) else (
-    echo modelUserLcb directory does not exist
-    echo Skipping this step
-)
-echo.
-echo Step 6: Copying update script to mojang...
+echo Step 5: Copying update script to mojang...
 if exist "updater.ps1" (
     echo Found updater.ps1, copying...
     copy "updater.ps1" "mojang\"
