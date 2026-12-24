@@ -12,6 +12,7 @@ const { once } = require('node:events');
 const filename = path.resolve(__dirname, '../server/server.js');
 const source = fs.readFileSync(filename, 'utf8');
 const desktop = createRequire(path.resolve(__dirname, '../client/package.json'));
+const clientVersion = desktop('./package.json').version;
 const clientScript = path.resolve(path.dirname(desktop.resolve('socket.io')), '../client-dist/socket.io.js');
 // 浏览器构造器与 WebSocket 必须来自同一环境，否则 Socket.IO 的二进制类型判断会失败。
 const browser = vm.createContext({
@@ -101,7 +102,7 @@ async function start(t) {
         client.on('message', onMessage);
       });
     }
-    const request = { type: 'login', accountId, version: '2.2.1', ...extra };
+    const request = { type: 'login', accountId, version: clientVersion, ...extra };
     send(request);
     const { key } = await next('login-key');
     send({ ...request, key, password: createHash('sha256').update(password + key).digest('hex') });
@@ -121,6 +122,32 @@ async function start(t) {
   }
   return { dir, logs, get, login, url };
 }
+
+test('旧版客户端可登录，管理端设置的发布版本与桌面、团购清单和版本接口一致', async t => {
+  const html = fs.readFileSync(path.resolve(__dirname, '../client/index.html'), 'utf8');
+  const lock = desktop('./package-lock.json');
+  assert.equal(html.match(/const VERSION = '([^']+)'/)[1], clientVersion);
+  assert.equal(lock.version, clientVersion);
+  assert.equal(lock.packages[''].version, clientVersion);
+  const groupPurchasingVersion = require('../js/ArtifactsGroupPurchasing/manifest.json').version;
+  const compare = vm.runInNewContext('(' + html.match(/function compareVersions\([\s\S]+?\n        \}/)[0] + ')');
+  assert.equal(compare('2.2.1', clientVersion), -1);
+  assert.equal(compare('2.8.4', groupPurchasingVersion), -1);
+
+  const app = await start(t);
+  const admin = await app.login('admin', { isAdminLogin: true });
+  const old = await app.login('A', { version: '2.2.1' });
+  admin.send({ type: 'update-versions', clientVersion, groupPurchasingVersion });
+  assert.equal((await admin.next('update-versions-result')).data.success, true);
+  admin.send({ type: 'get-versions' });
+  const { serverVersion } = (await admin.next('versions-result')).data;
+  assert.equal(compare('1.4.0', serverVersion), -1);
+  old.send({ type: 'check-version' });
+  const expected = { version: clientVersion, groupPurchasingVersion };
+  assert.deepEqual({ ...(await old.next('version-check-result')).data }, { ...expected, serverVersion });
+  const result = await fetch(app.url + '/api/version', { signal: AbortSignal.timeout(4500) });
+  assert.deepEqual(await result.json(), expected);
+});
 
 test('同一连接重复上线只占一个位置，保留原排队时间，其他连接不能接管', async t => {
   const { login, get } = await start(t);
