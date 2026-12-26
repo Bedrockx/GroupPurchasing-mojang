@@ -1089,12 +1089,81 @@ for (const change of ['删除', '改路径', '原样重读']) {
     });
 }
 
+test('年度定时任务每次到期只执行一次，先推进下一次时间，跨过闰年', () => {
+  const d = scheduledDesktop();
+  d.advance(new Date(2026,11,31,23,59,59).getTime() - d.run('Date.now()'));
+  d.run(`
+    const annual = {name:'元旦', trigger:{type:'cron', config:{expression:'0 0 1 1 *'}}};
+    schedules = [annual];
+    executeSchedule = entry => calls.push(entry.nextRunTime);
+    startCronWatchers();
+  `);
+  assert.equal(d.run('annual.nextRunTime'), new Date(2027,0,1).getTime());
+  for (const year of [2027,2028,2029]) {
+    d.advance(new Date(year,0,1).getTime() - d.run('Date.now()'));
+    for (let i=0; i<3; i++) {
+      d.run('checkCronSchedules()');
+      d.advance(1000);
+    }
+    assert.equal(d.run('calls.length'), year - 2026);
+    assert.equal(d.run('calls.at(-1)'), new Date(year+1,0,1).getTime());
+    assert.equal(d.run('annual.nextRunTime'), new Date(year+1,0,1).getTime());
+  }
+});
+
+test('定时校验和保存共用有效日历，旧的无效任务不能继承到期时间', async () => {
+  const d = scheduledDesktop();
+  const start = new Date(2096,1,29,0,0).getTime();
+  d.advance(start - d.run('Date.now()'));
+  d.run(`
+    const field = id => document.getElementById(id);
+    const input = field('cron-expression');
+    input.focus = () => {};
+    field('schedule-name').value = '测试';
+    field('trigger-type').value = 'cron';
+    field('action-type').value = 'execute-file';
+    field('execute-file-path').value = '模拟程序';
+    const notices = [], previews = [], writes = [];
+    showAlertModal = (_title, message) => notices.push(message);
+    showConfirmModal = (_title, text, callback) => { previews.push(text); callback(true); };
+    persistSchedules = async entries => { writes.push(entries[0]); return false; };
+    const stale = { trigger:{type:'cron', config:{expression:'0 0 31 2 *'}}, nextRunTime:1 };
+    schedules = [stale];
+    executeSchedule = () => calls.push('不应执行');
+    calculateNextRunTime(stale);
+    startCronWatchers();
+    checkCronSchedules();
+    schedules = [];
+  `);
+  assert.equal(d.run('calls.length'), 0);
+  assert.ok(!d.run('stale.nextRunTime'));
+  for (const expression of ['0 0 31 2 *','0 18 15 13 *','60 1 * * *','0 0 * * 7','0 24 * * *','0 0 0 1 *','0 2x * * *']) {
+    d.run('input.value = '+JSON.stringify(expression)+'; validateCronExpression()');
+    await d.run('saveSchedule()');
+  }
+  assert.equal(d.run('notices.length'), 14);
+  assert.equal(d.run('writes.length + previews.length'), 0);
+  for (const [expression, next] of [
+    ['0 0 29 2 *', new Date(2104,1,29)],
+    ['0 18 * * *', new Date(2096,1,29,18)],
+    ['0 0 15 * *', new Date(2096,2,15)],
+    ['* * * * *', new Date(2096,1,29,0,1)]
+  ]) {
+    d.run('input.value = '+JSON.stringify(expression)+'; validateCronExpression()');
+    await d.run('saveSchedule()');
+    assert.equal(d.run('writes.at(-1).nextRunTime'),next.getTime(),expression);
+    assert.ok(d.run('previews.at(-1)').includes(next.toLocaleString()));
+  }
+});
+
 test('登录前调度不启动，登录后短暂掉线继续监听与定时，主动退出后暂停且旧回调失效', async () => {
     const d = scheduledDesktop();
-    d.api.readFile = (_file, done) => done(null, JSON.stringify({schedules:[
+    // 固定在下一分钟到来前 10 秒，使用有效表达式，忽略文件里过期的运行时间。
+  d.advance(50000 - d.run('Date.now() % 60000'));
+  d.api.readFile = (_file, done) => done(null, JSON.stringify({schedules:[
         { id:'监听',name:'监听',trigger:{type:'file-watch',config:{filePath:'watch.txt'}},
           action:{type:'start-dragon',config:{configName:'文件'}} },
-        { id:'定时', name:'定时', trigger:{type:'cron',config:{}},nextRunTime:d.run('Date.now()+10000'),
+        { id:'定时', name:'定时', trigger:{type:'cron',config:{expression:'* * * * *'}},nextRunTime:1,
           action:{type:'start-dragon',config:{configName:'定时'}} }
     ]}));
     d.run("accountId = ''; isLoggedIn = false; updateScheduleList = () => {}; const running = () => fileWatcherState.isRunning || cronWatcherState.isRunning;");

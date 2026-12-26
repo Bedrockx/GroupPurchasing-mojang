@@ -3341,59 +3341,54 @@ vBxk3ALLO8xFrkAJBkBdmWAnIPbIrYlDvQyVPZozMjxO4qo0KmXYTakaVzELgzLlGjXIZFcDVkmrHRpt
             checkInterval: null
         };
         
-        // 计算Cron表达式的下一次执行时间
-        function calculateNextRunTime(schedule) {
-            if (schedule.trigger.type !== 'cron') return;
-            
-            const cronExpression = schedule.trigger.config.expression;
-            if (!cronExpression) return;
-            
-            const parts = cronExpression.split(/\s+/);
-            if (parts.length !== 5) return;
-            
-            const [minute, hour, day, month, weekday] = parts;
-            const now = new Date();
-            let nextRun = new Date(now);
-            
-            // 从当前时间开始计算
-            nextRun.setSeconds(0, 0);
-            
-            // 计算下一次执行时间
-            let found = false;
-            let maxIterations = 525600; // 最多检查一年的分钟数
-            
-            for (let i = 0; i < maxIterations && !found; i++) {
-                const currentMinute = nextRun.getMinutes();
-                const currentHour = nextRun.getHours();
-                const currentDay = nextRun.getDate();
-                const currentMonth = nextRun.getMonth() + 1;
-                const currentWeekday = nextRun.getDay();
-                
-                const minuteMatch = (minute === '*' || parseInt(minute) === currentMinute);
-                const hourMatch = (hour === '*' || parseInt(hour) === currentHour);
-                const dayMatch = (day === '*' || parseInt(day) === currentDay);
-                const monthMatch = (month === '*' || parseInt(month) === currentMonth);
-                const weekdayMatch = (weekday === '*' || parseInt(weekday) === currentWeekday);
-                
-                // 确保时间在当前时间之后
-                if (minuteMatch && hourMatch && dayMatch && monthMatch && weekdayMatch && nextRun > now) {
-                    found = true;
-                } else {
-                    // 增加一分钟
-                    nextRun.setMinutes(nextRun.getMinutes() + 1);
+        // 按本机日历找下一个时间。日和周仍需同时匹配。
+        function nextCronTime(expression, now = Date.now()) {
+            if (typeof expression !== 'string') return null;
+            const parts = expression.trim().split(/\s+/);
+            const ranges = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 6]];
+            if (parts.length !== 5 || parts.some((part, i) => part !== '*' &&
+                (!/^\d{1,2}$/.test(part) || +part < ranges[i][0] || +part > ranges[i][1]))) return null;
+            const [minute, hour, day, month, weekday] = parts.map(part => part === '*' ? null : Number(part));
+            if (day && month && day > new Date(2000, month, 0).getDate()) return null;
+
+            const date = new Date(now);
+            const currentHour = date.getHours();
+            const currentMinute = date.getMinutes();
+            date.setHours(12, 0, 0, 0);
+            // 按天跳过不匹配的日期，400 年可覆盖完整日历周期。
+            const endYear = date.getFullYear() + 400;
+            for (let i = 0; date.getFullYear() < endYear; i++, date.setDate(date.getDate() + 1)) {
+                if ((month && month !== date.getMonth() + 1) || (day && day !== date.getDate()) ||
+                    (weekday !== null && weekday !== date.getDay())) continue;
+                for (let h = i === 0 ? currentHour : 0; h < 24; h++) {
+                    if (hour !== null && hour !== h) continue;
+                    const first = i === 0 && h === currentHour ? currentMinute + 1 : 0;
+                    for (let m = first; m < 60; m++) {
+                        if (minute !== null && minute !== m) continue;
+                        const candidate = new Date(date);
+                        candidate.setHours(h, m, 0, 0);
+                        if (candidate.getHours() === h && candidate.getMinutes() === m && candidate.getTime() > now) {
+                            return candidate.getTime();
+                        }
+                    }
                 }
             }
-            
-            if (found) {
-                schedule.nextRunTime = nextRun.getTime();
-                const scheduleName = schedule.name || '未命名';
-                addLog(`调度任务 "${scheduleName}" 的下次执行时间: ${nextRun.toLocaleString()}`, 'info');
-                console.log(`调度任务 "${scheduleName}" 下次执行时间: ${nextRun.toLocaleString()}, 时间戳: ${nextRun.getTime()}`);
+            return null;
+        }
+
+        function calculateNextRunTime(schedule) {
+            if (schedule.trigger.type !== 'cron') return;
+            schedule.nextRunTime = nextCronTime(schedule.trigger.config?.expression);
+            const scheduleName = schedule.name || '未命名';
+            if (schedule.nextRunTime === null) {
+                addLog(`无法计算调度任务 "${scheduleName}" 的下次执行时间`, 'error');
             } else {
-                console.error(`无法计算调度任务 "${schedule.name}" 的下次执行时间`);
+                const time = new Date(schedule.nextRunTime).toLocaleString();
+                addLog(`调度任务 "${scheduleName}" 的下次执行时间: ${time}`, 'info');
+                console.log(`调度任务 "${scheduleName}" 下次执行时间: ${time}, 时间戳: ${schedule.nextRunTime}`);
             }
         }
-        
+
         // 启动定时启动检查（智能方式）
         function startCronWatchers() {
             if (!accountId || cronWatcherState.isRunning) return;
@@ -3425,16 +3420,15 @@ vBxk3ALLO8xFrkAJBkBdmWAnIPbIrYlDvQyVPZozMjxO4qo0KmXYTakaVzELgzLlGjXIZFcDVkmrHRpt
                 if (schedule.trigger.type !== 'cron') continue;
                 
                 // 如果没有计算过下次执行时间，计算一次
-                if (!schedule.nextRunTime) {
+                if (schedule.nextRunTime === undefined) {
                     calculateNextRunTime(schedule);
                 }
                 
                 // 检查是否到了执行时间
                 if (schedule.nextRunTime && now >= schedule.nextRunTime) {
-                    // 执行调度任务
-                    executeSchedule(schedule);
-                    // 计算下次执行时间
+                    // 先清除本次到期状态，避免旧时间被再次执行。
                     calculateNextRunTime(schedule);
+                    if (schedule.nextRunTime !== null) executeSchedule(schedule);
                 }
                 
                 // 更新下次检查时间
@@ -6418,7 +6412,7 @@ vBxk3ALLO8xFrkAJBkBdmWAnIPbIrYlDvQyVPZozMjxO4qo0KmXYTakaVzELgzLlGjXIZFcDVkmrHRpt
         // 校验Cron表达式
         function validateCronExpression() {
             const cronExpression = document.getElementById('cron-expression').value.trim();
-            const cronRegex = /^\s*([0-9]|\*|[1-5][0-9])\s+([0-9]|\*|[1-2][0-3])\s+([1-9]|\*|[1-3][0-1])\s+([1-9]|\*|[1][0-2])\s+([0-6]|\*)\s*$/;
+            const nextRunTime = nextCronTime(cronExpression);
             
             if (!cronExpression) {
                 // 显示错误提示
@@ -6427,7 +6421,7 @@ vBxk3ALLO8xFrkAJBkBdmWAnIPbIrYlDvQyVPZozMjxO4qo0KmXYTakaVzELgzLlGjXIZFcDVkmrHRpt
                 return;
             }
             
-            if (!cronRegex.test(cronExpression)) {
+            if (nextRunTime === null) {
                 // 显示错误提示
                 showAlertModal('提示', 'Cron表达式格式不正确，请输入正确的格式，例如：0 6 * * *（每天6点）');
                 document.getElementById('cron-expression').focus();
@@ -6449,22 +6443,8 @@ vBxk3ALLO8xFrkAJBkBdmWAnIPbIrYlDvQyVPZozMjxO4qo0KmXYTakaVzELgzLlGjXIZFcDVkmrHRpt
                 description += `分钟: ${minute}, 小时: ${hour}, 日: ${day}, 月: ${month}, 周: ${weekday}`;
             }
             
-            // 计算下次执行时间用于显示
-            const tempSchedule = {
-                trigger: {
-                    type: 'cron',
-                    config: {
-                        expression: cronExpression
-                    }
-                }
-            };
-            calculateNextRunTime(tempSchedule);
-            
-            if (tempSchedule.nextRunTime) {
-                const nextRunDate = new Date(tempSchedule.nextRunTime);
-                description += `\n下次执行时间: ${nextRunDate.toLocaleString()}`;
-            }
-            
+            description += `\n下次执行时间: ${new Date(nextRunTime).toLocaleString()}`;
+
             // 显示确认提示
             showConfirmModal('Cron表达式校验', description, function(confirmed) {
                 if (confirmed) {
@@ -6607,8 +6587,11 @@ vBxk3ALLO8xFrkAJBkBdmWAnIPbIrYlDvQyVPZozMjxO4qo0KmXYTakaVzELgzLlGjXIZFcDVkmrHRpt
             
             // 如果是定时启动任务，计算下次执行时间
             if (triggerType === 'cron') {
-                calculateNextRunTime(scheduleData);
-                console.log('保存调度任务，nextRunTime:', scheduleData.nextRunTime);
+                scheduleData.nextRunTime = nextCronTime(triggerConfig.expression);
+                if (scheduleData.nextRunTime === null) {
+                    showAlertModal('提示', 'Cron表达式格式不正确，请输入正确的格式，例如：0 6 * * *（每天6点）');
+                    return;
+                }
             }
             
             const editing = currentEditScheduleId;
