@@ -12,7 +12,7 @@ node .\packaging\pack.cjs
 
 ## 桌面完整包
 
-`packaging/out/full/mojang-<桌面版本>-full.zip` 用于首次安装。它包含 `mojang.exe`、Electron 运行库、语言文件、`resources/app.asar`、更新器、通用配置模板和空的 `namePng/`。解压到单独目录后运行 `mojang.exe`。文件名中的版本取自 `client/package.json`。重新打包会替换同版本的完整包，并保留其他版本。
+`packaging/out/full/mojang-<桌面版本>-full.zip` 用于首次安装。它包含 `mojang.exe`、Electron 运行库、语言文件、`resources/app.asar`、更新器、通用配置模板和空的 `namePng/`。解压到单独目录后运行 `mojang.exe`。文件名中的版本取自 `client/package.json`。重新打包会替换同版本的完整包，并保留其他版本。构建时会使用 `client/icon.ico` 写入 exe 图标和版本信息；桌面更新包不会替换 `mojang.exe`，已有安装的 exe 图标需要通过完整包或手动替换更新。
 
 ## 管理端上传
 
@@ -33,13 +33,17 @@ node .\packaging\pack.cjs
 
 新版桌面更新器在校验完安装包后才通知主程序退出，由独立进程完成替换并重启。团购更新会保留运行记录、匹配信息、命令文件和自定义图片。Windows PowerShell 5.1 仍受系统路径长度限制，若 `updater.log` 提示路径过长，请缩短安装目录。
 
+从 2.3.2 开始，本机的新版更新器会保留备份，等待新客户端完成首次绘制、读取配置并初始化登录页。确认只依赖本机，离线也可完成。45 秒内未收到新进程的有效回执，或确认期间程序提前退出时，更新器会尝试恢复旧文件。若更新器此前负责关闭客户端，且文件恢复成功，它会尝试重启旧版。手动登录和自动登录都在更新器确认后执行。
+
+从 2.3.0、2.3.1 等旧版本第一次升级仍由旧更新器处理。新保护从下一次更新生效。新更新器安装不支持窗口回执的旧包时会尝试回滚。若需降级，请退出程序，备份用户配置后使用对应版本完整包。若恢复失败，请关闭客户端，按 `updater.log` 中的路径保留 `.mojang-*/b/` 备份，用原版完整包恢复程序文件，再核对个人配置。
+
 ## 打包中断后恢复
 
 如果再次打包提示 `.publish-lock` 已存在，先确认没有其他进程正在为同一仓库打包，再检查 `packaging/out/upload/` 和 `packaging/out/.work-*/previous/`。若 `upload/` 缺失，将确认完整的上一批 `previous/` 目录恢复为 `upload/`。有多份备份时，核对两个 ZIP 属于同一批次后再选择。确认上传目录状态后，移除残留的 `packaging/out/.publish-lock`，重新运行打包命令。
 
 ## 三端内嵌字体
 
-客户端、移动端和管理端各自内嵌 85W 的 WOFF2 子集，单独复制 HTML 即可保留字体。固定中文和数字使用子集，昵称、目录、自由输入和日志沿用常规或等宽字体。运行和打包均不需要原始字库或 Python。
+客户端、移动端和管理端各自内嵌 85W 的 WOFF2 子集，单独复制 HTML 即可保留字体。固定中文使用子集，数字、昵称、目录、自由输入和日志沿用常规或等宽字体。运行和打包均不需要原始字库或 Python。
 
 修改固定文案后，可用 Python 和 fontTools 校验覆盖范围。重新生成时需自行提供有相应使用权限的原始字体，核对嵌入及再分发许可。仓库不包含完整字库，生成工具保留字体内部版权信息。
 
@@ -55,12 +59,12 @@ python .\packaging\embed-font.py --font "原始字体.ttf"
 - 设置 `$env:MOJANG_REAL_CLOCK='1'` 后运行测试，可按实际时长验证炸车归责、取消重排及上线冷却。
 - 设置 `$env:MOJANG_LOG_REPLAY='1'` 后运行测试，可额外核对 `other/` 下 2026 年 12 月 21 至 24 日的四份本机日志。只有本地备齐文件时才启用，日志不随仓库分发。
 
-在 Windows 上生成本次发布包后，可额外用 Windows PowerShell 5.1 测试实际 ZIP。测试会复制两个包到临时目录，验证桌面端在安装前取消，以及团购在含中文、空格、方括号的长路径中更新和保留用户文件。正式安装目录和上传包不受影响。
+在 Windows 上生成本次发布包后，可额外用 Windows PowerShell 5.1 测试实际 ZIP。测试会复制两个包到临时目录，验证桌面端在安装前取消、临时模拟进程回执与回滚，以及团购在含中文、空格、方括号的长路径中更新和保留用户文件。桌面端测试由 Windows PowerShell 内置的 `Add-Type` 编译临时测试程序。开启 `MOJANG_REAL_CLOCK` 还会验证 45 秒无回执超时。正式安装目录和上传包不受影响。
 
 ```powershell
 $env:MOJANG_UPDATE_DIR = (Resolve-Path -LiteralPath '.\packaging\out\upload').Path
 try {
-    node --test --test-name-pattern='ZIP' tests/desktop-group-purchasing.test.cjs
+    node --test --test-name-pattern='ZIP' tests/desktop-group-purchasing.test.cjs tests/updater.test.cjs
 } finally {
     Remove-Item -LiteralPath 'Env:MOJANG_UPDATE_DIR'
 }

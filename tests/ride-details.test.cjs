@@ -164,7 +164,11 @@ for (const file of ['client/index.html', 'mobile/mojang.html']) {
         assert.equal(controls.get('new-points').hidden, false);
         assert.equal(sent.length, 2);
         assert.equal(rows.children.length, 2);
-        run("loadPointHistory()");
+        run("switchPointView('ranking')");
+        assert.equal(controls.get('new-points').hidden, true);
+        assert.equal(sent.at(-1).type, 'get-points-ranking');
+        run("switchPointView('history')");
+        assert.equal(sent.at(-1).type, 'get-my-point-history');
         ctx.handlePointHistory({ ...first, points: 25, pointSequence: 1 });
         assert.equal(controls.get('new-points').hidden, true);
         assert.equal(rows.children.length, 1);
@@ -173,5 +177,78 @@ for (const file of ['client/index.html', 'mobile/mojang.html']) {
         assert.equal(rows.textContent, '');
         assert.equal(controls.get('my-point-balance').textContent, '');
         assert.equal(run('pointView'), 'ranking');
+    });
+}
+
+for (const file of ['client/index.html','mobile/mojang.html']) {
+    test(file+' 个人流水仅在展开时加载单车，复用发车卡片，迟到和跨账号回执无效',()=>{
+        const {ctx,controls}=page(file,[]);
+        const run=code=>vm.runInContext(code,ctx);
+        ctx.sent=[];
+        run("isLoggedIn=true; socket={connected:true,emit:(_name,msg)=>sent.push(msg)}; switchPointView('history')");
+        const entry={serial:6,at:Date.now(),kind:'ride',before:20,after:23,base:2,bonus:1,rideId:record.rideId};
+        const history={accountId:'B',points:23,before:null,nextBefore:null,supportsRideDetails:true,
+            data:[entry,{...entry,serial:5,kind:'admin'},{...entry,serial:4,rideId:null}]};
+        ctx.handlePointHistory(history);
+        const rows=controls.get('my-point-rows');
+        assert.equal((rows.markup.match(/ontoggle=/g)||[]).length,1);
+        assert.match(rows.markup,/车次详情/);
+        assert.doesNotMatch(rows.markup,/已炸车|未判责/);
+        assert.equal(ctx.sent.length,1);
+        const output={replaceChildren(card){this.firstElementChild=card;}};
+        const panel={open:false,isConnected:true,dataset:{serial:'6'},lastElementChild:output};
+        controls.set('point-ride-6',panel);
+        ctx.togglePointRide(panel);
+        assert.equal(ctx.sent.length,1);
+        panel.open=true;
+        ctx.togglePointRide(panel);
+        ctx.togglePointRide(panel);
+        assert.equal(ctx.sent.length,2);
+        const request=ctx.sent[1];
+        assert.equal(request.type,'get-my-point-ride');
+        assert.equal(request.serial,6);
+        assert.equal(request.rideId,undefined);
+        const data={...record,myPointChanges:[entry]};
+        const reply={type:'my-point-ride',accountId:'B',requestId:request.requestId,serial:6,success:true,data};
+        ctx.handlePointRide({...reply,accountId:'A'});
+        ctx.handlePointRide({...reply,requestId:42});
+        assert.equal(output.firstElementChild,undefined);
+        ctx.handlePointRide({...reply,success:false,data:undefined});
+        assert.match(output.textContent,/未找到/);
+        ctx.togglePointRide(panel);
+        ctx.handlePointRide(reply);
+        assert.equal(output.firstElementChild,undefined);
+        ctx.handlePointRide({...reply,requestId:ctx.sent.at(-1).requestId});
+        assert.equal(output.firstElementChild.innerHTML,render(file,[data])[0]);
+        assert.match(output.firstElementChild.innerHTML,/本车净变动 \+3 分/);
+        assert.match(output.firstElementChild.innerHTML,/我的席位：2 号判责，3 号未判责/);
+        assert.doesNotMatch(output.firstElementChild.innerHTML,/ontoggle=/);
+        ctx.togglePointRide(panel);
+        assert.equal(ctx.sent.length,3);
+        rows.querySelector=()=>panel;
+        ctx.onBackgroundPoints({points:24,pointSequence:7});
+        assert.equal(controls.get('new-points').hidden,false);
+        assert.equal(ctx.sent.length,3);
+        ctx.handlePointHistory({...history,supportsRideDetails:false});
+        assert.doesNotMatch(rows.markup,/ontoggle=/);
+    });
+}
+
+for (const file of ['client/index.html','mobile/mojang.html']) {
+    test(file + ' VIP 房间与管理端使用相同名称，保留人数和其他模式', () => {
+        const {ctx} = page(file, []);
+        const root = {children:[], appendChild(node) { this.children.push(node); }};
+        const create = ctx.document.createElement;
+        ctx.document.getElementById = () => root;
+        ctx.document.createElement = () => Object.assign(create(),{
+            children:[], appendChild(node) { this.children.push(node); }
+        });
+        const renderRooms = vm.runInContext(file.startsWith('mobile') ? 'updateMobileRoomsDisplay' : 'updateRoomsDisplay',ctx);
+        for (const [mode,label] of Object.entries({vip:'VIP包间',random:'顺序发车',points:'积分优先',none:'不发车'})) {
+            renderRooms({'房间':{mode,count:3,users:[]}});
+            const html = root.children.at(-1).children[0].children[1].innerHTML;
+            assert.ok(html.includes(label),html);
+            assert.equal(html.includes('3人发车'),mode !== 'none');
+        }
     });
 }

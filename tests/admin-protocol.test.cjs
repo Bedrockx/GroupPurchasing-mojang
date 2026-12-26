@@ -940,3 +940,46 @@ test('单行超密集匹配时也能从首处循环到末处，并显示准确�
   assert.equal(run('logView.current'), 1);
   assert.equal(socket.outbound.length, count);
 });
+
+test('房间仅改名保留原收到的发车模式与人数，含单人和已有特殊人数',()=>{
+    const browser=adminBrowser(),socket=startAdminSession(browser);
+    const input=id=>browser.element(id);
+    for (const [mode,count] of [['points',4],['vip',3],['random',1],['none',8]]) {
+        input('admin-room-select').value='房间甲';
+        browser.evaluate('loadRoomUsers()');
+        socket.receiveMessage({type:'room-users',roomProperties:{name:'房间甲',mode,count},users:[]});
+        browser.evaluate('openEditRoomModal()');
+        assert.equal(input('edit-room-modal').style.display,'flex');
+        assert.equal(input('edit-room-mode').value,mode);
+        assert.equal(input('edit-room-count').value,String(count));
+        input('edit-room-name').value='房间乙';
+        browser.evaluate('saveRoomProperties()');
+        const message=socket.outbound.findLast(item=>item.message.type==='edit-room-properties').message;
+        assert.deepEqual(message,{type:'edit-room-properties',roomName:'房间甲',newRoomName:'房间乙',roomMode:mode,roomCount:String(count)});
+    }
+});
+
+test('属性未到、切房、收到旧房回执、其他管理员变更或重新登录时不能提交旧房间表单',()=>{
+    const browser=adminBrowser(),socket=startAdminSession(browser);
+    const select=browser.element('admin-room-select'),modal=browser.element('edit-room-modal');
+    const show=name=>{select.value=name;browser.evaluate('loadRoomUsers()');};
+    const reply=(name,count=4)=>socket.receiveMessage({type:'room-users',roomProperties:{name,mode:'points',count},users:[]});
+    show('甲');
+    browser.evaluate('openEditRoomModal()');
+    assert.notEqual(modal.style.display,'flex');
+    reply('甲');
+    browser.evaluate('openEditRoomModal()');
+    show('乙');
+    reply('甲');
+    browser.evaluate('saveRoomProperties();openEditRoomModal()');
+    assert.notEqual(modal.style.display,'flex');
+    reply('乙');
+    browser.evaluate('openEditRoomModal()');
+    reply('乙',3);
+    browser.evaluate('saveRoomProperties()');
+    assert.ok(!socket.outbound.some(item=>item.message.type==='edit-room-properties'));
+    browser.evaluate('logout()');
+    select.value='乙';
+    browser.evaluate('openEditRoomModal()');
+    assert.notEqual(modal.style.display,'flex');
+});

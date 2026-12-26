@@ -14,7 +14,7 @@
   {
     "name": "param1",
     "type": "input-text",
-    "label": "参数1\n- 自动上线：游戏名称\n- 启动一条龙：dragonName\n- 向服务端发送信息：消息内容\n- 关闭进程：进程类型（BGI/原神/mojang）"
+    "label": "参数1\n- 自动上线：游戏名称\n- 启动一条龙：dragonName\n- 向服务端发送信息：消息内容\n- 关闭进程：进程类型（BGI/原神）"
   },
   {
     "name": "param2",

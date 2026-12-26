@@ -79,6 +79,43 @@ function Stop-TargetMojangProcesses {
     }
 }
 
+function Start-Client {
+    param([string]$SessionName)
+    $exe = Get-ChildPath $script:TargetDir 'mojang.exe'
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Client executable does not exist: $exe" }
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $exe
+    $startInfo.WorkingDirectory = $script:TargetDir
+    $startInfo.UseShellExecute = $false
+    $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Minimized
+    if ($SessionName) {
+        $startInfo.EnvironmentVariables['MOJANG_UPDATE_SESSION'] = $SessionName
+    } else {
+        [void]$startInfo.EnvironmentVariables.Remove('MOJANG_UPDATE_SESSION')
+    }
+    $client = [System.Diagnostics.Process]::Start($startInfo)
+    if (-not $client) { throw 'Client restart failed.' }
+    return $client
+}
+
+function Wait-ClientWindow {
+    param([System.Diagnostics.Process]$Client, [string]$WorkDir)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    Write-UpdateLog "Waiting for client window PID=$($Client.Id)."
+    while ($timer.Elapsed.TotalSeconds -lt 45) {
+        if ($Client.WaitForExit(100)) { throw 'Client exited before window initialization.' }
+        $marker = Get-ChildPath $WorkDir 'window-ready'
+        if (-not [IO.File]::Exists($marker)) { continue }
+        try { $value = [IO.File]::ReadAllText($marker) } catch [IO.IOException] { continue }
+        if (-not $value) { continue }
+        if ($value -cne [string]$Client.Id) { throw 'Client window acknowledgement PID mismatch.' }
+        if ($Client.WaitForExit(1000)) { throw 'Client exited immediately after window initialization.' }
+        [IO.File]::Delete($marker)
+        return
+    }
+    throw 'Client window initialization timed out after 45 seconds.'
+}
+
 function Assert-ZipEntriesSafe {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [System.IO.Compression.ZipFile]::OpenRead($script:UpdateZipPath)
@@ -140,6 +177,8 @@ function Test-UserFile {
 $changes = New-Object 'System.Collections.Generic.List[string]'
 $work = $null
 $rollbackFailed = $false
+$restartOnRecovery = $false
+$started = $null
 $lock = $null
 $exitCode = 1
 try {
@@ -208,6 +247,8 @@ try {
     if ($shouldCloseMojang) {
         Start-Sleep -Seconds 2
         Stop-TargetMojangProcesses
+        $restartOnRecovery = $UpdateType -eq 'main' -and
+            (Test-Path -LiteralPath (Get-ChildPath $script:TargetDir 'resources\app.asar') -PathType Leaf)
     }
 
     $files = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Force)
@@ -229,21 +270,9 @@ try {
     }
 
     if ($UpdateType -eq 'main') {
-        $mojangExePath = Join-Path $script:TargetDir 'mojang.exe'
-        Write-UpdateLog "Starting client: $mojangExePath"
-        if (-not (Test-Path -LiteralPath $mojangExePath -PathType Leaf)) {
-            throw "Client executable does not exist: $mojangExePath"
-        }
-
-        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-        $startInfo.FileName = $mojangExePath
-        $startInfo.WorkingDirectory = $script:TargetDir
-        $startInfo.UseShellExecute = $false
-        $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Minimized
-        $started = [System.Diagnostics.Process]::Start($startInfo)
-        if (-not $started) { throw 'Client restart failed.' }
-        $started.Dispose()
-        Write-UpdateLog 'Client started successfully.'
+        $started = Start-Client ([IO.Path]::GetFileName($work))
+        Wait-ClientWindow $started $work
+        Write-UpdateLog 'Client window initialized successfully.'
     } else {
         Write-UpdateLog 'Group purchasing update completed; client restart skipped.'
     }
@@ -259,19 +288,51 @@ try {
     $exitCode = 0
 } catch {
     Write-UpdateLog "Update failed: $($_.Exception.Message)"
-    for ($i = $changes.Count - 1; $i -ge 0; $i--) {
+    $canRestore = $true
+    if ($started) {
+        try {
+            if (-not $started.HasExited) { $started.Kill() }
+            if (-not $started.WaitForExit(5000)) { throw 'Client did not exit.' }
+        } catch {
+            if (-not $started.HasExited) {
+                $canRestore = $false
+                $rollbackFailed = $true
+                Write-UpdateLog "Could not stop new client; retained backup in $($backup): $($_.Exception.Message)"
+            }
+        }
+    }
+    if ($canRestore -and $changes.Count) { Write-UpdateLog 'Restoring previous files.' }
+    for ($i = $changes.Count - 1; $canRestore -and $i -ge 0; $i--) {
         try {
             $relative = $changes[$i]
             $dest = Get-ChildPath $script:TargetDir $relative
             $old = Get-ChildPath $backup $relative
-            if (Test-Path -LiteralPath $dest -PathType Leaf) { [IO.File]::Delete($dest) }
+            if (Test-Path -LiteralPath $dest -PathType Leaf) {
+                for ($attempt = 0; ; $attempt++) {
+                    try { [IO.File]::Delete($dest); break }
+                    catch [IO.IOException] {
+                        if (-not $started -or $attempt -ge 20) { throw }
+                        Start-Sleep -Milliseconds 100
+                    }
+                }
+            }
             if (Test-Path -LiteralPath $old -PathType Leaf) { [IO.File]::Move($old, $dest) }
         } catch {
             $rollbackFailed = $true
             Write-UpdateLog "Recovery failed; retained backup in ${backup}: $($_.Exception.Message)"
         }
     }
+    if ($restartOnRecovery -and -not $rollbackFailed) {
+        try {
+            $previousClient = Start-Client
+            Write-UpdateLog "Previous files restored; restarted previous client PID=$($previousClient.Id)."
+            $previousClient.Dispose()
+        } catch {
+            Write-UpdateLog "Previous files restored; please restart the previous client manually: $($_.Exception.Message)"
+        }
+    }
 } finally {
+    if ($started) { $started.Dispose() }
     if ($work -and -not $rollbackFailed -and (Test-Path -LiteralPath $work -PathType Container)) {
         try {
             $verified = Get-ChildPath $script:TargetDir ([IO.Path]::GetFileName($work))

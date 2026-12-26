@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "name": "自动莫酱",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "tags": [],
   "description": "配合莫酱妙妙屋使用，使用js触发莫酱妙妙屋指令",
   "saved_files": [],

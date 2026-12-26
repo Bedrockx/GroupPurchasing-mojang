@@ -46,8 +46,8 @@ def characters(page, html):
     prompts = [line for line in server.splitlines() if re.search(r'\b(message|error|reason)\s*:', line)]
     if page.startswith('client/'):
         prompts.append((ROOT / 'client/main.js').read_text(encoding='utf-8'))
-    source = '\n'.join([html, '0123456789', *prompts])
-    return set(map(ord, re.findall(r'[0-9\u3400-\u4dbf\u4e00-\u9fff]', source)))
+    source = '\n'.join([html, *prompts])
+    return set(map(ord, re.findall(r'[\u3400-\u4dbf\u4e00-\u9fff]', source)))
 
 
 def build(source, chars):
@@ -100,7 +100,7 @@ def main():
             data = ('\\' + newline).join(encoded[i:i + 240] for i in range(0, len(encoded), 240))
             if data != match.group():
                 updates[file] = html[:match.start()] + data + html[match.end():]
-        print(f'{page} 汉字 {len(chars)-10} 个，数字 10 个，WOFF2 {len(packed):,} 字节')
+        print(f'{page} 汉字 {len(chars)} 个，WOFF2 {len(packed):,} 字节')
     # 所有页面均校验通过后才改写，保留各文件原来的换行方式。
     for file, content in updates.items():
         file.write_bytes(content.encode('utf-8'))

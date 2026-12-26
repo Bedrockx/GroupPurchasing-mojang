@@ -237,3 +237,56 @@ test('未携带请求编号的执行回执也按来源桌面过滤', () => {
   view.receive({ type:'mobile-command-result', data:{ ...data, targetConnectionId:'桌面' } });
   assert.deepEqual(view.messages, ['处理完成']);
 });
+
+test('手机调度等待回执时不重复发送，失败或旧版桌面回执后可以继续',()=>{
+    const v=mobile();
+    v.run("scheduleSourceId=selectedConnectionId;selectedScheduleId='任务';schedules=[{id:'任务'}];sendScheduleCommand();sendScheduleCommand()");
+    assert.equal(v.sent.length,1);
+    const {requestId,command}=v.sent[0].data;
+    assert.ok(requestId);
+    v.receive({type:'mobile-command-result',data:{command,requestId,success:false,message:'启动失败'}});
+    v.run('sendScheduleCommand()');
+    assert.equal(v.sent.length,2);
+    v.receive({type:'mobile-command-result',data:{command,targetConnectionId:'桌面',success:true,message:'已启动'}});
+    v.run('sendScheduleCommand()');
+    assert.equal(v.sent.length,3);
+});
+
+test('切换桌面或退出清除命令草稿与输出，重选原桌面保留，不向任一桌面发送命令',()=>{
+    const v=mobile();
+    for (const key of ['remote-log-client-button','remote-log-bgi-button','remote-program-status','schedule-panel','offline-panel']) {
+        v.inputs[key]={setAttribute(){},classList:{contains:()=>true}};
+    }
+    v.inputs['remote-output']={textContent:'上台电脑的输出'};
+    v.inputs['remote-cmd-input']={value:'未发送的命令'};
+    v.run("clearSchedules=renderRemoteLogBrowser=renderRemoteExecutableBrowser=updateCurrentConnectionDisplay=()=>{}");
+    v.run("selectConnection('桌面',false)");
+    assert.equal(v.inputs['remote-cmd-input'].value,'未发送的命令');
+    v.run("selectConnection('第二台',false)");
+    assert.equal(v.inputs['remote-output'].textContent,'');
+    assert.equal(v.inputs['remote-cmd-input'].value,'');
+    v.inputs['remote-cmd-input'].value='其他草稿';
+    v.run('resetRemoteControlState(true)');
+    assert.equal(v.inputs['remote-cmd-input'].value,'');
+    assert.equal(v.sent.length,0);
+});
+
+test('手机连续选择两份日志，第一份的迟到分片或空文件不能覆盖第二份',async()=>{
+    for(const empty of [false,true]){
+        const v=mobile();
+        for(const id of ['remote-log-kb','remote-log-preview-name','remote-log-preview-content','remote-log-save-button']) v.inputs[id]={};
+        v.run("requestRemoteLogTail('client','first.log')");
+        const a=v.sent.at(-1).data.requestId;
+        const chunk=(id,sequence,totalChunks,value)=>v.data(id,{dataType:'log-tail',sequence,totalChunks,chunk:new TextEncoder().encode(value)});
+        if(!empty)chunk(a,0,2,'初始');
+        v.run("requestRemoteLogTail('client','second.log')");
+        const b=v.sent.at(-1).data.requestId;
+        chunk(b,0,1,'第二份内容');
+        if(empty)v.data(a,{dataType:'log-tail-empty',payload:{}});
+        else chunk(a,1,2,'迟到');
+        await new Promise(setImmediate);
+        assert.equal(v.inputs['remote-log-preview-name'].textContent,'second.log');
+        assert.equal(v.inputs['remote-log-preview-content'].textContent,'第二份内容');
+        assert.equal(v.run('remoteTransfers.size+remoteRequests.size'),0);
+    }
+});

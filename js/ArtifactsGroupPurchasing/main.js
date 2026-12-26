@@ -57,10 +57,111 @@ function resolveEnergySavingKey() {
     return key === "" ? "F2" : key;
 }
 
+// 启动时通过原指令文件声明实际生效的设置。客户端不读取或猜测配置组。
+let placeholder = null;
+const placeholderCommandFile = 'command.json';
+const placeholderTimeout = 90 * 60 * 1000;
+
+async function writePlaceholderCommand(command, fields) {
+    const params = { ...placeholder.identity, ...fields };
+    try {
+        // command.json 只有一个位置。先等上一条被消费，逐人通知后也要等待读取。
+        const read = () => JSON.parse(file.ReadTextSync(placeholderCommandFile) || '{}');
+        const writable = () => {
+            const previous = read();
+            if (previous['mojiang-command'] !== true) return true;
+            // 房主逐席通知是累积的。客户端暂时不在线时，新进度只能替换本车同一通道的单条旧进度。
+            if (command !== 'placeholder-release') return false;
+            return previous.command === command && !previous['command*'] &&
+                previous.params?.channel === params.channel && previous.params.uid === params.uid &&
+                previous.params.rideIdentifier === params.rideIdentifier && !previous.params.all &&
+                previous.params.released?.every(p => params.released.includes(p));
+        };
+        for (let i = 0; i < 24 && !writable(); i++) await sleep(250);
+        if (!writable()) return false;
+        const data = JSON.stringify({ 'mojiang-command': true, command, params });
+        if (await file.writeText(placeholderCommandFile, data, false) === false) return false;
+        // 房主稍后仍能收到登记回执。即使文件暂未读走，也必须保留后续踢出通知。
+        if (command === 'placeholder-declare' && placeholder.host) return true;
+        for (let i = 0; i < 24; i++) {
+            await sleep(250);
+            if (read()['mojiang-command'] !== true) return true;
+        }
+    } catch (error) {
+        if (error.message === 'A task was canceled.') throw error;
+        log.warn(`占位通知失败：${error.message}`);
+    }
+    return false;
+}
+
+async function declarePlaceholder() {
+    if (settings.groupMode !== '使用JSON配置文件') return;
+    const { onlineInfo, myPosition, placeholderChannel } = readMatchInfo();
+    if (!placeholderChannel || !onlineInfo?.rideIdentifier || !onlineInfo.uid) return;
+    const host = Number(myPosition) === 1;
+    const dragonName = host ? '' : String(settings.placeholderEndOneDragon || '').trim();
+    const enabled = !!dragonName;
+    placeholder = {
+        identity: { channel: placeholderChannel, rideIdentifier: onlineInfo.rideIdentifier, uid: String(onlineInfo.uid) },
+        host, released: []
+    };
+    const consumed = await writePlaceholderCommand('placeholder-declare', { host, enabled, dragonName });
+    if (!consumed || (!host && !enabled)) placeholder = null;
+    log.info(!consumed ? '未收到占位声明回执，沿用原流程' :
+        host ? '已声明房主支持踢出通知' : enabled ? '已声明启用占位接管' : '未启用占位接管');
+}
+
+async function waitForPlaceholderHandoff(player, startedAt) {
+    // 即使没等到文件清空，也可能是客户端稍后才读取，不能在允许关闭的时间内操作游戏。
+    await writePlaceholderCommand('placeholder-ready', { player, startedAt });
+    log.info(`${player}P 已到位，等待莫酱关闭本车 BGI`);
+    // 交接成功时客户端直接关闭本次进程。等待期间不能退出脚本或操作游戏。
+    // 客户端只在前 45 秒内允许关进程，仍存活说明未完成交接，恢复原来的等待。
+    while (Date.now() - startedAt < 60000) await sleep(1000);
+    log.warn('占位未交接，继续原来的占位等待');
+}
+
+async function reportPlaceholderRelease(player) {
+    if (!placeholder?.host) return;
+    if (player) {
+        if (player !== placeholder.released.length + 2) return;
+        placeholder.released.push(player);
+    }
+    const progress = { released: [...placeholder.released], all: !player, abnormal: !!(skipRunning && !runnedEnding) };
+    const delivered = await writePlaceholderCommand('placeholder-release', progress);
+    placeholder.pendingRelease = delivered ? null : { ...placeholder.identity, ...progress };
+    if (!delivered) log.warn('莫酱未确认踢出通知');
+}
+
+// 逐个踢出时后面的队员会递补。确认名单行数连续两次正确减少后，才释放原来的 P 位。
+async function confirmPlaceholderKick(previousCount) {
+    try {
+        if (previousCount === 2) return await getPlayerSign() === 0;
+        const buttons = [kick2pRo, kick3pRo, kick4pRo];
+        let matches = 0;
+        for (let attempt = 0; attempt < 6; attempt++) {
+            await sleep(400);
+            const frame = captureGameRegion();
+            try {
+                const expected = buttons.every((button, index) => frame.Find(button).isExist() === (index < previousCount - 2));
+                matches = expected ? matches + 1 : 0;
+                if (matches >= 2) return true;
+            } finally {
+                frame.dispose();
+            }
+        }
+    } catch (error) {
+        if (error.message === 'A task was canceled.') throw error;
+        log.warn('未能确认踢出结果：' + error.message);
+    }
+    return false;
+}
+
 (async function () {
     setGameMetrics(1920, 1080, 1);
     dispatcher.AddTrigger(new RealtimeTimer("AutoSkip"));
 
+    await declarePlaceholder();
     // 读取运行记录
     await readOnlineRecord();
 
@@ -190,7 +291,8 @@ function resolveEnergySavingKey() {
                 log.info(`将要进入序号${idx}，uid为${settings[`p${idx}UID`]}的世界`);
                 notification.send(`将要进入序号${idx}，uid为${settings[`p${idx}UID`]}，名称为${settings[`p${idx}Name`]}的世界`);
             }
-            const enterSuccess = await autoEnter(autoEnterSettings);
+            let enteredPlayer = 0;
+            const enterSuccess = await autoEnter(autoEnterSettings, player => { enteredPlayer = player; });
             if (autoEnterSettings.enterMode === "进入他人世界") {
                 // 禁止在进入房主世界后进行任何形式的核验。入场成功后直接占位。
                 if (enterSuccess) {
@@ -200,7 +302,7 @@ function resolveEnergySavingKey() {
                 }
             }
             //执行对应的联机狗粮
-            await runGroupPurchasing(false);
+            await runGroupPurchasing(false, enteredPlayer);
             settings.forceGroupNumber = 0;//解除强制指定
         }
         //如果勾选了额外路线（联机收尾额外 或 至冬额外），且本次自动运行当过房主成功进人，在结束后再执行一次额外路线
@@ -371,7 +473,7 @@ async function collectHostEvidence() {
  * 群收尾 / 额外路线统一入口
  * 
  */
-async function runGroupPurchasing(runExtra) {
+async function runGroupPurchasing(runExtra, enteredPlayer = 0) {
     // ===== 1. 读取配置 =====
     const p1EndingRoute = settings.p1EndingRoute || "枫丹高塔";
     const p2EndingRoute = "度假村";
@@ -391,6 +493,14 @@ async function runGroupPurchasing(runExtra) {
     // ===== 4. 主流程 =====
     log.info("开始识别队伍编号");
     let groupNumBer = await getPlayerSign();
+    // 入场确认与开始跑路线之间可能遇到加载画面。只重读自己的 P 位，不复核房主。
+    if (enteredPlayer > 1) {
+        for (let attempt = 0; groupNumBer !== enteredPlayer && attempt < 2; attempt++) {
+            await sleep(500);
+            groupNumBer = await getPlayerSign();
+        }
+        if (groupNumBer !== enteredPlayer) throw new Error('未能确认入场时的队员编号，不记录占位成功');
+    }
     if (groupNumBer !== 0) log.info(`在队伍中编号为${groupNumBer}`);
     else log.info(`不处于联机模式或识别异常`);
 
@@ -419,6 +529,7 @@ async function runGroupPurchasing(runExtra) {
                 notification.send(`强迫症模式启用中，队友不齐或未及时到位，跳过所有路线直接踢人`);
             } else {
                 let kickFailed = false; // 标记是否出现人数异常，一旦异常后续不再踢人
+                let pendingKick = null;
                 const expectedNumbers = { 2: 4, 3: 3, 4: 2 }; // 存储各阶段的预期人数
                 for (let i = 1; i <= totalNumber; i++) {
                     await runEndingPath(i, false);
@@ -427,7 +538,8 @@ async function runGroupPurchasing(runExtra) {
                         if (settings.preKick && !kickFailed) {
                             // 调用findTotalNumber()获取当前人数
                             const currentTotalNumber = await findTotalNumber();
-                            const expectedNumber = expectedNumbers[i];
+                            const expectedNumber = placeholder?.host && currentRoster().length === totalNumber
+                                ? totalNumber - i + 2 : expectedNumbers[i];
 
                             // 检查是否符合预期人数
                             const shouldKick = currentTotalNumber === expectedNumber;
@@ -440,12 +552,32 @@ async function runGroupPurchasing(runExtra) {
                                 kickFailed = true;
                             }
 
+                            // 上次画面更新可能较慢。先复核上一席，再决定是否继续点击当前 2P。
+                            if (pendingKick && shouldKick && !kickFailed) {
+                                if (await confirmPlaceholderKick(pendingKick.count)) {
+                                    await reportPlaceholderRelease(pendingKick.player);
+                                    pendingKick = null;
+                                } else {
+                                    kickFailed = true;
+                                }
+                            }
+
                             // 执行踢人逻辑
                             if (shouldKick && !kickFailed) {
                                 log.info(`执行${i}P路线后，踢出对应占位号`);
-                                await findAndClick(kick2pRo);
+                                const selected = await findAndClick(kick2pRo);
                                 await sleep(500);
-                                await findAndClick(confirmKickRo);
+                                const confirmed = await findAndClick(confirmKickRo);
+                                if (placeholder?.host && currentRoster().length === totalNumber) {
+                                    if (!selected || !confirmed) {
+                                        kickFailed = true;
+                                    } else if (await confirmPlaceholderKick(currentTotalNumber)) {
+                                        await reportPlaceholderRelease(i);
+                                    } else {
+                                        pendingKick = { player: i, count: currentTotalNumber };
+                                        log.warn('暂未确认队员离场，等待复核或清场');
+                                    }
+                                }
                             }
 
                             // 无论是否踢人，都返回主界面
@@ -470,6 +602,7 @@ async function runGroupPurchasing(runExtra) {
             await waitForMainUI(true);
             await genshin.returnMainUi();
             if (await getPlayerSign() === 0) {
+                await reportPlaceholderRelease(0);
                 await genshin.returnMainUi();
                 break;
             }
@@ -477,9 +610,12 @@ async function runGroupPurchasing(runExtra) {
             await sleep(10000);
         }
     } else if (groupNumBer > 1) {
-        await goToTarget(groupNumBer);
-        let start = new Date();
-        while (new Date() - start < 90 * 60 * 1000) {
+        const arrived = await goToTarget(groupNumBer);
+        const start = Date.now();
+        if (arrived && placeholder && !placeholder.host && !skipRunning && !crashType) {
+            await waitForPlaceholderHandoff(groupNumBer, start);
+        }
+        while (Date.now() - start < placeholderTimeout) {
             if (energySavingPlaceholder) {
                 // ===== 节能占位模式：低频探测，静止界面被关只提示不重开 =====
                 await sleep(15000);
@@ -506,7 +642,7 @@ async function runGroupPurchasing(runExtra) {
                 }
             }
         }
-        if (new Date() - start >= 90 * 60 * 1000) {
+        if (Date.now() - start >= placeholderTimeout) {
             log.warn("超时仍未回到主界面，主动退出");
         }
         await leaveCurrentWorld();
@@ -571,11 +707,9 @@ async function runGroupPurchasing(runExtra) {
         }
 
         log.warn("等待队友就绪超时");
-        if (!settings.disableStrictMode) {
-            skipRunning = true;
-            crashType = "waitForPlayersArrive"; // 情况2：房主超时未等到所有队员到达预期坐标
-            doRunExtra = false;
-        }
+        skipRunning = true;
+        crashType = "waitForPlayersArrive"; // 情况2：房主超时未等到所有队员到达预期坐标
+        doRunExtra = false;
         return false;
     }
 
@@ -746,7 +880,7 @@ async function runGroupPurchasing(runExtra) {
         // 3. 遍历缓存数组
         for (let i = 0; i < _infoPoints.length; i++) {
             const p = _infoPoints[i];
-            if (p && p.name === routeName) {
+            if (p && p.name === routeName && Number.isFinite(p.position?.x) && Number.isFinite(p.position?.y)) {
                 return { x: p.position.x, y: p.position.y };
             }
         }
@@ -898,18 +1032,29 @@ async function runGroupPurchasing(runExtra) {
         for (const { fullPath } of files) {
             await runPath(fullPath, 1);
         }
-        let pos;
-        try {
-            pos = await genshin.getPositionFromMap();
-        } catch (error) {
-            if (error.message === "A task was canceled.") throw error;
-            log.warn("未能识别当前位置，跳过占位路线复检");
+        async function readPosition() {
+            try {
+                return await genshin.getPositionFromMap();
+            } catch (error) {
+                if (error.message === "A task was canceled.") throw error;
+                log.warn("未能识别当前位置，跳过占位路线复检");
+                return null;
+            }
         }
+        let pos = await readPosition();
         if (pos && Math.hypot(pos.x - 2297.3, pos.y + 823.8) < 100) {
             log.warn("仍然在七天神像附近，尝试重跑至多一次");
             for (const { fullPath } of files) {
                 await runPath(fullPath, 1);
             }
+            if (placeholder && !placeholder.host) pos = await readPosition();
+        }
+        // 与房主就绪检查使用同一套坐标。未到位或无法定位时继续由脚本等待。
+        let arrived = false;
+        if (placeholder && !placeholder.host && files.length) {
+            const target = await getPointByPlayer(i);
+            arrived = !!(target && pos && Math.hypot(pos.x - target.x, pos.y - target.y) <= 20);
+            if (!arrived) log.warn("未确认到达占位点，本车不接管");
         }
         log.info(`${folderName} 的全部路线已完成`);
 
@@ -919,6 +1064,7 @@ async function runGroupPurchasing(runExtra) {
             await sleep(1000);
             log.info(`已按 ${energySavingKey} 打开静止界面，进入节能占位模式`);
         }
+        return arrived;
     }
 }
 /**
@@ -931,7 +1077,7 @@ async function runGroupPurchasing(runExtra) {
  *   timeout: 分钟
  *   maxEnterCount: number
  */
-async function autoEnter(autoEnterSettings) {
+async function autoEnter(autoEnterSettings, onEntered) {
     // ===== 配置解析 =====
     const enterMode = autoEnterSettings.enterMode || "进入他人世界";
     const enteringUID = autoEnterSettings.enteringUID;
@@ -994,6 +1140,7 @@ async function autoEnter(autoEnterSettings) {
             const playerSign = await getPlayerSign();
             await sleep(500);
             if (playerSign > 1) {
+                onEntered?.(playerSign);
                 log.info(`加入成功，队伍编号 ${playerSign}`);
                 success = true;
                 break;
@@ -1109,33 +1256,28 @@ async function autoEnter(autoEnterSettings) {
             // 最后一次申请后的界面等待可能跨过截止时间，只识别自己的队伍编号。
             const finalSign = await getPlayerSign();
             if (finalSign > 1) {
+                onEntered?.(finalSign);
                 log.info(`加入成功，队伍编号 ${finalSign}`);
                 return true;
             }
             log.warn("队员超时未能进入房主世界");
             notification.error(`队员超时未能进入房主世界`);
-            if (!settings.disableStrictMode) {
-                skipRunning = true;
-                crashType = "playerTimeoutEnterWorld"; // 情况3：队员超时未能进入房主世界
-                doRunExtra = false;
-            }
+            skipRunning = true;
+            crashType = "playerTimeoutEnterWorld"; // 情况3：队员超时未能进入房主世界
+            doRunExtra = false;
         } else {
-            if (!settings.disableStrictMode) {
-                hostEvidence = await collectHostEvidence();
-                // 最后放行后的静默期可能跨过截止时间，只有两次完整复核全员到齐才取消超时。
-                if (hostEvidence?.missingUids?.length === 0 && hostEvidence.enteredUids?.length === maxEnterCount) {
-                    log.info("房主复核确认全员到齐，继续收尾");
-                    notification.send(`已达到预定人数：${maxEnterCount + 1}`);
-                    return true;
-                }
+            hostEvidence = await collectHostEvidence();
+            // 最后放行后的静默期可能跨过截止时间，只有两次完整复核全员到齐才取消超时。
+            if (hostEvidence?.missingUids?.length === 0 && hostEvidence.enteredUids?.length === maxEnterCount) {
+                log.info("房主复核确认全员到齐，继续收尾");
+                notification.send(`已达到预定人数：${maxEnterCount + 1}`);
+                return true;
             }
             log.warn("超时未达到预定人数");
             notification.error(`超时未达到预定人数`);
-            if (!settings.disableStrictMode) {
-                skipRunning = true;
-                crashType = "waitForExpectedPlayers"; // 情况1：房主超时未等到预期人数
-                doRunExtra = false;
-            }
+            skipRunning = true;
+            crashType = "waitForExpectedPlayers"; // 情况1：房主超时未等到预期人数
+            doRunExtra = false;
         }
     }
 
@@ -2080,29 +2222,38 @@ async function hasScroll(maxDuration = 10) {
 // 读取运行记录
 async function readOnlineRecord() {
     // 从匹配信息.json中获取gameName作为记录文件名
-    let gameName = "联机记录";
+    let info;
     try {
-        const jsonConfig = readMatchInfo();
-        gameName = jsonConfig.onlineInfo?.gameName || "联机记录";
+        info = readMatchInfo().onlineInfo;
     } catch (error) {
         log.warn(`读取匹配信息.json失败，使用默认记录文件名: ${error.message}`);
     }
-    const recordFilePath = `records/${gameName}.json`;
+    const recordFilePath = `records/${info?.gameName || "联机记录"}.json`;
 
     try {
+        if (file.IsFile && !file.IsFile(recordFilePath)) return true;
         const recordStr = await file.readText(recordFilePath);
+        // 旧版没有 IsFile。只有目录中也查不到该文件时才允许首次创建。
+        if (!recordStr && !file.IsFile && file.ReadPathSync) {
+            const paths = Array.from(file.ReadPathSync("records/"));
+            if (!paths.some(path => String(path).replace(/\\/g, '/').toLowerCase() === recordFilePath.toLowerCase())) return true;
+        }
         const record = JSON.parse(recordStr);
+        if (!Array.isArray(record?.todayRecords)) throw new Error("运行记录格式无效");
 
         onlineRecord = record;
         keepCurrentDayRecords(new Date());
-        log.info(`今日运行记录数: ${onlineRecord.todayRecords.length}`);
+        log.info(`今日运行记录数: ${onlineRecord.todayRecords.filter(item => sameOnlineUid(item, info)).length}`);
+        return true;
     } catch (error) {
-        log.warn(`读取运行记录文件失败: ${error.message}，使用默认信息`);
-        onlineRecord = {
-            lastRunTime: new Date(0).toISOString(),
-            todayRecords: []
-        };
+        log.warn(`读取运行记录文件失败: ${error.message}`);
+        return false;
     }
+}
+
+// 兼容同名共用的历史文件，只关联同一 UID 的记录。旧记录缺少 UID 时不归给有 UID 的账号。
+function sameOnlineUid(entry, info) {
+    return String(entry?.onlineInfo?.uid ?? '').trim() === String(info?.uid ?? '').trim();
 }
 
 // 写入运行记录
@@ -2110,13 +2261,15 @@ async function writeOnlineRecord(isCrash) {
     try {
         // 读取匹配信息.json
         const jsonConfig = readMatchInfo();
-
+        // 同名的其他 UID 可能在本次运行期间更新过记录，收尾时以最新文件为准。
+        const canWrite = await readOnlineRecord();
         const now = new Date();
         keepCurrentDayRecords(now);
         const isHost = Number(jsonConfig.myPosition) === 1;
         const record = { onlineInfo: { ...jsonConfig.onlineInfo }, isCrash, isHost, endTime: now.toISOString() };
         const rideId = settings.groupMode === "使用JSON配置文件" && record.onlineInfo.rideIdentifier;
-        if (!rideId || !onlineRecord.todayRecords.some(item => item.onlineInfo?.rideIdentifier === rideId)) {
+        if (!rideId || !onlineRecord.todayRecords.some(item =>
+            sameOnlineUid(item, record.onlineInfo) && item.onlineInfo?.rideIdentifier === rideId)) {
             onlineRecord.todayRecords.push(record);
         }
         onlineRecord.lastRunTime = record.endTime;
@@ -2124,7 +2277,10 @@ async function writeOnlineRecord(isCrash) {
         // 使用匹配信息中的gameName作为记录文件名
         const gameName = jsonConfig.onlineInfo?.gameName || "联机记录";
         const recordFilePath = `records/${gameName}.json`;
-        await file.writeText(recordFilePath, JSON.stringify(onlineRecord, null, 2), false);
+        if (canWrite === false) throw new Error('原有运行记录无法读取，已保留原文件');
+        if (await file.writeText(recordFilePath, JSON.stringify(onlineRecord, null, 2), false) === false) {
+            throw new Error(`${recordFilePath} 写入失败`);
+        }
 
         log.info(`成功写入运行记录文件: ${recordFilePath}`);
         log.info(`本次运行${isCrash ? '炸车' : '正常结束'}，结束时间: ${record.endTime}`);
@@ -2140,7 +2296,7 @@ async function handleOnlineRecordAndReonline(isCrash, crashType = null) {
     await writeOnlineRecord(isCrash);
     const { onlineInfo } = readMatchInfo();
     keepCurrentDayRecords(new Date());
-    const successful = onlineRecord.todayRecords.filter(record => !record.isCrash);
+    const successful = onlineRecord.todayRecords.filter(record => sameOnlineUid(record, onlineInfo) && !record.isCrash);
     const hasBeenHost = successful.some(record => record.isHost);
     const memberOnly = typeof onlineInfo.memberOnly === 'boolean' ? onlineInfo.memberOnly : onlineInfo.notHost === true;
     const next = { ...onlineInfo, memberOnly, notHost: memberOnly || hasBeenHost };
@@ -2374,6 +2530,9 @@ async function generateCommandFile() {
             "mojiang-command": true
         };
 
+        // 桌面暂未读走的离场通知随收尾指令一起保留，两种读取顺序都能转发。
+        if (placeholder?.host && placeholder.pendingRelease) commandData.placeholderRelease = placeholder.pendingRelease;
+
         // 队员正常收尾时可能只有控制命令，也要让桌面端能识别迟到的旧车动作。
         const rideIdentifier = settings.groupMode === "使用JSON配置文件" && matchInfo?.onlineInfo?.rideIdentifier;
         commands.forEach((cmd, index) => {
@@ -2393,7 +2552,7 @@ async function generateCommandFile() {
         const jsonString = JSON.stringify(commandData, null, 2);
 
         // 写入command.json文件
-        await file.writeText('command.json', jsonString, false);
+        if (await file.writeText('command.json', jsonString, false) === false) throw new Error('command.json 写入失败');
         log.info(`成功生成命令文件: command.json`);
         log.info(`命令数量: ${commands.length}`);
         

@@ -9,6 +9,7 @@ window.addEventListener('change', event => {
 
 // 渲染层只能调用客户端实际使用的操作；请求与响应由 invoke 一一对应。
 contextBridge.exposeInMainWorld('electronAPI', {
+  waitForClientStartup: () => ipcRenderer.invoke('wait-client-startup'),
   minimizeWindow: () => ipcRenderer.send('minimize-window'),
   getAppPath: () => ipcRenderer.sendSync('get-app-path'),
   captureDesktop: options => ipcRenderer.invoke('capture-desktop', options),
@@ -22,10 +23,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   resetRemoteCommandSession: () => ipcRenderer.invoke('reset-remote-command-session'),
   selectFolder: () => ipcRenderer.invoke('select-folder'),
   selectFile: () => ipcRenderer.invoke('select-file'),
-  startProcess: (command, args, folder) => {
+  startProcess: (command, args, folder, channel) => {
     if (command !== 'BetterGI.exe' || args?.[0] !== 'startOneDragon') return Promise.reject(new Error('无效的一条龙任务'));
-    return ipcRenderer.invoke('start-dragon', { name: args[1], folder });
+    return ipcRenderer.invoke('start-dragon', { name: args[1], folder, channel });
   },
+  takePlaceholder: task => ipcRenderer.invoke('take-placeholder', task),
+  finishPlaceholder: task => ipcRenderer.invoke('finish-placeholder', task),
   closeProcess: name => ipcRenderer.invoke('close-process', name),
   writeLog: (level, message) => ipcRenderer.invoke('write-log', { level, message }),
   readFile: (file, callback) => ipcRenderer.invoke('read-file', file).then(data => callback(null, data), error => callback(error.message)),

@@ -1,20 +1,22 @@
 @echo off
+setlocal
 chcp 65001 > nul
+pushd "%~dp0" || exit /b 1
+call :run
+set "result=%errorlevel%"
+popd
+exit /b %result%
+
+:run
 echo Starting FULL packaging process...
 echo This will create a complete package with all dependencies
 echo.
 echo Step 1: Clearing mojang directory...
-if exist mojang (
-    echo Found mojang directory, deleting...
-    rmdir /s /q mojang
-    if errorlevel 1 (
-        echo Failed to delete mojang directory
-        pause
-        exit /b 1
-    )
-    echo mojang directory deleted successfully
-) else (
-    echo mojang directory does not exist
+node ".\clean-build.cjs" full
+if errorlevel 1 (
+    echo Cannot prepare mojang directory
+    pause
+    exit /b 1
 )
 echo.
 echo Step 2: Copying files from dist\win-unpacked to mojang...
@@ -56,7 +58,7 @@ if exist "modelUser" (
     echo Template User folder copied successfully
 ) else (
     echo modelUser directory does not exist
-    echo Skipping this step
+    exit /b 1
 )
 echo.
 echo Step 5: Copying update script to mojang...
@@ -71,7 +73,7 @@ if exist "updater.ps1" (
     echo Update script copied successfully
 ) else (
     echo updater.ps1 does not exist
-    echo Skipping this step
+    exit /b 1
 )
 echo.
 echo ====================================
@@ -81,3 +83,4 @@ echo This package includes all dependencies
 echo ====================================
 echo.
 pause
+exit /b 0

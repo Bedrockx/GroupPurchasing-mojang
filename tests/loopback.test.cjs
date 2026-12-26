@@ -24,17 +24,19 @@ const accounts = ['A', 'B', 'C', 'D', 'E'];
 const noop = () => {};
 
 // 使用项目自带的 Socket.IO 浏览器客户端。服务端的读写、进程和监听地址均与生产环境隔离。
-async function start(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mojang-loopback-'));
-  const password = randomUUID();
+async function start(t, previous) {
+  const dir = previous?.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'mojang-loopback-'));
+  const password = previous?.password ?? randomUUID();
   const data = path.join(dir, 'data');
-  fs.mkdirSync(data);
-  const seed = (name, value) => fs.writeFileSync(path.join(data, name + '.json'), JSON.stringify(value));
-  seed('rooms', [{ name: room, count: 4, mode: 'random' }]);
-  seed('user_accounts', Object.fromEntries(accounts.map(username => [
-    username, { username, password, rooms: [room, '待机'], points: 20 }
-  ])));
-  seed('adminAccounts', { admin: { username: '本机管理', password } });
+  if (!previous) {
+    fs.mkdirSync(data);
+    const seed = (name, value) => fs.writeFileSync(path.join(data, name + '.json'), JSON.stringify(value));
+    seed('rooms', [{ name: room, count: 4, mode: 'random' }]);
+    seed('user_accounts', Object.fromEntries(accounts.map(username => [
+      username, { username, password, rooms: [room, '待机'], points: 20 }
+    ])));
+    seed('adminAccounts', { admin: { username: '本机管理', password } });
+  }
 
   const logs = [];
   const clients = [];
@@ -68,10 +70,15 @@ async function start(t) {
     require(name) { assert.ok(Object.hasOwn(modules, name), name); return modules[name]; }
   });
   const get = expression => vm.runInContext(expression, ctx);
-  t.after(async () => {
+  let restarted = false;
+  async function stop() {
     for (const client of clients) client.disconnect();
     if (get('typeof io') !== 'undefined') await new Promise(resolve => get('io').close(resolve));
     for (const timer of timers) clearTimeout(timer);
+  }
+  t.after(async () => {
+    if (restarted) return;
+    await stop();
     fs.rmSync(dir, { recursive: true, force: true });
   });
   vm.runInContext(source, ctx, { filename });
@@ -120,7 +127,12 @@ async function start(t) {
     }
     return { send, next, online, close, info, uid, id: client.id, inbox };
   }
-  return { dir, logs, get, login, url };
+  async function restart() {
+    await stop();
+    restarted = true;
+    return start(t, { dir, password });
+  }
+  return { dir, logs, get, login, url, restart };
 }
 
 test('旧版客户端可登录，管理端设置的发布版本与桌面、团购清单和版本接口一致', async t => {
@@ -206,8 +218,8 @@ async function match(app) {
   const notices = await Promise.all(team.map(p => p.next('ride-message-1')));
   const rideId = notices[0].rideId;
   assert.ok(notices.every((m, i) => m.rideId === rideId && m.seatUid === team[i].uid));
-  const ready = (player, value = true) => player.send({
-    type: 'ride-ready', rideId, uid: player.uid, ready: value,
+  const ready = (player, value = true, placeholderKey) => player.send({
+    type: 'ride-ready', rideId, uid: player.uid, ready: value, placeholderKey,
     supportsLaunchAck: true, imageMeta: { hasImage: false }
   });
   return { team, rideId, ready };
@@ -231,9 +243,9 @@ test('发车准备中退出，已就绪者恢复排队，已断开连接和未�
   for (const p of [c, d]) assert.equal((await p.next('ride-cancel')).rideId, rideId);
 });
 
-async function launch(app) {
+async function launch(app, keys = []) {
   const { team, rideId, ready } = await match(app);
-  for (const p of team) ready(p);
+  for (const [index, p] of team.entries()) ready(p, true, keys[index]);
   await Promise.all(team.map(async p => {
     const notice = await p.next('ride-message-2');
     assert.equal(notice.rideId, rideId);
@@ -941,3 +953,406 @@ test('桌面文件调度实连四房，成功车冷却到期只重试仍有效�
   assert.deepEqual(sent.filter(m=>m.cooldownRetry).map(m=>m.room),[room]);
   assert.equal(run('pendingFileControls.size + autoOnlineSources.size'),0);
 });
+
+test('四桌面实连，服务端冷启动后按原凭据补送离场，原 UID 恢复前后都不能重复排队', async t => {
+  const first = await start(t);
+  const keys = [randomUUID(), randomUUID(), randomUUID()]; // 第四席未协商交接
+  const { team: [a, b, c], rideId } = await launch(first, keys);
+  const send = async (client, player, key, extra = {}) => {
+    client.send({ type: 'placeholder-ready', uid: client.uid, rideId, player, placeholderKey: key,
+      remainingMs: 5400000, ...extra });
+    return client.next('placeholder-ack');
+  };
+  assert.ok((await send(a, 1, keys[0])).accepted);
+  assert.ok((await send(b, 4, keys[1])).accepted);
+  assert.ok((await send(c, 2, keys[2])).accepted);
+  const deadline = first.get('placeholderRides').get(rideId).seats[1].until;
+  await c.close();
+  assert.ok((await send(a, 1, keys[0], { type: 'placeholder-release', released: [2] })).accepted);
+
+  const app = await first.restart();
+  const other = await app.login('B');
+  assert.match((await other.online()).message, /正在占位/);
+  assert.equal((await send(other, 4, randomUUID())).accepted, false);
+  const offline = await app.login('C');
+  assert.ok((await send(offline, 2, keys[2])).accepted);
+  assert.equal((await offline.next('placeholder-resume')).player, 2);
+  const host = await app.login('A');
+  assert.ok((await send(host, 1, keys[0])).accepted);
+  assert.ok((await host.next('placeholder-guard')).remainingMs > 0);
+  const member = await app.login('B');
+  assert.ok((await send(member, 4, keys[1])).accepted);
+  assert.equal(app.get('placeholderRides').get(rideId).seats[1].until, deadline);
+  assert.match((await other.online()).message, /正在占位/);
+  assert.ok((await send(host, 1, keys[0], { type: 'placeholder-release', released: [2, 4] })).accepted);
+  assert.equal((await member.next('placeholder-resume')).player, 4);
+  for (const [client, player, key] of [[member, 4, keys[1]], [offline, 2, keys[2]]]) {
+    assert.ok((await send(client, player, key, { type: 'placeholder-finished', success: true })).accepted);
+    assert.ok(!client.inbox.some(m => m.type === 'placeholder-resume'));
+  }
+  assert.ok(!other.inbox.some(m => m.type === 'placeholder-resume'));
+  assert.equal(app.get('activePlaceholders().size'), 0);
+  assert.equal(app.get('rideRecords.length'), 1);
+});
+
+test('真实回环贯通团购声明、四桌面与服务器，按原始 P 位通知，跨连接补送且不重复启动', {timeout:30000}, async t => {
+    const app = await start(t);
+    const owners = ['A','B','B','D'], names = ['A','B','丙','D'];
+    const team = await Promise.all(owners.map(id=>app.login(id)));
+    const uids = team.map((_,i)=>String(100000001+i));
+    const renderer = fs.readFileSync(path.join(__dirname,'../client/index.html'),'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+    const script = fs.readFileSync(path.join(__dirname,'../js/ArtifactsGroupPurchasing/main.js'),'utf8')
+        .replace('(async function () {','const entry = (async function () {').replace(/\n\}\)\(\);/,'\n});');
+    const pcs = team.map((_,i)=>{
+        const events=[], sent=[], storage=new Map();
+        let match, snapshot;
+        const api = {
+            writeFile(_file,content,done){ match=JSON.parse(content); done(); },
+            listImageMetadata:async()=>({success:true,files:[]}), readImageMetadata:async()=>({success:false}),
+            closeProcess:async exe=>{ events.push(exe); return true; },
+            startProcess:async (_exe,[,name])=>{ events.push(name); return i+100; },
+            readCommand:async()=>snapshot,
+            consumeCommand:async(_file,id)=>{
+                if (id!==snapshot?.id) return false;
+                snapshot=null;
+                return true;
+            },
+            takePlaceholder:async task=>{ events.push('交接'+task.player); return true; },
+            finishPlaceholder:async task=>{ events.push(task.reason); return {}; }
+        };
+        const ctx=vm.createContext({
+            window:{addEventListener:noop,electronAPI:api},document:{getElementById:()=>({checked:false})},
+            setTimeout:()=>1,clearTimeout:noop,crypto:{randomUUID},noop,
+            localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},
+            owner:owners[i],username:names[i],uid:uids[i],emit(_name,data){sent.push(data);team[i].send(data);}
+        });
+        const run=code=>vm.runInContext(code,ctx);
+        run(renderer);
+        run("addLog=noop;socket={connected:true,emit};isLoggedIn=true;accountId=owner;getBgiFolderPath=()=> '模拟';"+
+            "schedules=[{trigger:{type:'trigger-ride',config:{uid,username}},action:{type:'start-online-dragon',config:{jsFolder:'脚本',configName:'联机'}}}]");
+        const step=()=>run('checkPlaceholderTask(placeholderTask)');
+        const js=vm.createContext({
+            settings:{groupMode:'使用JSON配置文件',placeholderEndOneDragon:i?'自定'+i:''},
+            file:{ ReadImageMatSync:x=>x,ReadTextSync:file=>file==='command.json'?snapshot?.content||'{}':JSON.stringify(match),
+                writeText(file,content){assert.equal(file,'command.json'); snapshot={content,id:randomUUID(),modified:Date.now()};return true;} },
+            log:{info:noop,warn:noop,error:noop}, RecognitionObject:{TemplateMatch:name=>name}, sleep:step
+        });
+        vm.runInContext(script,js);
+        async function receive(type,request) {
+            const data=await team[i].next(type,m=>!request||m.request===request);
+            await run('handlePlaceholderMessage')(data);
+            return data;
+        }
+        return {run,events,js,step,sent,receive,
+            ack:request=>receive('placeholder-ack','placeholder-'+request),
+            async declare() { await js.declarePlaceholder(); await step(); },
+            async occupy(player) {
+                await js.writePlaceholderCommand('placeholder-ready',{player,startedAt:run('Date.now()')});
+                assert.equal((await this.ack('ready')).accepted,true);
+            }
+        };
+    });
+    for (let i=0;i<team.length;i++) assert.equal((await team[i].online({uid:uids[i],username:names[i]})).type,'user-online-success');
+    const notices = await Promise.all(team.map(p=>p.next('ride-message-1')));
+    const rideId=notices[0].rideId;
+    for (const [i,pc] of pcs.entries()) {
+        assert.equal(notices[i].placeholderProtocol,1);
+        await pc.run('handleRideMessage1')(notices[i]);
+    }
+    const starts=await Promise.all(team.map(p=>p.next('ride-message-2')));
+    for (const [i,pc] of pcs.entries()) {
+        await pc.run('handleRideMessage2')(starts[i]);
+        team[i].send({type:'get-current-user-info'});
+        await team[i].next('user-info');
+        // 单独推进桌面时钟以越过原车保护期，服务端和 Socket.IO 仍使用真实时间。
+        pc.run("const RealDate=Date; Date=class extends RealDate {static now(){return RealDate.now()+120000}};" +
+            "dragonTimer=null;timerType=null;resetPreparedRide()");
+        assert.deepEqual(pc.events,['BetterGI.exe','联机']);
+        pc.events.length=0;
+    }
+    const balances = ()=>owners.map(id=>app.get('userAccounts')[id].points);
+    const charged=balances();
+    const [host,p4,p3,p2]=pcs;
+    await host.declare();
+    assert.equal((await host.ack('ready')).accepted,true);
+    for(const [pc,player] of [[p2,2],[p3,3],[p4,4]]) {
+        await pc.declare();
+        await pc.occupy(player);
+        assert.deepEqual(pc.events,['交接'+player]);
+    }
+    const guard=await team[0].next('placeholder-guard',m=>m.remainingMs>0);
+    await host.run('handlePlaceholderMessage')(guard);
+    assert.equal(host.run('placeholderBusy()'),true);
+    const state=app.get('placeholderRides').get(rideId);
+    const third=state.seats.find(seat=>seat.uid===uids[2]);
+    const until=third.until;
+    // 一个账号使用两台桌面，错误凭据、重连时旧连接仍在均不得接管另一席。
+    const reconnect=await app.login('B');
+    const register=p3.sent.find(m=>m.type==='placeholder-ready');
+    reconnect.send({...register,placeholderKey:randomUUID()});
+    assert.equal((await reconnect.next('placeholder-ack')).accepted,false);
+    reconnect.send(register);
+    const busy=await reconnect.next('placeholder-ack');
+    assert.equal(busy.retry,true);
+    assert.equal(third.socketId,team[2].id);
+    await team[2].close();
+    const kick=async player=>{
+        await host.js.reportPlaceholderRelease(player);
+        const response=await host.ack('release');
+        assert.equal(response.accepted,true);
+    };
+    const finish=async (pc,index,player)=>{
+        const release=await pc.receive('placeholder-resume');
+        assert.equal(release.player,player);
+        await pc.run('handlePlaceholderMessage')(release);
+        await pc.step();
+        assert.equal((await pc.ack('finished')).accepted,true);
+        assert.deepEqual(pc.events,['交接'+player,'released','BetterGI.exe','自定'+index]);
+        assert.equal(pc.sent.some(m=>m.type==='user-online'),false);
+    };
+    await kick(2);
+    await finish(p2,3,2);
+    assert.deepEqual(p4.events,['交接4']);
+    await kick(3);
+    assert.ok(app.logs.some(line=>line.includes('原 3P 离场，已保留通知，等待重连')));
+    team[2]=reconnect;
+    p3.run('restorePlaceholder()');
+    await p3.step();
+    assert.equal((await p3.ack('ready')).accepted,true);
+    assert.equal(third.until,until);
+    await finish(p3,2,3);
+    await kick(0);
+    await finish(p4,1,4);
+    assert.equal(host.run('placeholderTask'),null);
+    assert.equal(app.get('activePlaceholders().size'),0);
+    assert.deepEqual(balances(),charged);
+    assert.equal(app.get('pendingCrashRides.size'),0);
+    assert.equal(app.get('rideRecords').filter(r=>r.rideId===rideId).length,1);
+    assert.ok(pcs.every(pc=>pc.sent.every(m=>!m.dragonName && !m.channel)));
+});
+
+test('手机执行调度兼容新旧桌面，请求按所选连接回传并解除超时',async t=>{
+    const app=await start(t);
+    const desk=await app.login('B'), other=await app.login('B'), phone=await app.login('B',{isMobile:true});
+    for(const mode of ['新版','旧桌面','旧手机']){
+        const requestId=mode==='旧手机'?undefined:randomUUID();
+        const command='execute-schedule';
+        phone.send({type:'mobile-command',data:{command,targetConnectionId:desk.info.connectionId,requestId,params:{scheduleId:'常驻程序'}}});
+        const received=await desk.next('mobile-control-command');
+        assert.equal(received.params.requestId,requestId);
+        const reply={type:'mobile-command-execution-result',command,targetSocketId:phone.id,requestId,success:true};
+        if(requestId) other.send({...reply,success:false});
+        desk.send({...reply,requestId:mode==='旧桌面'?undefined:requestId});
+        const result=(await phone.next('mobile-command-result')).data;
+        assert.equal(result.requestId,requestId||'');
+        assert.equal(result.success,true);
+        assert.equal(result.targetConnectionId,desk.info.connectionId);
+        assert.equal(app.get('remoteCommandTimers.size'),0);
+    }
+});
+
+test('日志快照接受正常追加，等长改写和更换文件后拒绝使用旧命中索引',async t=>{
+    const app=await start(t);
+    const file=path.join(app.dir,'log','2025-02-22.log');
+    const readPage=app.get('readLogPage'),socket={};
+    const read=options=>readPage(file,{event:'all',keyword:'命中',searchMode:'context',match:1,...options},()=>true,socket);
+    fs.writeFileSync(file,'命中\n命中\n');
+    const {snapshot,total}=await read();
+    assert.equal(total,2);
+    fs.appendFileSync(file,'命中\n');
+    assert.equal((await read({snapshot,match:2})).total,2);
+    fs.writeFileSync(file,'换行\n换行\n换行\n');
+    const changed=new Date(Date.now()+2000);
+    fs.utimesSync(file,changed,changed);
+    assert.match((await read({snapshot,match:2})).error,/已变更/);
+    const fresh=await read();
+    assert.equal(fresh.total,0);
+    const replacement=path.join(app.dir,'log','replacement.log');
+    fs.writeFileSync(replacement,'命中\n命中\n命中\n命中\n');
+    fs.renameSync(replacement,file);
+    assert.match((await read({snapshot:fresh.snapshot})).error,/已变更/);
+    const newer=await read();
+    assert.equal(newer.total,4);
+    fs.writeFileSync(file,'换行\n换行\n换行\n换行\n');
+    fs.utimesSync(file,changed,changed);
+    assert.match((await read({snapshot:newer.snapshot,match:2})).error,/已变更/);
+    assert.equal((await read()).total,0);
+});
+
+test('实连桌面和手机仅在展开流水时取得本车详情，其他账号不能代查', async t => {
+    const app = await start(t);
+    const { team: [, b, c], rideId } = await launch(app);
+    const mobile = await app.login('B', { isMobile: true });
+    const outsider = await app.login('E');
+    b.send({ type: 'get-my-point-history' });
+    const history = await b.next('my-point-history');
+    assert.equal(history.supportsRideDetails, true);
+    assert.equal(history.data.length, 1);
+    const [entry] = history.data;
+    assert.equal(entry.rideId, rideId);
+    for (const key of ['riders', 'crashReports', 'pointEntries', 'myPointChanges']) {
+        assert.equal(entry[key], undefined);
+    }
+    assert.equal(b.inbox.some(m => m.type === 'my-point-ride'), false);
+    const request = { type: 'get-my-point-ride', serial: entry.serial, requestId: 3 };
+    for (const person of [b, mobile]) {
+        person.send(request);
+        const detail = await person.next('my-point-ride');
+        assert.equal(detail.requestId, request.requestId);
+        assert.equal(detail.success, true);
+        assert.equal(detail.accountId, 'B');
+        assert.equal(detail.data.rideId, rideId);
+        assert.equal(detail.data.riders.length, 4);
+        assert.equal(detail.data.pointEntries, undefined);
+        assert.equal(detail.data.rideInfo, undefined);
+        const { rideId: id, ...change } = entry;
+        assert.equal(id, rideId);
+        assert.equal(detail.data.myPointChanges.length, 1);
+        assert.deepEqual({ ...detail.data.myPointChanges[0] }, change);
+    }
+    for (const person of [c, outsider]) {
+        person.send({ ...request, accountId: 'B' });
+        const denied = await person.next('my-point-ride');
+        assert.equal(denied.success, false);
+        assert.equal(denied.data, undefined);
+    }
+    outsider.send(request);
+    assert.equal((await outsider.next('my-point-ride')).success, false);
+    for (const person of [b, c, mobile, outsider]) {
+        assert.equal(person.inbox.some(m => m.type === 'my-point-ride'), false);
+    }
+});
+
+test('手机切换电脑再切回不会重复触发待完成调度，其他电脑可独立执行', async t => {
+    const app = await start(t);
+    const one = await app.login('B'), two = await app.login('B'), phone = await app.login('B', { isMobile:true });
+    const command = 'execute-schedule';
+    const run = (desk, requestId) => phone.send({ type:'mobile-command', data:{
+        command, targetConnectionId:desk.info.connectionId, requestId, params:{ scheduleId:'例行任务' }
+    } });
+    const done = (desk, requestId) => desk.send({ type:'mobile-command-execution-result',
+        command, targetSocketId:phone.id, requestId, success:true });
+    for (const legacy of [false, true]) {
+        const first = legacy ? undefined : randomUUID();
+        const second = randomUUID(), duplicate = randomUUID();
+        run(one, first);
+        assert.equal((await one.next('mobile-control-command')).params.requestId, first);
+        run(two, second);
+        assert.equal((await two.next('mobile-control-command')).params.requestId, second);
+        run(one, duplicate);
+        const denied = (await phone.next('mobile-command-result')).data;
+        assert.equal(denied.success, false);
+        assert.equal(denied.requestId, duplicate);
+        assert.match(denied.message, /等待.*调度/);
+        assert.equal(app.get('remoteCommandTimers.size'), 2);
+        done(two, second);
+        assert.equal((await phone.next('mobile-command-result')).data.requestId, second);
+        done(one, first);
+        assert.equal((await phone.next('mobile-command-result')).data.requestId, first || '');
+        assert.equal(app.get('remoteCommandTimers.size'), 0);
+        assert.equal(one.inbox.some(m=>m.type==='mobile-control-command'), false);
+        const next = randomUUID();
+        run(one,next);
+        assert.equal((await one.next('mobile-control-command')).params.requestId, next);
+        done(one,next);
+        assert.equal((await phone.next('mobile-command-result')).data.requestId,next);
+    }
+});
+
+test('只退出待机后管理端仍显示普通房，同账号各连接按实际队列显示', async t => {
+  const app = await start(t);
+  const first = await app.login('B');
+  const second = await app.login('B');
+  const admin = await app.login('admin', { isAdminLogin: true });
+  const status = async () => {
+    admin.send({type:'get-online-users'});
+    const users = (await admin.next('online-users')).data;
+    const entries = users.find(u=>u.accountId === 'B').sockets;
+    return [first,second].map(p=>{
+      const s = entries.find(entry=>entry.socketId === p.id);
+      return [s.roomName,s.uid];
+    });
+  };
+  await first.online();
+  await first.online({room:'待机'});
+  await second.online({uid:'188888889',username:'另一台',room:'待机'});
+  assert.deepEqual(await status(), [['待机',first.uid], ['待机','188888889']]);
+  first.send({type:'user-offline',room:'待机',uid:first.uid});
+  await first.next('user-offline-success');
+  const state = app.get('getConnectionBySocketId')(first.id);
+  assert.equal(state.roomName,room);
+  assert.equal(state.uid, first.uid);
+  // 管理端查询也必须能纠正改房名等场景遗留的旧缓存。
+  app.get('setConnectionUserInfo')(first.id,{roomName:'旧房',uid:''});
+  assert.deepEqual(await status(), [[room,first.uid], ['待机','188888889']]);
+  first.send({type:'user-offline',room,uid:first.uid});
+  await first.next('user-offline-success');
+  assert.deepEqual(await status(), [['未加入房间','未上线'], ['待机','188888889']]);
+});
+
+for (const mode of ['改人数','改模式并改名','单独改名']) {
+  test('房间编辑后按实际房名重新触发撮合：'+mode, async t => {
+    const app = await start(t);
+    const a = await app.login('A'), b = await app.login('B');
+    const admin = await app.login('admin', {isAdminLogin:true});
+    const update = async (newRoomName,roomMode,roomCount) => {
+      admin.send({type:'edit-room-properties',roomName:room,newRoomName,roomMode,roomCount});
+      await admin.next('room-edited');
+    };
+    if (mode === '改模式并改名') await update(room,'none',2);
+    if (mode === '单独改名') await update(room,'random',2);
+    assert.equal((await a.online()).type,'user-online-success');
+    assert.equal((await b.online()).type,'user-online-success');
+    if (mode !== '单独改名') {
+      await new Promise(resolve=>setTimeout(resolve,1200));
+      assert.equal(app.get('roomRideCheckTimers').has(room),false);
+      assert.equal(app.get('RideManager').activeRides.size,0);
+    }
+    const name = mode === '改人数' ? room : '新房';
+    if (mode === '单独改名') {
+      admin.send({type:'edit-room-name',roomName:room,newRoomName:name});
+      await admin.next('room-edited');
+    } else await update(name,'random',2);
+    const [left,right] = await Promise.all([a,b].map(player=>player.next('ride-message-1')));
+    assert.equal(left.rideInfo.room,name);
+    assert.equal(left.rideId,right.rideId);
+    assert.equal(app.get('RideManager').activeRides.size,1);
+    assert.equal(app.get('roomRideCheckTimers').has(room),false);
+  });
+}
+
+for (const [file,renameOnly] of [['rooms.json',false],['user_accounts.json',false],['user_accounts.json',true]]) {
+  test('房间编辑失败不按新条件发车，保留旧房权限及队列：'+file+(renameOnly?'单独改名':''), async t => {
+    const app = await start(t);
+    const a = await app.login('A'), b = await app.login('B');
+    const admin = await app.login('admin', {isAdminLogin:true});
+    await a.online();
+    await b.online();
+    const readRoom = () => JSON.parse(fs.readFileSync(path.join(app.dir,'data','rooms.json'),'utf8')).find(v=>v.name===room);
+    const original = readRoom();
+    const queue = app.get('roomUsers').get(room);
+    const disk = app.get('fs');
+    const rename = disk.renameSync;
+    let failed = false;
+    disk.renameSync = (from,to) => {
+      if (!failed && path.basename(to) === file) {
+        failed = true;
+        throw new Error('模拟房间编辑落盘失败');
+      }
+      return rename(from,to);
+    };
+    const newName = file==='rooms.json' ? room : '新房';
+    admin.send({type:renameOnly?'edit-room-name':'edit-room-properties',roomName:room,newRoomName:newName,roomMode:'random',roomCount:2});
+    assert.equal((await admin.next(['room-edited','error'])).type,'error');
+    disk.renameSync = rename;
+    assert.ok(failed);
+    assert.deepEqual(readRoom(),original);
+    assert.equal(app.get('roomUsers').get(room),queue);
+    assert.equal(app.get('rooms').find(v=>v.name===room).count,4);
+    assert.ok(app.get('userAccounts').B.rooms.includes(room));
+    assert.equal((await a.online()).type,'user-online-success');
+    await new Promise(resolve=>setTimeout(resolve,1200));
+    assert.equal(app.get('RideManager').activeRides.size,0);
+    assert.deepEqual(Array.from(queue.users,u=>u.uid),[a.uid,b.uid]);
+  });
+}

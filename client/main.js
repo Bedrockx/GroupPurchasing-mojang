@@ -9,6 +9,7 @@ const os = require('os');
 // Electron 27 在部分 Windows 环境中会反复崩溃 GPU 进程，软件渲染进程也无法通过 GPU 沙箱启动。
 app.commandLine.appendSwitch('disable-gpu-sandbox');
 app.disableHardwareAcceleration();
+if (process.platform === 'win32') app.setAppUserModelId('com.mojang.app');
 
 let mainWindow;
 const remoteWhitelistFile = path.join(app.getPath('userData'), 'remote-whitelist.json');
@@ -161,10 +162,54 @@ function executeRemoteCommand(command, cwd) {
   });
 }
 
+// 更新器只向本次启动传入目录名，不传给后续启动的程序。
+const updateSession = process.env.MOJANG_UPDATE_SESSION;
+delete process.env.MOJANG_UPDATE_SESSION;
+
+async function loadClientWindow(win) {
+  const page = path.join(app.getAppPath(), 'index.html');
+  if (process.platform !== 'win32' || !app.isPackaged || !/^\.mojang-[a-f0-9]{12}$/.test(updateSession || '')) {
+    win.loadFile(page).catch(error => console.error(error));
+    return;
+  }
+
+  const onCrash = () => app.exit(1);
+  win.webContents.once('render-process-gone', onCrash);
+  try {
+    // 等窗口完成首次显示和本地初始化，未登录或断网也能更新。
+    const painted = new Promise(resolve => win.once('ready-to-show', resolve));
+    await Promise.all([painted, win.loadFile(page)]);
+    const version = await win.webContents.executeJavaScript('window.mojangStartup');
+    if (version !== app.getVersion() || win.isDestroyed() || win.webContents.isDestroyed() || win.webContents.isCrashed()) {
+      throw new Error('更新后窗口初始化失败');
+    }
+    const dir = path.join(clientFolder, updateSession);
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('更新目录无效');
+    const marker = path.join(dir, 'window-ready');
+    fs.writeFileSync(marker, String(process.pid), { flag: 'wx', encoding: 'ascii' });
+    // 更新器确认窗口能正常运行后才删除标记。此时再登录，避免回滚时重复自动更新。
+    for (let i = 0; fs.existsSync(marker); i++) {
+      if (i >= 600) throw new Error('等待更新确认超时');
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  } catch (error) {
+    console.error(error);
+    app.exit(1);
+    return false;
+  } finally {
+    if (!win.isDestroyed()) win.webContents.removeListener('render-process-gone', onCrash);
+  }
+}
+
+let clientStartup;
+ipcMain.handle('wait-client-startup', () => clientStartup);
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
+    icon: path.join(app.getAppPath(), 'icon.ico'),
     webPreferences: {
       preload: path.join(app.getAppPath(), 'preload.js'),
       nodeIntegration: false,
@@ -176,7 +221,7 @@ function createWindow() {
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', event => event.preventDefault());
   loadDesktopPermissions();
-  mainWindow.loadFile(path.join(app.getAppPath(), 'index.html'));
+  clientStartup = loadClientWindow(mainWindow);
 
   mainWindow.on('closed', function () {
     mainWindow = null;
@@ -463,8 +508,13 @@ ipcMain.handle('consume-keyword', (_event, { file, content, keyword }) => {
   return true;
 });
 
+function commandPath(file) {
+  if (validPath(file) && groupDirectories().some(dir => key(file) === key(path.join(dir, 'command.json')))) return file;
+  return desktopFile(file, true);
+}
+
 function commandSnapshot(filePath) {
-  const file = desktopFile(filePath, true);
+  const file = commandPath(filePath);
   const content = fs.readFileSync(file, 'utf8');
   if (!content.trim() || content.trim() === '{}') return null;
   const modified = fs.statSync(file).mtimeMs;
@@ -475,19 +525,115 @@ function commandSnapshot(filePath) {
 ipcMain.handle('read-command', (_event, file) => commandSnapshot(file));
 ipcMain.handle('consume-command', (_event, { file, id }) => {
   if (commandSnapshot(file)?.id !== id) return false;
-  fs.writeFileSync(desktopFile(file, true), '{}', 'utf8');
+  fs.writeFileSync(commandPath(file), '{}', 'utf8');
   return true;
 });
 
-ipcMain.handle('start-dragon', (_event, { name, folder }) => {
+// 只关闭本次发车启动的子进程，不按进程名或 PID 查找。
+let activeBgi = null;
+function launchDragon(name, folder, channel = '') {
   if (!name || !validPath(folder) || key(folder) !== key(desktopConfig.bgiFolder || '.')) throw new Error('BetterGI 配置无效');
   return new Promise((resolve, reject) => {
     const child = spawn(path.join(folder, 'BetterGI.exe'), ['startOneDragon', name], {
       cwd: folder, detached: true, stdio: 'ignore', windowsHide: true
     });
     child.once('error', reject);
-    child.once('spawn', () => { child.unref(); resolve(child.pid); });
+    child.once('spawn', () => {
+      activeBgi = { child, channel, folder };
+      child.once('exit', () => { if (activeBgi?.child === child) activeBgi = null; });
+      child.unref();
+      resolve(child.pid);
+    });
   });
+}
+
+ipcMain.handle('start-dragon', (_event, { name, folder, channel }) => launchDragon(name, folder, channel));
+
+function readLocalJson(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+}
+
+// BetterGI 找不到指定名称时可能运行原来选中的一条龙。交接前和恢复前都核对。
+function checkPlaceholder(task) {
+  const { folder, jsFolder, channel, rideId, uid, dragonName } = task;
+  if (!validPath(folder) || key(folder) !== key(desktopConfig.bgiFolder || '.') ||
+      !validPath(jsFolder) || !groupDirectories().some(dir => key(dir) === key(jsFolder)) ||
+      !channel || !rideId || !uid || typeof dragonName !== 'string' || !dragonName.trim() ||
+      /[<>:"/\\|?*\x00-\x1f]/.test(dragonName)) throw new Error('占位任务配置无效');
+  const match = readLocalJson(path.join(jsFolder, '匹配信息.json'));
+  const info = match.onlineInfo;
+  if (match.placeholderChannel !== channel || info?.rideIdentifier !== rideId ||
+      String(info.uid) !== uid || !(Number(match.myPosition) > 1)) throw new Error('占位车次已变更');
+  const dragon = readLocalJson(path.join(folder, 'User', 'OneDragon', dragonName + '.json'));
+  if ((dragon.Name ?? dragon.name) !== dragonName) throw new Error('未找到占位结束的一条龙');
+  return info;
+}
+
+// 渲染页重载时可继续等待同一次关闭，不再次结束进程。
+let lastTake = null;
+ipcMain.handle('take-placeholder', (_event, task) => {
+  checkPlaceholder(task);
+  const { channel, rideId, uid } = task;
+  if (lastTake?.channel !== channel || lastTake.rideId !== rideId || lastTake.uid !== uid) {
+    lastTake = { channel, rideId, uid, result: closeRideBgi(task) };
+  }
+  return lastTake.result;
+});
+
+async function closeRideBgi(task) {
+  const current = activeBgi;
+  const elapsed = Date.now() - task.startedAt;
+  if (!current || current.channel !== task.channel || key(current.folder) !== key(task.folder) ||
+      current.child.exitCode !== null || current.child.signalCode !== null || current.child.killed ||
+      !Number.isFinite(elapsed) || elapsed < 0 || elapsed >= 45000) throw new Error('本车 BGI 已变更或交接超时');
+  await new Promise((resolve, reject) => {
+    const child = current.child;
+    const done = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => {
+      child.off('exit', done);
+      reject(new Error('等待本车 BGI 退出超时'));
+    }, 8000);
+    child.once('exit', done);
+    try {
+      if (!child.kill()) throw new Error('无法关闭本车 BGI');
+    } catch (error) {
+      child.off('exit', done);
+      clearTimeout(timer);
+      reject(error);
+    }
+  });
+  return true;
+}
+
+function recordPlaceholderEnd(jsFolder, info, abnormal) {
+  if (typeof info.gameName !== 'string' || !info.gameName || /[<>:"/\\|?*\x00-\x1f]/.test(info.gameName)) {
+    throw new Error('游戏名无效');
+  }
+  const dir = path.join(jsFolder, 'records');
+  fs.mkdirSync(dir, { recursive: true });
+  if (fs.lstatSync(dir).isSymbolicLink()) throw new Error('运行记录目录无效');
+  const file = path.join(dir, info.gameName + '.json');
+  const record = fs.existsSync(file) ? readLocalJson(file) : { todayRecords: [] };
+  if (!Array.isArray(record.todayRecords)) throw new Error('运行记录无效');
+  const now = new Date();
+  const day = time => Math.floor((new Date(time).getTime() + 4 * 3600000) / 86400000);
+  if (record.todayRecords.some(entry => entry?.onlineInfo?.rideIdentifier === info.rideIdentifier &&
+      String(entry.onlineInfo.uid ?? '').trim() === String(info.uid).trim())) return;
+  record.todayRecords = record.todayRecords.filter(entry => entry && day(entry.endTime || record.lastRunTime) === day(now));
+  record.lastRunTime = now.toISOString();
+  record.todayRecords.push({ onlineInfo: info, isHost: false, isCrash: abnormal, endTime: record.lastRunTime });
+  const tmp = file + '.' + crypto.randomUUID() + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(record, null, 2), { flag: 'wx' });
+  fs.renameSync(tmp, file);
+}
+
+ipcMain.handle('finish-placeholder', (_event, task) => {
+  const info = checkPlaceholder(task);
+  if (task.reason === 'released') {
+    try { recordPlaceholderEnd(task.jsFolder, info, task.abnormal === true); }
+    catch { return { recordError: true }; }
+  }
+  return { recordError: false };
 });
 
 for (const [channel, type, allowed] of [
@@ -513,7 +659,9 @@ ipcMain.handle('execute-file', (_event, file) => {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { detached: true, stdio: 'ignore', windowsHide: true });
     child.once('error', reject);
-    child.once('exit', code => resolve(code === 0));
+    // 应用程序以进程启动为准，脚本仍需根据退出码判断执行结果。
+    if (ext === '.exe') child.once('spawn', () => resolve(true));
+    else child.once('exit', code => resolve(code === 0));
     child.unref();
   });
 });
@@ -653,7 +801,8 @@ ipcMain.handle('cancel-update', (_event, id) => {
 ipcMain.handle('install-update', async (event, { id, kind, folder }) => {
   const isMain = kind === 'main';
   if (activeUpdate || (!isMain && kind !== 'groupPurchasing')) throw new Error('无法开始此更新');
-  if (!isMain && (!validPath(folder) || !groupDirectories().some(dir => key(dir) === key(folder)))) throw new Error('未配置团购目录');
+  const validTarget = () => isMain || (validPath(folder) && groupDirectories().some(dir => key(dir) === key(folder)));
+  if (!validTarget()) throw new Error('未配置团购目录');
   const localDirs = app.isPackaged ? [clientFolder] : [app.getAppPath(), clientFolder];
   const installDir = localDirs.find(dir => fs.existsSync(path.join(dir, 'updater.ps1')));
   if (!installDir) throw new Error('未找到安装目录中的 updater.ps1');
@@ -676,6 +825,7 @@ ipcMain.handle('install-update', async (event, { id, kind, folder }) => {
     stream.on('data', chunk => { bytes += chunk.length; progress({ bytes, total }); });
     await pipeline(stream, fs.createWriteStream(archive, { flags: 'wx' }), { signal: controller.signal });
     if (total && total !== bytes) throw new Error('更新包下载不完整');
+    if (!validTarget()) throw new Error('团购目录已变更，请重新检查更新');
     const target = isMain ? installDir : folder;
     await fs.promises.mkdir(target, { recursive: true });
     progress({ phase: '正在解压并校验更新包…' });
@@ -709,6 +859,10 @@ ipcMain.handle('install-update', async (event, { id, kind, folder }) => {
       timer = setInterval(() => {
         if (controller.signal.aborted || !fs.existsSync(archive + '.ready')) return;
         try {
+          if (!validTarget()) {
+            controller.abort();
+            return;
+          }
           fs.writeFileSync(archive + '.commit', 'install', { flag: 'wx' });
           update.committed = true;
           stop();
