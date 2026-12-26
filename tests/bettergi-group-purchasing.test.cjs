@@ -180,7 +180,6 @@ test('房主按模板文件名相似度放行，最高分并列时优先白名�
             static now() { return now; }
         };
         ctx.sleep = ms => { now += ms; };
-        ctx.settings.disableStrictMode = true;
         ctx.notification.error = noop;
         ctx.getPlayerSign = () => 1;
         ctx.waitForMainUI = noop;

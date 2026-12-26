@@ -707,11 +707,9 @@ async function runGroupPurchasing(runExtra, enteredPlayer = 0) {
         }
 
         log.warn("等待队友就绪超时");
-        if (!settings.disableStrictMode) {
-            skipRunning = true;
-            crashType = "waitForPlayersArrive"; // 情况2：房主超时未等到所有队员到达预期坐标
-            doRunExtra = false;
-        }
+        skipRunning = true;
+        crashType = "waitForPlayersArrive"; // 情况2：房主超时未等到所有队员到达预期坐标
+        doRunExtra = false;
         return false;
     }
 
@@ -1264,28 +1262,22 @@ async function autoEnter(autoEnterSettings, onEntered) {
             }
             log.warn("队员超时未能进入房主世界");
             notification.error(`队员超时未能进入房主世界`);
-            if (!settings.disableStrictMode) {
-                skipRunning = true;
-                crashType = "playerTimeoutEnterWorld"; // 情况3：队员超时未能进入房主世界
-                doRunExtra = false;
-            }
+            skipRunning = true;
+            crashType = "playerTimeoutEnterWorld"; // 情况3：队员超时未能进入房主世界
+            doRunExtra = false;
         } else {
-            if (!settings.disableStrictMode) {
-                hostEvidence = await collectHostEvidence();
-                // 最后放行后的静默期可能跨过截止时间，只有两次完整复核全员到齐才取消超时。
-                if (hostEvidence?.missingUids?.length === 0 && hostEvidence.enteredUids?.length === maxEnterCount) {
-                    log.info("房主复核确认全员到齐，继续收尾");
-                    notification.send(`已达到预定人数：${maxEnterCount + 1}`);
-                    return true;
-                }
+            hostEvidence = await collectHostEvidence();
+            // 最后放行后的静默期可能跨过截止时间，只有两次完整复核全员到齐才取消超时。
+            if (hostEvidence?.missingUids?.length === 0 && hostEvidence.enteredUids?.length === maxEnterCount) {
+                log.info("房主复核确认全员到齐，继续收尾");
+                notification.send(`已达到预定人数：${maxEnterCount + 1}`);
+                return true;
             }
             log.warn("超时未达到预定人数");
             notification.error(`超时未达到预定人数`);
-            if (!settings.disableStrictMode) {
-                skipRunning = true;
-                crashType = "waitForExpectedPlayers"; // 情况1：房主超时未等到预期人数
-                doRunExtra = false;
-            }
+            skipRunning = true;
+            crashType = "waitForExpectedPlayers"; // 情况1：房主超时未等到预期人数
+            doRunExtra = false;
         }
     }
 
