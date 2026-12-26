@@ -264,7 +264,7 @@ async function generateCommandFile() {
         const jsonString = JSON.stringify(commandData, null, 2);
 
         // 写入command.json文件
-        await file.writeText('command.json', jsonString, false);
+        if (await file.writeText('command.json', jsonString, false) === false) throw new Error('command.json 写入失败');
         log.info(`成功生成命令文件: command.json`);
     } catch (error) {
         log.error(`生成命令文件失败: ${error.message}`);
@@ -457,7 +457,7 @@ async function writeRecord(accountName) {
     const content = lines.join('\n');
 
     try {
-        await file.writeText(recordFilePath, content, false);
+        if (await file.writeText(recordFilePath, content, false) === false) throw new Error('记录文件写入失败');
         log.info(`记录已写入 ${recordFilePath}`);
     } catch (e) {
         log.error(`写入 ${recordFilePath} 失败:`, e);
@@ -845,7 +845,9 @@ async function readCDInfo(accountName) {
 async function writeCDInfo(accountName) {
     if (state.cancel) return;
     const CDInfoFilePath = `CDInfo/${accountName}.json`;
-    await file.writeText(CDInfoFilePath, JSON.stringify(CDInfo), false);
+    if (await file.writeText(CDInfoFilePath, JSON.stringify(CDInfo), false) === false) {
+        log.error(`写入 ${CDInfoFilePath} 失败`);
+    }
 }
 
 //运行普通路线

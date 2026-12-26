@@ -48,7 +48,7 @@
     
     // 写入文件
     try {
-        file.WriteTextSync('command.json', jsonString);
+        if (file.WriteTextSync('command.json', jsonString) === false) throw new Error('command.json 写入失败');
         log.info(`成功生成命令文件: command.json`);
         log.info(`命令类型: ${commandType}`);
         log.info(`生成的命令内容: ${jsonString}`);

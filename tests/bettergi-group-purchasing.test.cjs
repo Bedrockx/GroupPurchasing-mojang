@@ -632,3 +632,59 @@ test('踢人画面延迟时先复核上次减员，持续失败或未点到确�
             mode==='画面延迟' ? [[2],[2,3],[2,3,4]] : []);
     }
 });
+
+for (const name of [group, solo, 'AutoMojang', 'AutoMojangMulti', 'AutoMojangMulti 时段外']) {
+    test(name + ' 指令写入返回 false 和抛错均不能报成功', async () => {
+        for (const outcome of [false, '异常', true]) {
+            const info = [], errors = [], attempts = [];
+            const log = { info: msg => info.push(msg), error: msg => errors.push(msg), warn: noop };
+            const write = (file, text) => {
+                attempts.push([file, JSON.parse(text).command]);
+                if (outcome === '异常') throw new Error('模拟写入失败');
+                return outcome;
+            };
+            if (name === group || name === solo) {
+                const { ctx, run } = loadScript(name, { onlyActivate: true });
+                ctx.log = log;
+                ctx.file.writeText = async (...args) => write(...args);
+                if (name === group) run("commands.push({command:'report-crash',params:{}})");
+                else run("state.runningEndingAndExtraRoute = '收尾额外A'");
+                await ctx.generateCommandFile();
+            } else {
+                const script = fs.readFileSync(path.join(__dirname, '..', 'js', name.split(' ')[0], 'main.js'), 'utf8');
+                await vm.runInNewContext(script, {
+                    settings: { gameName:'甲', uid:'100000001', room1:'测试', allowedHours:name.includes('时段外') ? '8-11' : '',
+                        offHourDragonName:'时段外', param1:'甲', param2:'100000001', param3:'测试' },
+                    Date: class extends Date { constructor() { super(2026,11,25,17); } },
+                    log, file: { WriteTextSync: write }
+                });
+            }
+            const command = name === group ? 'report-crash' : name.includes('时段外') ? 'start-dragon' : 'online';
+            assert.deepEqual(attempts, [['command.json', command]]);
+            assert.equal(info.some(msg => msg.includes('成功生成命令文件')), outcome === true);
+            assert.equal(errors.length, outcome === true ? 0 : 1);
+            if (errors.length) assert.match(errors[0], /失败/);
+        }
+    });
+}
+
+test('记录文件写入失败有错误提示，炸车报告仍可独立生成', async () => {
+    const failures = [], successes = [];
+    const log = { warn: noop, error: msg => failures.push(msg), info: msg => successes.push(msg) };
+    const g = loadScript(group, { groupMode:'使用JSON配置文件' });
+    g.ctx.log = log;
+    const write = g.ctx.file.writeText;
+    g.ctx.file.writeText = async (file, text) => file === 'command.json' ? write(file, text) : false;
+    g.run("matchInfo = {myPosition:'2',onlineInfo:{gameName:'甲',uid:'100000001',rideIdentifier:'车一'}}");
+    await g.ctx.handleOnlineRecordAndReonline(true, 'playerTimeoutEnterWorld');
+    await g.ctx.generateCommandFile();
+    assert.equal(JSON.parse(g.writes.get('command.json')).command, 'report-crash');
+    const a = loadScript(solo);
+    a.ctx.log = log;
+    a.ctx.file.writeText = async () => false;
+    a.run('record.records = []; record.lastActivateTime = new Date()');
+    await a.ctx.writeRecord('甲');
+    await a.ctx.writeCDInfo('甲');
+    assert.equal(failures.length, 3);
+    assert.equal(successes.some(msg => /成功写入运行记录|记录已写入/.test(msg)), false);
+});

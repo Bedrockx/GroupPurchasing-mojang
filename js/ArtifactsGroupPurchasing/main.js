@@ -2538,7 +2538,7 @@ async function generateCommandFile() {
         const jsonString = JSON.stringify(commandData, null, 2);
 
         // 写入command.json文件
-        await file.writeText('command.json', jsonString, false);
+        if (await file.writeText('command.json', jsonString, false) === false) throw new Error('command.json 写入失败');
         log.info(`成功生成命令文件: command.json`);
         log.info(`命令数量: ${commands.length}`);
         

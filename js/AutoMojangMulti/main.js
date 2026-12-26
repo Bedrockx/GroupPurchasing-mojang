@@ -96,7 +96,7 @@
         };
         const jsonString = JSON.stringify(commandData, null, 2);
         try {
-            file.WriteTextSync('command.json', jsonString);
+            if (file.WriteTextSync('command.json', jsonString) === false) throw new Error('command.json 写入失败');
             log.info(`当前时间 ${nowTimeStr} 不在允许上线时间段内，改为启动一条龙: ${dragonName}`);
             log.info(`成功生成命令文件: command.json`);
         } catch (error) {
@@ -151,7 +151,7 @@
 
     // 写入文件
     try {
-        file.WriteTextSync('command.json', jsonString);
+        if (file.WriteTextSync('command.json', jsonString) === false) throw new Error('command.json 写入失败');
         log.info(`成功生成命令文件: command.json`);
         log.info(`生成的指令数: ${rooms.length}`);
     } catch (error) {
