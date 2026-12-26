@@ -1945,7 +1945,7 @@ function startupDesktop() {
         clearTimeout = id => updateTimers.delete(id);
         socket.on = (_name,fn) => versionListeners.add(fn);
         socket.off = (_name,fn) => versionListeners.delete(fn);
-        const replyVersion = {type:'version-check-result',data:{version:VERSION,groupPurchasingVersion:'2.9.0'}};
+        const replyVersion = {type:'version-check-result',data:{version:VERSION,groupPurchasingVersion:'2.9.1'}};
         startupGroupUpdateAllowed = true;
         groupFolders = () => ['本机目录'];
         showMainApp = () => logs.push({msg:'进入主界面'});
@@ -2005,7 +2005,7 @@ test('启动自动下载期间断开只取消本次任务，不让旧回调再�
 
 test('正常版本回执和超时只完成一次，切换账号后旧延时不会打开新账号主页', async () => {
     const d=startupDesktop();
-    d.api.getFileContent=async()=>JSON.stringify({version:'2.9.0'});
+    d.api.getFileContent=async()=>JSON.stringify({version:'2.9.1'});
     await d.run('versionHandler(replyVersion)');
     d.run('expireCheck()');
     changeDesktopOwner(d,'切号');

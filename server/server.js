@@ -15,7 +15,7 @@ const gzipLog = require('util').promisify(require('zlib').gzip);
 
 // ==================== 2. 常量定义 ====================
 // 服务端版本号
-const SERVER_VERSION = '1.5.0';
+const SERVER_VERSION = '1.5.1';
 
 // 错误类型枚举
 const ErrorType = {
