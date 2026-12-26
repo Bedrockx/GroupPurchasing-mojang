@@ -1,20 +1,22 @@
 @echo off
+setlocal
 chcp 65001 > nul
+pushd "%~dp0" || exit /b 1
+call :run
+set "result=%errorlevel%"
+popd
+exit /b %result%
+
+:run
 echo Starting UPDATE packaging process...
 echo This will create a minimal package with app.asar, updater.ps1 and modelUser
 echo.
 echo Step 1: Clearing mojang directory...
-if exist mojang (
-    echo Found mojang directory, deleting...
-    rmdir /s /q mojang
-    if errorlevel 1 (
-        echo Failed to delete mojang directory
-        pause
-        exit /b 1
-    )
-    echo mojang directory deleted successfully
-) else (
-    echo mojang directory does not exist
+node ".\clean-build.cjs" update
+if errorlevel 1 (
+    echo Cannot prepare mojang directory
+    pause
+    exit /b 1
 )
 echo.
 echo Step 2: Creating mojang directory structure...
@@ -65,7 +67,8 @@ if exist "modelUser" (
     )
     echo modelUser folder copied successfully
 ) else (
-    echo modelUser folder not found, skipping
+    echo modelUser folder not found
+    exit /b 1
 )
 echo.
 echo ====================================
@@ -76,3 +79,4 @@ echo This minimal package is for version updates only
 echo ====================================
 echo.
 pause
+exit /b 0
