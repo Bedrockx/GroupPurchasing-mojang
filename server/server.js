@@ -385,6 +385,7 @@ function bandwidthLimitMiddleware(req, res, next) {
 // 数据文件路径
 const DATA_DIR = path.join(__dirname, 'data');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
+const PLACEHOLDER_FILE = path.join(DATA_DIR, 'placeholder_rides.json');
 const USER_ACCOUNTS_FILE = path.join(DATA_DIR, 'user_accounts.json');
 const VERSIONS_FILE = path.join(DATA_DIR, 'versions.json');
 const ADMIN_ACCOUNTS_FILE = path.join(DATA_DIR, 'adminAccounts.json');
@@ -878,31 +879,135 @@ const RideManager = {
 // 发车已结算后只保留通知所需的席位。占位状态不进入计分、炸车归责或房间发车锁。
 const placeholderRides = new Map();
 const PLACEHOLDER_MS = 90 * 60 * 1000;
+const PLACEHOLDER_RETENTION_MS = 2 * 60 * 60 * 1000;
 
-function rememberPlaceholderRide(rideId, ride) {
-  // 进场可能晚于五分钟冷却。后车已启动时，旧车不能再凭迟到的登记接管这个 UID 或桌面。
-  for (const state of placeholderRides.values()) {
+function placeholderKeyHash(key) {
+  return typeof key === 'string' && key.length === 36 ? crypto.createHash('sha256').update(key).digest('hex') : null;
+}
+
+// 只保存逐席凭据的摘要。连接和定时器属于当前进程，重启后由原桌面重新登记。
+function savePlaceholderRides(rides = placeholderRides) {
+  const records = Array.from(rides, ([rideId, state]) => ({
+    rideId, createdAt: state.createdAt, expiresAt: state.expiresAt, released: [...state.released],
+    seats: state.seats.map(({ uid, accountId, keyHash, player, until, finished, superseded }) =>
+      ({ uid, accountId, keyHash, player, until, finished, superseded }))
+  }));
+  try {
+    saveDataSync(PLACEHOLDER_FILE, records);
+    return true;
+  } catch {
+    // saveDataSync 已记录原始错误。占位写入失败不能撤销已经完成的发车结算。
+    return false;
+  }
+}
+
+function schedulePlaceholderTimeout(seat) {
+  const remaining = seat.until - Date.now();
+  if (remaining <= 0) {
+    seat.until = 0;
+    return;
+  }
+  seat.timer = timerManager.setTimeout(() => {
+    seat.until = 0;
+    savePlaceholderRides();
+    scheduleQueuedRideChecks();
+  }, remaining);
+}
+
+function trackPlaceholderRide(rideId, state) {
+  // 跑路线耗时过长时，仍须给已登记席位完整的 90 分钟。重启不重新起算两个期限。
+  const remaining = () => {
+    const now = Date.now();
+    if (state.expiresAt > now) return state.expiresAt - now;
+    return Math.max(...state.seats.map(seat => seat.until)) - now;
+  };
+  const delay = remaining();
+  if (delay <= 0) return;
+  placeholderRides.set(rideId, state);
+  for (const seat of state.seats) if (seat.until) schedulePlaceholderTimeout(seat);
+  function expire() {
+    if (placeholderRides.get(rideId) !== state) return;
+    const left = remaining();
+    if (left > 0) return timerManager.setTimeout(expire, left);
+    placeholderRides.delete(rideId);
+    savePlaceholderRides();
+  }
+  timerManager.setTimeout(expire, delay);
+}
+
+async function loadPlaceholderRides() {
+  const records = await loadData(PLACEHOLDER_FILE, []);
+  const now = Date.now();
+  let changed = false;
+  const invalid = () => new Error('占位记录格式无效，保留原文件并停止启动');
+  if (!Array.isArray(records)) throw invalid();
+  for (const record of records) {
+    const { rideId, seats, createdAt, expiresAt, released } = record || {};
+    if (typeof rideId !== 'string' || !rideId || placeholderRides.has(rideId) ||
+        !Number.isSafeInteger(createdAt) || !Number.isSafeInteger(expiresAt) || expiresAt <= 0 ||
+        !Array.isArray(seats) || seats.length < 2 || seats.length > 20 || !Array.isArray(released)) throw invalid();
+    const players = new Set();
+    for (const [index, seat] of seats.entries()) {
+      if (!isRecordMap(seat) || typeof seat.uid !== 'string' || !seat.uid || !seat.accountId ||
+          (seat.keyHash !== null && (typeof seat.keyHash !== 'string' || !/^[a-f0-9]{64}$/.test(seat.keyHash))) ||
+          (seat.finished !== undefined && typeof seat.finished !== 'boolean') ||
+          (seat.superseded !== undefined && typeof seat.superseded !== 'boolean') ||
+          !Number.isInteger(seat.player) || seat.player < 0 || seat.player > seats.length ||
+          (seat.player && (!seat.keyHash || (seat.player === 1) !== (index === 0) || players.has(seat.player))) ||
+          !Number.isFinite(seat.until) || seat.until < 0 || (seat.until && (seat.player < 2 || seat.finished))) throw invalid();
+      if (seat.player) players.add(seat.player);
+      seat.socketId = null;
+      seat.timer = null;
+      // 服务器校时回拨时仍受最长时限约束，恢复后的截止时间只可提前。
+      const until = seat.superseded || seat.until <= now ? 0 : Math.min(seat.until, now + PLACEHOLDER_MS);
+      if (seat.until !== until) changed = true;
+      seat.until = until;
+    }
+    if (released.some(pair => !Array.isArray(pair) || pair.length !== 2 || !Number.isInteger(pair[0]) ||
+        pair[0] < 2 || pair[0] > seats.length || typeof pair[1] !== 'boolean')) throw invalid();
+    const deadline = Math.min(expiresAt, now + PLACEHOLDER_RETENTION_MS);
+    if (deadline !== expiresAt) changed = true;
+    trackPlaceholderRide(rideId, { seats, createdAt, expiresAt: deadline, released: new Map(released) });
+  }
+  if (changed || records.length > placeholderRides.size) savePlaceholderRides();
+  if (placeholderRides.size) log(`重启恢复 ${placeholderRides.size} 辆车的占位交接记录`, LOG_TYPES.RIDE);
+}
+
+// 进场可能晚于五分钟冷却。后车已启动时，旧车不能再凭迟到的登记接管这个 UID 或桌面。
+function replacedPlaceholderSeats(riders) {
+  const replaced = [];
+  for (const [rideId, state] of placeholderRides) {
     for (const seat of state.seats) {
-      if (ride.riders.some(rider => rider.uid === seat.uid || rider.socketId === seat.socketId)) {
-        seat.superseded = true;
+      if (!seat.finished && !seat.superseded && riders.some(r => r.uid === seat.uid || r.socketId === seat.socketId)) {
+        replaced.push([rideId, seat.uid]);
       }
     }
   }
+  return replaced;
+}
+
+function supersedePlaceholderSeats(replaced) {
+  let found = false;
+  for (const [rideId, uid] of replaced) {
+    const seat = placeholderRides.get(rideId)?.seats.find(item => item.uid === uid);
+    if (!seat) continue;
+    seat.superseded = true;
+    seat.until = 0;
+    if (seat.timer) timerManager.clearTimeout(seat.timer);
+    found = true;
+  }
+  return found;
+}
+
+function rememberPlaceholderRide(rideId, ride) {
   if (!ride.placeholderKeys?.has(ride.host.uid) || ride.placeholderKeys.size < 2) return;
   const seats = ride.riders.map(({ uid, accountId, socketId }) => ({
-    uid, accountId, socketId, key: ride.placeholderKeys.get(uid), player: 0, until: 0
+    uid, accountId, socketId, keyHash: placeholderKeyHash(ride.placeholderKeys.get(uid)), player: 0, until: 0
   }));
   // 给进场、跑占位路线和网络重连留出时间。每名队员仍从自己实际到位时计 90 分钟。
-  const state = { seats, released: new Map(), createdAt: ride.record.createdAt };
-  placeholderRides.set(rideId, state);
-  function expire() {
-    if (placeholderRides.get(rideId) !== state) return;
-    // 跑路线耗时过长时，仍须给已登记席位完整的 90 分钟。
-    const remaining = Math.max(...seats.map(seat => seat.until)) - Date.now();
-    if (remaining > 0) return timerManager.setTimeout(expire, remaining);
-    placeholderRides.delete(rideId);
-  }
-  timerManager.setTimeout(expire, 2 * 60 * 60 * 1000);
+  trackPlaceholderRide(rideId, { seats, released: new Map(), createdAt: ride.record.createdAt,
+    expiresAt: Date.now() + PLACEHOLDER_RETENTION_MS });
+  savePlaceholderRides();
 }
 
 function activePlaceholders(uids, except) {
@@ -913,10 +1018,10 @@ function activePlaceholders(uids, except) {
     const { seats, released } = state;
     for (const seat of seats) {
       if (seat.until <= now) continue;
-      busy.add(seat.socketId);
+      if (seat.socketId) busy.add(seat.socketId);
       uids?.add(seat.uid);
       if (!seats[0].finished && !released.has(seat.player)) {
-        busy.add(seats[0].socketId);
+        if (seats[0].socketId) busy.add(seats[0].socketId);
         uids?.add(seats[0].uid);
       }
     }
@@ -947,7 +1052,7 @@ function handlePlaceholder(socket, message) {
     type: 'placeholder-ack', rideId, uid, player, request: type, accepted, ...extra
   });
   if (!state && RideManager.activeRides.has(rideId)) return reply(false, { retry: true });
-  if (!seat || !seat.key || seat.key !== placeholderKey || seat.accountId !== sender.accountId ||
+  if (!seat?.keyHash || seat.keyHash !== placeholderKeyHash(placeholderKey) || seat.accountId !== sender.accountId ||
       !isOriginalRideAccount(state, seat.accountId)) return reply(false);
   // 断网后的新连接可能先于旧连接心跳过期。既不抢占旧连接，也不丢失重试机会。
   if (seat.socketId !== socket.id && io.sockets.sockets.has(seat.socketId)) {
@@ -988,25 +1093,40 @@ function handlePlaceholder(socket, message) {
       message.released.every(p => Number.isInteger(p) && p >= 2 && p <= state.seats.length);
   }
 
-  function applyRelease() {
-    // 进场顺序不一定等于发车顺序。按最初识别的 P 位转发，已踢出的成员不会因递补再次收到新通知。
-    for (let p = 2; p <= state.seats.length; p++) {
-      if (state.released.has(p) || (!message.released.includes(p) && message.all !== true)) continue;
-      state.released.set(p, message.abnormal === true);
+  function commitProgress(patch, release = false) {
+    const released = new Map(state.released);
+    const added = [];
+    if (release) {
+      // 进场顺序不一定等于发车顺序。按最初识别的 P 位转发，已踢出的成员不会因递补再次收到新通知。
+      for (let p = 2; p <= state.seats.length; p++) {
+        if (released.has(p) || (!message.released.includes(p) && message.all !== true)) continue;
+        released.set(p, message.abnormal === true);
+        added.push(p);
+      }
+    }
+    if (!patch && !added.length) return true;
+    // 先原子保存，再确认接管、转发离场或解锁。失败时让原桌面重试，保留此前的状态和定时器。
+    const seats = state.seats.map(item => item === seat ? { ...seat, ...patch } : item);
+    const next = new Map(placeholderRides).set(rideId, { ...state, seats, released });
+    if (!savePlaceholderRides(next)) {
+      reply(false, { retry: true });
+      return false;
+    }
+    Object.assign(seat, patch);
+    state.released = released;
+    for (const p of added) {
       const member = state.seats.find(item => item.player === p);
       const result = member ? notify(member) : '保留通知等待登记';
       log(`房主已确认原 ${p}P 离场，${result}`, LOG_TYPES.RIDE, context);
     }
+    return true;
   }
 
   if (type === 'placeholder-finished') {
     if (!seat.finished) {
-      if (message.released !== undefined) {
-        if (!validRelease()) return reply(false);
-        applyRelease();
-      }
-      seat.finished = true;
-      seat.until = 0;
+      const release = message.released !== undefined;
+      if (release && !validRelease()) return reply(false);
+      if (!commitProgress({ finished: true, until: 0 }, release)) return;
       if (seat.timer) timerManager.clearTimeout(seat.timer);
       refreshHostGuard();
       // 房主停止脚本不代表队员已离场。已交接者仍等真实通知或自己的 90 分钟超时。
@@ -1034,16 +1154,10 @@ function handlePlaceholder(socket, message) {
     }
     if (!seat.player) {
       if (!isHost && !state.released.has(player) && placeholderSeatInUse(state, host, host.socketId)) return reply(false);
-      if (!isHost) {
-        const remaining = message.remainingMs;
-        if (!Number.isFinite(remaining) || remaining <= 0 || remaining > PLACEHOLDER_MS) return reply(false);
-        seat.until = Date.now() + remaining;
-        seat.timer = timerManager.setTimeout(() => {
-          seat.until = 0;
-          scheduleQueuedRideChecks();
-        }, remaining);
-      }
-      seat.player = player;
+      const remaining = message.remainingMs;
+      if (!isHost && (!Number.isFinite(remaining) || remaining <= 0 || remaining > PLACEHOLDER_MS)) return reply(false);
+      if (!commitProgress({ player, until: isHost ? 0 : Date.now() + remaining })) return;
+      if (!isHost) schedulePlaceholderTimeout(seat);
       log(isHost ? '房主已声明支持占位通知' : `已登记游戏内 ${player}P 占位`, LOG_TYPES.RIDE, context);
     }
     seat.socketId = socket.id;
@@ -1054,9 +1168,9 @@ function handlePlaceholder(socket, message) {
   }
 
   if (type !== 'placeholder-release' || !validRelease()) return reply(false);
-  seat.socketId = socket.id;
   const hostWasBusy = hostGuardDeadline() > Date.now();
-  applyRelease();
+  if (!commitProgress(null, true)) return;
+  seat.socketId = socket.id;
   refreshHostGuard();
   // 队员可能离线，不能依赖他的结束回执唤醒房主所在的其他队列。
   if (hostWasBusy && hostGuardDeadline() <= Date.now()) {
@@ -3270,12 +3384,16 @@ function saveRideRecord(rideRecord, patch = null) {
 function flushAccountRideWrites(account) {
   for (const [key, entry] of Object.entries(account.pendingRideWrites || {})) {
     saveRideRecord(entry.ride, entry.patch);
+    // 车次已结算但占位表未能更新时，保留待补写项，重启后按原车与 UID 精确失效。
+    if (entry.replacedSeats && supersedePlaceholderSeats(entry.replacedSeats) && !savePlaceholderRides()) {
+      throw new Error('旧占位席位失效标记待补写');
+    }
     delete account.pendingRideWrites[key];
   }
   delete account.pendingRideWrites;
 }
 
-function commitRidePoints(ride, patch, changes) {
+function commitRidePoints(ride, patch, changes, replacedSeats) {
   const ids = Object.keys(changes);
   if (!ids.length) {
     saveRideRecord(ride, patch);
@@ -3285,7 +3403,8 @@ function commitRidePoints(ride, patch, changes) {
   const anchor = changes[ids[0]];
   const prior = anchor.pendingRideWrites?.[ride.rideId];
   anchor.pendingRideWrites = { ...anchor.pendingRideWrites, [ride.rideId]: {
-    ride: { ...ride, ...patch }, patch: { ...prior?.patch, ...patch }
+    ride: { ...ride, ...patch }, patch: { ...prior?.patch, ...patch },
+    replacedSeats: replacedSeats?.length ? replacedSeats : prior?.replacedSeats
   } };
   saveDataSync(USER_ACCOUNTS_FILE, { ...userAccounts, ...changes });
   for (const id of ids) Object.assign(userAccounts[id], changes[id]);
@@ -3294,7 +3413,8 @@ function commitRidePoints(ride, patch, changes) {
   try {
     flushAccountRideWrites(userAccounts[ids[0]]);
   } catch (error) {
-    // 账户已提交，本轮及恢复时仅补车次记录。
+    // 账户已提交，车次文件暂时写不进时也要立即阻止旧席位登记，恢复时只补记录。
+    if (replacedSeats?.length) supersedePlaceholderSeats(replacedSeats);
     handleError(error, 'flushAccountRideWrites');
   }
 }
@@ -3436,7 +3556,9 @@ function chargeRide(ride, seats = ride.riders) {
     changes[id] = { ...account, lastRide: Date.now() };
     entries.push(applyPointChange(changes[id], 'ride', base + bonus, { accountId: id, base, bonus }));
   }
-  commitRidePoints(ride, { riders, basePoints, pointEntries: entries, charged: true, status: 'completed' }, changes);
+  // 后车结算时一并记下被替代的具体席位，恢复时无需依赖旧连接或比较两车的系统时间。
+  commitRidePoints(ride, { riders, basePoints, pointEntries: entries, charged: true, status: 'completed' },
+    changes, replacedPlaceholderSeats(seats));
   for (const account of firstMembers) firstRideBonusUsers.add(account);
   log(`发车积分已提交: ${ride.rideId}，${riders.length} 席，${entries.length} 个账号`, LOG_TYPES.POINTS, { rideId: ride.rideId });
   for (const { accountId: id, before, base, bonus } of entries) {
@@ -6298,6 +6420,7 @@ async function startServer() {
     // 初始化房间用户
     await initRoomUsers();
 
+    await loadPlaceholderRides();
     for (const account of Object.values(userAccounts)) flushAccountRideWrites(account);
     loadRideRecords();
 
@@ -6502,6 +6625,7 @@ async function executeServerRestart() {
   try {
     log('开始执行重启任务', LOG_TYPES.INFO);
     await saveAllData();
+    if (placeholderRides.size && !savePlaceholderRides()) throw new Error('占位交接记录保存失败，已取消重启');
     const { execFile } = require('child_process');
     const restartScript = path.join(__dirname, 'restart-server.sh');
     execFile('bash', [restartScript], (error, stdout, stderr) => {

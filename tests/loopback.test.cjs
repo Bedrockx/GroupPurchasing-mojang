@@ -24,17 +24,19 @@ const accounts = ['A', 'B', 'C', 'D', 'E'];
 const noop = () => {};
 
 // 使用项目自带的 Socket.IO 浏览器客户端。服务端的读写、进程和监听地址均与生产环境隔离。
-async function start(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mojang-loopback-'));
-  const password = randomUUID();
+async function start(t, previous) {
+  const dir = previous?.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'mojang-loopback-'));
+  const password = previous?.password ?? randomUUID();
   const data = path.join(dir, 'data');
-  fs.mkdirSync(data);
-  const seed = (name, value) => fs.writeFileSync(path.join(data, name + '.json'), JSON.stringify(value));
-  seed('rooms', [{ name: room, count: 4, mode: 'random' }]);
-  seed('user_accounts', Object.fromEntries(accounts.map(username => [
-    username, { username, password, rooms: [room, '待机'], points: 20 }
-  ])));
-  seed('adminAccounts', { admin: { username: '本机管理', password } });
+  if (!previous) {
+    fs.mkdirSync(data);
+    const seed = (name, value) => fs.writeFileSync(path.join(data, name + '.json'), JSON.stringify(value));
+    seed('rooms', [{ name: room, count: 4, mode: 'random' }]);
+    seed('user_accounts', Object.fromEntries(accounts.map(username => [
+      username, { username, password, rooms: [room, '待机'], points: 20 }
+    ])));
+    seed('adminAccounts', { admin: { username: '本机管理', password } });
+  }
 
   const logs = [];
   const clients = [];
@@ -68,10 +70,15 @@ async function start(t) {
     require(name) { assert.ok(Object.hasOwn(modules, name), name); return modules[name]; }
   });
   const get = expression => vm.runInContext(expression, ctx);
-  t.after(async () => {
+  let restarted = false;
+  async function stop() {
     for (const client of clients) client.disconnect();
     if (get('typeof io') !== 'undefined') await new Promise(resolve => get('io').close(resolve));
     for (const timer of timers) clearTimeout(timer);
+  }
+  t.after(async () => {
+    if (restarted) return;
+    await stop();
     fs.rmSync(dir, { recursive: true, force: true });
   });
   vm.runInContext(source, ctx, { filename });
@@ -120,7 +127,12 @@ async function start(t) {
     }
     return { send, next, online, close, info, uid, id: client.id, inbox };
   }
-  return { dir, logs, get, login, url };
+  async function restart() {
+    await stop();
+    restarted = true;
+    return start(t, { dir, password });
+  }
+  return { dir, logs, get, login, url, restart };
 }
 
 test('旧版客户端可登录，管理端设置的发布版本与桌面、团购清单和版本接口一致', async t => {
@@ -206,8 +218,8 @@ async function match(app) {
   const notices = await Promise.all(team.map(p => p.next('ride-message-1')));
   const rideId = notices[0].rideId;
   assert.ok(notices.every((m, i) => m.rideId === rideId && m.seatUid === team[i].uid));
-  const ready = (player, value = true) => player.send({
-    type: 'ride-ready', rideId, uid: player.uid, ready: value,
+  const ready = (player, value = true, placeholderKey) => player.send({
+    type: 'ride-ready', rideId, uid: player.uid, ready: value, placeholderKey,
     supportsLaunchAck: true, imageMeta: { hasImage: false }
   });
   return { team, rideId, ready };
@@ -231,9 +243,9 @@ test('发车准备中退出，已就绪者恢复排队，已断开连接和未�
   for (const p of [c, d]) assert.equal((await p.next('ride-cancel')).rideId, rideId);
 });
 
-async function launch(app) {
+async function launch(app, keys = []) {
   const { team, rideId, ready } = await match(app);
-  for (const p of team) ready(p);
+  for (const [index, p] of team.entries()) ready(p, true, keys[index]);
   await Promise.all(team.map(async p => {
     const notice = await p.next('ride-message-2');
     assert.equal(notice.rideId, rideId);
@@ -940,6 +952,47 @@ test('桌面文件调度实连四房，成功车冷却到期只重试仍有效�
   assert.deepEqual(queued(),[1,0,0,0]);
   assert.deepEqual(sent.filter(m=>m.cooldownRetry).map(m=>m.room),[room]);
   assert.equal(run('pendingFileControls.size + autoOnlineSources.size'),0);
+});
+
+test('四桌面实连，服务端冷启动后按原凭据补送离场，原 UID 恢复前后都不能重复排队', async t => {
+  const first = await start(t);
+  const keys = [randomUUID(), randomUUID(), randomUUID()]; // 第四席未协商交接
+  const { team: [a, b, c], rideId } = await launch(first, keys);
+  const send = async (client, player, key, extra = {}) => {
+    client.send({ type: 'placeholder-ready', uid: client.uid, rideId, player, placeholderKey: key,
+      remainingMs: 5400000, ...extra });
+    return client.next('placeholder-ack');
+  };
+  assert.ok((await send(a, 1, keys[0])).accepted);
+  assert.ok((await send(b, 4, keys[1])).accepted);
+  assert.ok((await send(c, 2, keys[2])).accepted);
+  const deadline = first.get('placeholderRides').get(rideId).seats[1].until;
+  await c.close();
+  assert.ok((await send(a, 1, keys[0], { type: 'placeholder-release', released: [2] })).accepted);
+
+  const app = await first.restart();
+  const other = await app.login('B');
+  assert.match((await other.online()).message, /正在占位/);
+  assert.equal((await send(other, 4, randomUUID())).accepted, false);
+  const offline = await app.login('C');
+  assert.ok((await send(offline, 2, keys[2])).accepted);
+  assert.equal((await offline.next('placeholder-resume')).player, 2);
+  const host = await app.login('A');
+  assert.ok((await send(host, 1, keys[0])).accepted);
+  assert.ok((await host.next('placeholder-guard')).remainingMs > 0);
+  const member = await app.login('B');
+  assert.ok((await send(member, 4, keys[1])).accepted);
+  assert.equal(app.get('placeholderRides').get(rideId).seats[1].until, deadline);
+  assert.match((await other.online()).message, /正在占位/);
+  assert.ok((await send(host, 1, keys[0], { type: 'placeholder-release', released: [2, 4] })).accepted);
+  assert.equal((await member.next('placeholder-resume')).player, 4);
+  for (const [client, player, key] of [[member, 4, keys[1]], [offline, 2, keys[2]]]) {
+    assert.ok((await send(client, player, key, { type: 'placeholder-finished', success: true })).accepted);
+    assert.ok(!client.inbox.some(m => m.type === 'placeholder-resume'));
+  }
+  assert.ok(!other.inbox.some(m => m.type === 'placeholder-resume'));
+  assert.equal(app.get('activePlaceholders().size'), 0);
+  assert.equal(app.get('rideRecords.length'), 1);
 });
 
 test('真实回环贯通团购声明、四桌面与服务器，按原始 P 位通知，跨连接补送且不重复启动', {timeout:30000}, async t => {
