@@ -9,6 +9,7 @@ const os = require('os');
 // Electron 27 在部分 Windows 环境中会反复崩溃 GPU 进程，软件渲染进程也无法通过 GPU 沙箱启动。
 app.commandLine.appendSwitch('disable-gpu-sandbox');
 app.disableHardwareAcceleration();
+if (process.platform === 'win32') app.setAppUserModelId('com.mojang.app');
 
 let mainWindow;
 const remoteWhitelistFile = path.join(app.getPath('userData'), 'remote-whitelist.json');
@@ -165,6 +166,7 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
+    icon: path.join(app.getAppPath(), 'icon.ico'),
     webPreferences: {
       preload: path.join(app.getAppPath(), 'preload.js'),
       nodeIntegration: false,

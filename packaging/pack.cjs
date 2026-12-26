@@ -34,9 +34,10 @@ function buildPackages(work, ready, fullZip) {
     const builder = fromClient.resolve('electron-builder/cli.js');
     const electron = path.join(path.dirname(fromClient.resolve('electron/package.json')), 'dist');
     const build = path.join(work, 'build');
+    // 必须保留 exe 资源编辑，否则图标和版本信息会停留在 Electron 默认值。
     execFileSync(process.execPath, [builder, '--win', 'dir', '--x64',
         '--config.directories.output=' + build, '--config.electronDist=' + electron,
-        '--config.win.signAndEditExecutable=false'], { cwd: client, stdio: 'inherit' });
+        '--config.win.signAndEditExecutable=true'], { cwd: client, stdio: 'inherit' });
 
     const desktopFull = path.join(build, 'win-unpacked');
     const desktopUpdate = path.join(work, 'desktop-update');

@@ -12,7 +12,7 @@ node .\packaging\pack.cjs
 
 ## 桌面完整包
 
-`packaging/out/full/mojang-<桌面版本>-full.zip` 用于首次安装。它包含 `mojang.exe`、Electron 运行库、语言文件、`resources/app.asar`、更新器、通用配置模板和空的 `namePng/`。解压到单独目录后运行 `mojang.exe`。文件名中的版本取自 `client/package.json`。重新打包会替换同版本的完整包，并保留其他版本。
+`packaging/out/full/mojang-<桌面版本>-full.zip` 用于首次安装。它包含 `mojang.exe`、Electron 运行库、语言文件、`resources/app.asar`、更新器、通用配置模板和空的 `namePng/`。解压到单独目录后运行 `mojang.exe`。文件名中的版本取自 `client/package.json`。重新打包会替换同版本的完整包，并保留其他版本。构建时会使用 `client/icon.ico` 写入 exe 图标和版本信息；桌面更新包不会替换 `mojang.exe`，已有安装的 exe 图标需要通过完整包或手动替换更新。
 
 ## 管理端上传
 
