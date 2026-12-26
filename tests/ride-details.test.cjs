@@ -233,3 +233,22 @@ for (const file of ['client/index.html','mobile/mojang.html']) {
         assert.doesNotMatch(rows.markup,/ontoggle=/);
     });
 }
+
+for (const file of ['client/index.html','mobile/mojang.html']) {
+    test(file + ' VIP 房间与管理端使用相同名称，保留人数和其他模式', () => {
+        const {ctx} = page(file, []);
+        const root = {children:[], appendChild(node) { this.children.push(node); }};
+        const create = ctx.document.createElement;
+        ctx.document.getElementById = () => root;
+        ctx.document.createElement = () => Object.assign(create(),{
+            children:[], appendChild(node) { this.children.push(node); }
+        });
+        const renderRooms = vm.runInContext(file.startsWith('mobile') ? 'updateMobileRoomsDisplay' : 'updateRoomsDisplay',ctx);
+        for (const [mode,label] of Object.entries({vip:'VIP包间',random:'顺序发车',points:'积分优先',none:'不发车'})) {
+            renderRooms({'房间':{mode,count:3,users:[]}});
+            const html = root.children.at(-1).children[0].children[1].innerHTML;
+            assert.ok(html.includes(label),html);
+            assert.equal(html.includes('3人发车'),mode !== 'none');
+        }
+    });
+}
