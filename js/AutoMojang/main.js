@@ -38,7 +38,7 @@
         case "关闭进程":
             commandData.command = "close-process";
             commandData.params = {
-                "process": param1  // 进程类型（BGI/原神/mojang）
+                "process": param1  // 进程类型（BGI/原神）
             };
             break;
     }

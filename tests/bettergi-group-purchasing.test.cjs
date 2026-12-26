@@ -688,3 +688,10 @@ test('记录文件写入失败有错误提示，炸车报告仍可独立生成',
     assert.equal(failures.length, 3);
     assert.equal(successes.some(msg => /成功写入运行记录|记录已写入/.test(msg)), false);
 });
+
+test('自动莫酱关闭进程的参数说明只列出桌面支持的目标', () => {
+    const config = JSON.parse(fs.readFileSync(path.join(__dirname,'../js/AutoMojang/settings.json'),'utf8'));
+    const label = config.find(entry => entry.name === 'param1').label;
+    assert.match(label,/BGI\/原神/);
+    assert.doesNotMatch(label,/mojang/i);
+});
