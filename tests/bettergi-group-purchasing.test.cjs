@@ -20,6 +20,8 @@ function loadScript(name, settings = {}) {
         file: {
             ReadImageMatSync: name => name,
             ReadTextSync: () => JSON.stringify({ onlineInfo: { gameName: '测试' } }),
+            IsFile: name => writes.has(name),
+            readText: name => writes.get(name) ?? '',
             writeText: (name, value) => writes.set(name, value)
         },
         RecognitionObject: { TemplateMatch: name => name, ocr: (_x, y) => y },
@@ -689,9 +691,67 @@ test('记录文件写入失败有错误提示，炸车报告仍可独立生成',
     assert.equal(successes.some(msg => /成功写入运行记录|记录已写入/.test(msg)), false);
 });
 
+test('同名账号按 UID 单独计数与去重，保留其他 UID 和无 UID 的历史', async () => {
+    const {ctx, run, writes} = loadScript(group, {
+        groupMode:'使用JSON配置文件', afterOneDragon:'收尾', autoReonline:2
+    });
+    const calls = [];
+    const endTime = new Date().toISOString();
+    const others = ['100000002', undefined].map(uid => ({
+        onlineInfo:{ gameName:'同名', uid, rideIdentifier:'车一' }, endTime, isHost:true, isCrash:false
+    }));
+    writes.set('records/同名.json', JSON.stringify({lastRunTime:endTime,todayRecords:others.slice(0,1)}));
+    ctx.generateReonlineCommand = info => calls.push(info.notHost ? '队员' : '可当房主');
+    ctx.generateOneDragonCommand = name => calls.push(name);
+    run("matchInfo = {myPosition:'2',onlineInfo:{gameName:'同名',uid:'100000001',rideIdentifier:'车一',memberOnly:false}}");
+    await ctx.readOnlineRecord();
+    writes.set('records/同名.json', JSON.stringify({lastRunTime:endTime,todayRecords:others}));
+    await ctx.handleOnlineRecordAndReonline(false);
+    run('matchInfo.onlineInfo.uid = 100000001; matchInfo.onlineInfo.memberOnly = true');
+    await ctx.handleOnlineRecordAndReonline(false);
+    run("matchInfo.onlineInfo.memberOnly = false; matchInfo.myPosition = '1'; matchInfo.onlineInfo.rideIdentifier = '车二'");
+    await ctx.handleOnlineRecordAndReonline(false);
+    assert.deepEqual(calls, ['可当房主', '队员', '收尾']);
+    const saved = JSON.parse(writes.get('records/同名.json')).todayRecords;
+    assert.equal(saved.length,4);
+    assert.deepEqual(saved.slice(0,2), JSON.parse(JSON.stringify(others)));
+    assert.deepEqual(saved.slice(2).map(r=>r.onlineInfo.rideIdentifier), ['车一','车二']);
+});
+
 test('自动莫酱关闭进程的参数说明只列出桌面支持的目标', () => {
     const config = JSON.parse(fs.readFileSync(path.join(__dirname,'../js/AutoMojang/settings.json'),'utf8'));
     const label = config.find(entry => entry.name === 'param1').label;
     assert.match(label,/BGI\/原神/);
     assert.doesNotMatch(label,/mojang/i);
+});
+
+test('同名历史读取失败时不覆盖原件，写入前读回成功则保留其他 UID', async () => {
+    for (const bad of ['', '{', '{}', '恢复']) {
+        const {ctx,run,writes} = loadScript(group, {groupMode:'使用JSON配置文件'});
+        run("matchInfo={myPosition:'2',onlineInfo:{gameName:'同名',uid:'100000001',rideIdentifier:'车一'}}");
+        const file = 'records/同名.json';
+        const original = JSON.stringify({todayRecords:[{
+            onlineInfo:{uid:'100000002'}, isCrash:false, isHost:true, endTime:new Date().toISOString()
+        }]});
+        writes.set(file,original);
+        ctx.file.readText = () => '';
+        await ctx.readOnlineRecord();
+        ctx.file.readText = () => bad === '恢复' ? original : bad;
+        await ctx.handleOnlineRecordAndReonline(true,'playerTimeoutEnterWorld');
+        await ctx.generateCommandFile();
+        assert.equal(JSON.parse(writes.get('command.json')).command,'report-crash');
+        if (bad === '恢复') assert.equal(JSON.parse(writes.get(file)).todayRecords.length,2);
+        else assert.equal(writes.get(file),original);
+    }
+});
+
+test('旧版没有 IsFile 时允许首写但不能覆盖读空的同名文件', async () => {
+    for (const existing of [null,'records\\ABC.json','records/abc.json']) {
+        const {ctx, run, writes} = loadScript(group, {groupMode:'使用JSON配置文件'});
+        run("matchInfo={myPosition:'2',onlineInfo:{gameName:'abc',uid:'100000001',rideIdentifier:'车一'}}");
+        delete ctx.file.IsFile;
+        ctx.file.ReadPathSync = () => existing ? [existing] : [];
+        await ctx.writeOnlineRecord(false);
+        assert.equal(writes.has('records/abc.json'),!existing);
+    }
 });

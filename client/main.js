@@ -574,7 +574,8 @@ function recordPlaceholderEnd(jsFolder, info, abnormal) {
   if (!Array.isArray(record.todayRecords)) throw new Error('运行记录无效');
   const now = new Date();
   const day = time => Math.floor((new Date(time).getTime() + 4 * 3600000) / 86400000);
-  if (record.todayRecords.some(entry => entry?.onlineInfo?.rideIdentifier === info.rideIdentifier)) return;
+  if (record.todayRecords.some(entry => entry?.onlineInfo?.rideIdentifier === info.rideIdentifier &&
+      String(entry.onlineInfo.uid ?? '').trim() === String(info.uid).trim())) return;
   record.todayRecords = record.todayRecords.filter(entry => entry && day(entry.endTime || record.lastRunTime) === day(now));
   record.lastRunTime = now.toISOString();
   record.todayRecords.push({ onlineInfo: info, isHost: false, isCrash: abnormal, endTime: record.lastRunTime });

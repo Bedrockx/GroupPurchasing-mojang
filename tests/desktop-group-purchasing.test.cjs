@@ -1719,6 +1719,14 @@ test('真实临时进程与指令文件：逐车核对后仅结束本次子进�
     assert.deepEqual(records[0].onlineInfo,match.onlineInfo);
     assert.equal(records[0].isHost,false);
     assert.equal(records[0].isCrash,false);
+    // 同名另一 UID 即使具有相同车次标识，也不能挡住当前席位写入。数字和文本 UID 属于同一席位。
+    const another = {...task, uid:'100000009'};
+    fs.writeFileSync(matchFile, JSON.stringify({...match,onlineInfo:{...match.onlineInfo, uid:another.uid}}));
+    assert.equal(invoke('finish-placeholder',another).recordError,false);
+    fs.writeFileSync(matchFile, JSON.stringify({...match,onlineInfo:{...match.onlineInfo, uid:Number(another.uid)}}));
+    assert.equal(invoke('finish-placeholder',another).recordError,false);
+    const both = JSON.parse(fs.readFileSync(recordFile,'utf8')).todayRecords;
+    assert.deepEqual(both.map(entry => String(entry.onlineInfo.uid)), [task.uid,another.uid]);
     const next=randomUUID();
     fs.writeFileSync(matchFile,JSON.stringify({...match,placeholderChannel:next}));
     assert.throws(()=>invoke('finish-placeholder',task),/已变更/);

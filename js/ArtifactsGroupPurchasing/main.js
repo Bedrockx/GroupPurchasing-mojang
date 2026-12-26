@@ -2222,29 +2222,38 @@ async function hasScroll(maxDuration = 10) {
 // 读取运行记录
 async function readOnlineRecord() {
     // 从匹配信息.json中获取gameName作为记录文件名
-    let gameName = "联机记录";
+    let info;
     try {
-        const jsonConfig = readMatchInfo();
-        gameName = jsonConfig.onlineInfo?.gameName || "联机记录";
+        info = readMatchInfo().onlineInfo;
     } catch (error) {
         log.warn(`读取匹配信息.json失败，使用默认记录文件名: ${error.message}`);
     }
-    const recordFilePath = `records/${gameName}.json`;
+    const recordFilePath = `records/${info?.gameName || "联机记录"}.json`;
 
     try {
+        if (file.IsFile && !file.IsFile(recordFilePath)) return true;
         const recordStr = await file.readText(recordFilePath);
+        // 旧版没有 IsFile。只有目录中也查不到该文件时才允许首次创建。
+        if (!recordStr && !file.IsFile && file.ReadPathSync) {
+            const paths = Array.from(file.ReadPathSync("records/"));
+            if (!paths.some(path => String(path).replace(/\\/g, '/').toLowerCase() === recordFilePath.toLowerCase())) return true;
+        }
         const record = JSON.parse(recordStr);
+        if (!Array.isArray(record?.todayRecords)) throw new Error("运行记录格式无效");
 
         onlineRecord = record;
         keepCurrentDayRecords(new Date());
-        log.info(`今日运行记录数: ${onlineRecord.todayRecords.length}`);
+        log.info(`今日运行记录数: ${onlineRecord.todayRecords.filter(item => sameOnlineUid(item, info)).length}`);
+        return true;
     } catch (error) {
-        log.warn(`读取运行记录文件失败: ${error.message}，使用默认信息`);
-        onlineRecord = {
-            lastRunTime: new Date(0).toISOString(),
-            todayRecords: []
-        };
+        log.warn(`读取运行记录文件失败: ${error.message}`);
+        return false;
     }
+}
+
+// 兼容同名共用的历史文件，只关联同一 UID 的记录。旧记录缺少 UID 时不归给有 UID 的账号。
+function sameOnlineUid(entry, info) {
+    return String(entry?.onlineInfo?.uid ?? '').trim() === String(info?.uid ?? '').trim();
 }
 
 // 写入运行记录
@@ -2252,13 +2261,15 @@ async function writeOnlineRecord(isCrash) {
     try {
         // 读取匹配信息.json
         const jsonConfig = readMatchInfo();
-
+        // 同名的其他 UID 可能在本次运行期间更新过记录，收尾时以最新文件为准。
+        const canWrite = await readOnlineRecord();
         const now = new Date();
         keepCurrentDayRecords(now);
         const isHost = Number(jsonConfig.myPosition) === 1;
         const record = { onlineInfo: { ...jsonConfig.onlineInfo }, isCrash, isHost, endTime: now.toISOString() };
         const rideId = settings.groupMode === "使用JSON配置文件" && record.onlineInfo.rideIdentifier;
-        if (!rideId || !onlineRecord.todayRecords.some(item => item.onlineInfo?.rideIdentifier === rideId)) {
+        if (!rideId || !onlineRecord.todayRecords.some(item =>
+            sameOnlineUid(item, record.onlineInfo) && item.onlineInfo?.rideIdentifier === rideId)) {
             onlineRecord.todayRecords.push(record);
         }
         onlineRecord.lastRunTime = record.endTime;
@@ -2266,7 +2277,10 @@ async function writeOnlineRecord(isCrash) {
         // 使用匹配信息中的gameName作为记录文件名
         const gameName = jsonConfig.onlineInfo?.gameName || "联机记录";
         const recordFilePath = `records/${gameName}.json`;
-        await file.writeText(recordFilePath, JSON.stringify(onlineRecord, null, 2), false);
+        if (canWrite === false) throw new Error('原有运行记录无法读取，已保留原文件');
+        if (await file.writeText(recordFilePath, JSON.stringify(onlineRecord, null, 2), false) === false) {
+            throw new Error(`${recordFilePath} 写入失败`);
+        }
 
         log.info(`成功写入运行记录文件: ${recordFilePath}`);
         log.info(`本次运行${isCrash ? '炸车' : '正常结束'}，结束时间: ${record.endTime}`);
@@ -2282,7 +2296,7 @@ async function handleOnlineRecordAndReonline(isCrash, crashType = null) {
     await writeOnlineRecord(isCrash);
     const { onlineInfo } = readMatchInfo();
     keepCurrentDayRecords(new Date());
-    const successful = onlineRecord.todayRecords.filter(record => !record.isCrash);
+    const successful = onlineRecord.todayRecords.filter(record => sameOnlineUid(record, onlineInfo) && !record.isCrash);
     const hasBeenHost = successful.some(record => record.isHost);
     const memberOnly = typeof onlineInfo.memberOnly === 'boolean' ? onlineInfo.memberOnly : onlineInfo.notHost === true;
     const next = { ...onlineInfo, memberOnly, notHost: memberOnly || hasBeenHost };
