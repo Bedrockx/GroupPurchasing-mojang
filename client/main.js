@@ -162,6 +162,49 @@ function executeRemoteCommand(command, cwd) {
   });
 }
 
+// 更新器只向本次启动传入目录名，不传给后续启动的程序。
+const updateSession = process.env.MOJANG_UPDATE_SESSION;
+delete process.env.MOJANG_UPDATE_SESSION;
+
+async function loadClientWindow(win) {
+  const page = path.join(app.getAppPath(), 'index.html');
+  if (process.platform !== 'win32' || !app.isPackaged || !/^\.mojang-[a-f0-9]{12}$/.test(updateSession || '')) {
+    win.loadFile(page).catch(error => console.error(error));
+    return;
+  }
+
+  const onCrash = () => app.exit(1);
+  win.webContents.once('render-process-gone', onCrash);
+  try {
+    // 等窗口完成首次显示和本地初始化，未登录或断网也能更新。
+    const painted = new Promise(resolve => win.once('ready-to-show', resolve));
+    await Promise.all([painted, win.loadFile(page)]);
+    const version = await win.webContents.executeJavaScript('window.mojangStartup');
+    if (version !== app.getVersion() || win.isDestroyed() || win.webContents.isDestroyed() || win.webContents.isCrashed()) {
+      throw new Error('更新后窗口初始化失败');
+    }
+    const dir = path.join(clientFolder, updateSession);
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('更新目录无效');
+    const marker = path.join(dir, 'window-ready');
+    fs.writeFileSync(marker, String(process.pid), { flag: 'wx', encoding: 'ascii' });
+    // 更新器确认窗口能正常运行后才删除标记。此时再登录，避免回滚时重复自动更新。
+    for (let i = 0; fs.existsSync(marker); i++) {
+      if (i >= 600) throw new Error('等待更新确认超时');
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  } catch (error) {
+    console.error(error);
+    app.exit(1);
+    return false;
+  } finally {
+    if (!win.isDestroyed()) win.webContents.removeListener('render-process-gone', onCrash);
+  }
+}
+
+let clientStartup;
+ipcMain.handle('wait-client-startup', () => clientStartup);
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -178,7 +221,7 @@ function createWindow() {
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', event => event.preventDefault());
   loadDesktopPermissions();
-  mainWindow.loadFile(path.join(app.getAppPath(), 'index.html'));
+  clientStartup = loadClientWindow(mainWindow);
 
   mainWindow.on('closed', function () {
     mainWindow = null;

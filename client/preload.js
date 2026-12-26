@@ -9,6 +9,7 @@ window.addEventListener('change', event => {
 
 // 渲染层只能调用客户端实际使用的操作；请求与响应由 invoke 一一对应。
 contextBridge.exposeInMainWorld('electronAPI', {
+  waitForClientStartup: () => ipcRenderer.invoke('wait-client-startup'),
   minimizeWindow: () => ipcRenderer.send('minimize-window'),
   getAppPath: () => ipcRenderer.sendSync('get-app-path'),
   captureDesktop: options => ipcRenderer.invoke('capture-desktop', options),

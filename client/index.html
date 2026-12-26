@@ -2167,8 +2167,21 @@ vBxk3ALLO8xFrkAJBkBdmWAnIPbIrYlDvQyVPZozMjxO4qo0KmXYTakaVzELgzLlGjXIZFcDVkmrHRpt
         // 控制是否禁用重连
         let reconnectDisabled = false;
         
+        // 更新启动时，自动登录和手动登录都等本次安装确认。
+        let pendingStartup = window.electronAPI?.waitForClientStartup?.();
+        let loginRequested = false;
+        pendingStartup?.then(ready => {
+            if (ready === false) return;
+            pendingStartup = null;
+            if (loginRequested) startConnection();
+        });
+
         // 启动连接机制（包含登录）
         function startConnection() {
+            if (pendingStartup) {
+                loginRequested = true;
+                return;
+            }
             // 防止重复连接
             if (isLoggingIn || (socket?.connected && isLoggedIn)) {
                 return;
@@ -2813,7 +2826,7 @@ vBxk3ALLO8xFrkAJBkBdmWAnIPbIrYlDvQyVPZozMjxO4qo0KmXYTakaVzELgzLlGjXIZFcDVkmrHRpt
             }
             
             // 加载配置
-            loadConfig();
+            const configReady = loadConfig();
             
             // 添加配置变化监听器
             document.getElementById('dragon-name').addEventListener('change', saveConfig);
@@ -2841,6 +2854,11 @@ vBxk3ALLO8xFrkAJBkBdmWAnIPbIrYlDvQyVPZozMjxO4qo0KmXYTakaVzELgzLlGjXIZFcDVkmrHRpt
             // 初始化收益记录日期输入框为今天
             const todayStr = getDateInputValue();
             document.getElementById('gain-date-input').value = todayStr;
+
+            window.mojangStartup = configReady.then(() => {
+                if (appPath && typeof window.electronAPI?.readFile === 'function' && typeof io === 'function'
+                    && document.querySelector('.button[onclick="startConnection()"]')) return VERSION;
+            });
         };
         
         // 手动和定时读取都使用同一份文件快照。只有成功消费快照的一方可以派发动作。
