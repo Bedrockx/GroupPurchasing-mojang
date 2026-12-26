@@ -1205,3 +1205,34 @@ test('手机切换电脑再切回不会重复触发待完成调度，其他电�
         assert.equal((await phone.next('mobile-command-result')).data.requestId,next);
     }
 });
+
+test('只退出待机后管理端仍显示普通房，同账号各连接按实际队列显示', async t => {
+  const app = await start(t);
+  const first = await app.login('B');
+  const second = await app.login('B');
+  const admin = await app.login('admin', { isAdminLogin: true });
+  const status = async () => {
+    admin.send({type:'get-online-users'});
+    const users = (await admin.next('online-users')).data;
+    const entries = users.find(u=>u.accountId === 'B').sockets;
+    return [first,second].map(p=>{
+      const s = entries.find(entry=>entry.socketId === p.id);
+      return [s.roomName,s.uid];
+    });
+  };
+  await first.online();
+  await first.online({room:'待机'});
+  await second.online({uid:'188888889',username:'另一台',room:'待机'});
+  assert.deepEqual(await status(), [['待机',first.uid], ['待机','188888889']]);
+  first.send({type:'user-offline',room:'待机',uid:first.uid});
+  await first.next('user-offline-success');
+  const state = app.get('getConnectionBySocketId')(first.id);
+  assert.equal(state.roomName,room);
+  assert.equal(state.uid, first.uid);
+  // 管理端查询也必须能纠正改房名等场景遗留的旧缓存。
+  app.get('setConnectionUserInfo')(first.id,{roomName:'旧房',uid:''});
+  assert.deepEqual(await status(), [[room,first.uid], ['待机','188888889']]);
+  first.send({type:'user-offline',room,uid:first.uid});
+  await first.next('user-offline-success');
+  assert.deepEqual(await status(), [['未加入房间','未上线'], ['待机','188888889']]);
+});

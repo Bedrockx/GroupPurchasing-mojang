@@ -2929,15 +2929,16 @@ function handleUserOffline(data, socket) {
   room.users = room.users.filter(item => item.uid !== uid);
   log(`已下线：${reason}`, LOG_TYPES.ONLINE, { uid, room: roomName, accountId: targetAccountId, socketId: removedUser.socketId });
 
-  // 清除连接的userInfo（如果该用户是该socket唯一上线的用户）
-  if (removedUser && removedUser.socketId) {
-    const socketData = getConnectionBySocketId(removedUser.socketId);
-    if (socketData && socketData.uid === uid) {
-      // 重置userInfo为初始状态（保留连接，但清除上线信息）
+  // 只移除本次下线的席位，同一连接可能还在其他房间排队。
+  if (removedUser?.socketId) {
+    const current = getConnectionBySocketId(removedUser.socketId);
+    if (current && current.uid === uid && current.roomName === targetRoomName) {
+      const queued = findUsersBySocketId(removedUser.socketId);
+      const next = queued.find(user => user.uid === uid) || queued[0];
       setConnectionUserInfo(removedUser.socketId, {
-        username: socketData.username_current || socketData.username,
-        uid: '',
-        roomName: ''
+        username: next?.username || current.username,
+        uid: next?.uid || '',
+        roomName: next?.roomName || ''
       });
     }
   }
@@ -5231,6 +5232,15 @@ function handleGetOnlineUsers(socket) {
     return;
   }
 
+  // 以当前队列为准。移动、改名或发车后，连接缓存里的房间可能已失效。
+  const queuedBySocket = new Map();
+  for (const [roomName, room] of roomUsers) {
+    for (const {socketId, uid} of room.users) {
+      if (!queuedBySocket.has(socketId)) queuedBySocket.set(socketId, []);
+      queuedBySocket.get(socketId).push({roomName, uid});
+    }
+  }
+
   // 构建所有socket连接的用户信息（排除管理端）
   const socketUsers = {};
   for (const connData of getAllConnections()) {
@@ -5256,10 +5266,12 @@ function handleGetOnlineUsers(socket) {
           sockets: []
         };
       }
+      const queued = queuedBySocket.get(socketId) || [];
+      const current = queued.find(item => item.uid === connData.uid && item.roomName === connData.roomName) || queued[0];
       socketUsers[accountId].sockets.push({
         socketId: socketId,
-        roomName: connData.roomName || '未加入房间',
-        uid: connData.uid || '未上线',
+        roomName: current?.roomName || '未加入房间',
+        uid: current?.uid || '未上线',
         connectionId: connData.connectionId || '连接'
       });
     }
