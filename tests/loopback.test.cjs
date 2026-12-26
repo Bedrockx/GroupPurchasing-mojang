@@ -1236,3 +1236,70 @@ test('只退出待机后管理端仍显示普通房，同账号各连接按实�
   await first.next('user-offline-success');
   assert.deepEqual(await status(), [['未加入房间','未上线'], ['待机','188888889']]);
 });
+
+for (const mode of ['改人数','改模式并改名','单独改名']) {
+  test('房间编辑后按实际房名重新触发撮合：'+mode, async t => {
+    const app = await start(t);
+    const a = await app.login('A'), b = await app.login('B');
+    const admin = await app.login('admin', {isAdminLogin:true});
+    const update = async (newRoomName,roomMode,roomCount) => {
+      admin.send({type:'edit-room-properties',roomName:room,newRoomName,roomMode,roomCount});
+      await admin.next('room-edited');
+    };
+    if (mode === '改模式并改名') await update(room,'none',2);
+    if (mode === '单独改名') await update(room,'random',2);
+    assert.equal((await a.online()).type,'user-online-success');
+    assert.equal((await b.online()).type,'user-online-success');
+    if (mode !== '单独改名') {
+      await new Promise(resolve=>setTimeout(resolve,1200));
+      assert.equal(app.get('roomRideCheckTimers').has(room),false);
+      assert.equal(app.get('RideManager').activeRides.size,0);
+    }
+    const name = mode === '改人数' ? room : '新房';
+    if (mode === '单独改名') {
+      admin.send({type:'edit-room-name',roomName:room,newRoomName:name});
+      await admin.next('room-edited');
+    } else await update(name,'random',2);
+    const [left,right] = await Promise.all([a,b].map(player=>player.next('ride-message-1')));
+    assert.equal(left.rideInfo.room,name);
+    assert.equal(left.rideId,right.rideId);
+    assert.equal(app.get('RideManager').activeRides.size,1);
+    assert.equal(app.get('roomRideCheckTimers').has(room),false);
+  });
+}
+
+for (const [file,renameOnly] of [['rooms.json',false],['user_accounts.json',false],['user_accounts.json',true]]) {
+  test('房间编辑失败不按新条件发车，保留旧房权限及队列：'+file+(renameOnly?'单独改名':''), async t => {
+    const app = await start(t);
+    const a = await app.login('A'), b = await app.login('B');
+    const admin = await app.login('admin', {isAdminLogin:true});
+    await a.online();
+    await b.online();
+    const readRoom = () => JSON.parse(fs.readFileSync(path.join(app.dir,'data','rooms.json'),'utf8')).find(v=>v.name===room);
+    const original = readRoom();
+    const queue = app.get('roomUsers').get(room);
+    const disk = app.get('fs');
+    const rename = disk.renameSync;
+    let failed = false;
+    disk.renameSync = (from,to) => {
+      if (!failed && path.basename(to) === file) {
+        failed = true;
+        throw new Error('模拟房间编辑落盘失败');
+      }
+      return rename(from,to);
+    };
+    const newName = file==='rooms.json' ? room : '新房';
+    admin.send({type:renameOnly?'edit-room-name':'edit-room-properties',roomName:room,newRoomName:newName,roomMode:'random',roomCount:2});
+    assert.equal((await admin.next(['room-edited','error'])).type,'error');
+    disk.renameSync = rename;
+    assert.ok(failed);
+    assert.deepEqual(readRoom(),original);
+    assert.equal(app.get('roomUsers').get(room),queue);
+    assert.equal(app.get('rooms').find(v=>v.name===room).count,4);
+    assert.ok(app.get('userAccounts').B.rooms.includes(room));
+    assert.equal((await a.online()).type,'user-online-success');
+    await new Promise(resolve=>setTimeout(resolve,1200));
+    assert.equal(app.get('RideManager').activeRides.size,0);
+    assert.deepEqual(Array.from(queue.users,u=>u.uid),[a.uid,b.uid]);
+  });
+}

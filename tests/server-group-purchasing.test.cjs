@@ -18,7 +18,7 @@ function temporaryData(t) {
 }
 
 // 每次创建独立的服务端运行环境。账本使用临时目录，监听、网络和定时任务由测试接管。
-async function boot(dir, { now = Date.parse('2024-03-01T04:30:00+08:00'), execFile, onTimeout } = {}) {
+async function boot(dir, { now = Date.parse('2024-03-01T04:30:00+08:00'), execFile, onTimeout, manualTimers = false } = {}) {
   const clock = { now };
   class ClockDate extends Date {
     constructor(...args) { super(...(args.length ? args : [clock.now])); }
@@ -53,7 +53,7 @@ async function boot(dir, { now = Date.parse('2024-03-01T04:30:00+08:00'), execFi
     process: { pid: process.pid, on: noop, exit: code => failed(new Error('初始化退出 ' + code)) },
     setTimeout(callback, delay) {
       onTimeout?.(callback, delay);
-      if (delay === 2000) queueMicrotask(callback); // 图片传输后的发车延时
+      if (!manualTimers && delay === 2000) queueMicrotask(callback); // 图片传输后的发车延时
       return { unref: noop };
     },
     setInterval: () => ({ unref: noop }), clearTimeout: noop, clearInterval: noop
@@ -1742,3 +1742,60 @@ test('房主停止通知时只补发本车已确认的离场进度，拒绝伪�
     assert.equal(app.points(),app.charged);
   }
 });
+
+for (const mode of ['写入恢复','持续失败','重试前下线','重试前冻结']) {
+  test('首次创建车次记录失败保留排队，按上限退避重试：'+mode, async t=>{
+    const dir = temporaryData(t), timers = [];
+    const app = await boot(dir, { manualTimers:true, onTimeout(callback,delay) {
+      if ([1000,2000,4000,8000].includes(delay)) timers.push({callback,delay});
+    }});
+    const room = {name:'测试房间',mode:'random',count:4,users:[...seats]};
+    app.get('rooms').push(room);
+    app.get('roomUsers').set(room.name,room);
+    const rename = app.disk.renameSync;
+    let attempts = 0;
+    app.disk.renameSync = (from,to)=>{
+      if (path.dirname(to)===path.join(dir,'rideRecords') && (++attempts === 1 || mode==='持续失败')) {
+        throw new Error('测试首次记录写入失败');
+      }
+      return rename(from,to);
+    };
+    const manager = app.get('RideManager');
+    const pending = app.get('roomRideCheckTimers');
+    const fire = async delay=>{
+      const entry = timers.shift();
+      assert.equal(entry?.delay,delay);
+      entry.callback();
+      await new Promise(setImmediate);
+    };
+    timers.length=0;
+    app.get('scheduleRideCheck')(room.name);
+    await fire(1000);
+    assert.equal(manager.activeRides.size,0);
+    assert.deepEqual(room.users,seats);
+    assert.equal(manager.roomLocks.size,0);
+    assert.equal(app.messages.some(m=>m.data.type==='ride-message-1'), false);
+    if (mode==='重试前下线') room.users.pop();
+    if (mode==='重试前冻结') app.get('groupPurchasingFrozen = true');
+    // 夹具会自动执行 2000 ms 的发车延时，重试仍需由本测试单独推进。
+    await fire(2000);
+    if (mode==='持续失败') {
+      await fire(4000);
+      await fire(8000);
+      assert.equal(attempts,4);
+      assert.equal(pending.has(room.name),false);
+      assert.deepEqual(room.users,seats);
+      assert.equal(manager.activeRides.size,0);
+      app.disk.renameSync = rename;
+      await app.send('B',{type:'user-online',username:'B',uid:'B',room:room.name,notHost:true});
+      assert.equal(pending.has(room.name),true);
+      await fire(1000);
+    }
+    const success = ['写入恢复','持续失败'].includes(mode);
+    assert.equal(manager.activeRides.size,success?1:0);
+    assert.equal(app.messages.filter(m=>m.data.type==='ride-message-1').length,success?4:0);
+    assert.equal(app.get('rideRecords').length, success?1:0);
+    if (success) assert.match(app.get('rideRecords')[0].rideId,/-1$/);
+    for (const account of ['A','B','D']) assert.equal(app.get('userAccounts')[account].points,20);
+  });
+}

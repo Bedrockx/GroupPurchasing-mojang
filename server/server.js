@@ -748,6 +748,11 @@ const RideManager = {
       ride.removedUsersCache = ride.removedUsersCache.filter(entry => entry.originalRoom !== roomName);
       if (ride.roomName === roomName && !ride.record.charged) this.handleRideCancel(rideId, reason);
     }
+    // 取消准备中的车也会安排检查，最后再清理旧房名。
+    if (roomRideCheckTimers.has(roomName)) {
+      timerManager.clearTimeout(roomRideCheckTimers.get(roomName));
+      roomRideCheckTimers.delete(roomName);
+    }
   },
 
   scheduleAfterRide(ride) {
@@ -3130,6 +3135,8 @@ function handleUserOnline(data, socket) {
         (existing.memberOnly ?? existing.notHost) === memberOnly) {
       log('重复上线，保留原排队位置', LOG_TYPES.ONLINE, { uid, room: roomName, accountId: effectiveOperatorAccountId, socketId: socket.id });
       socket.emit('message', { type: 'user-online-success', data: { room: roomName, uid, username } });
+      // 存储故障耗尽重试后，重复上线可以重新唤醒检查，但不推迟已有检查。
+      if (!roomRideCheckTimers.has(roomName)) scheduleRideCheck(roomName);
       return { success: true, executed: true, message: '该连接已在此房间排队' };
     }
     log(`上线冲突：用户 ${uid} 已在房间 ${roomName} 中`, LOG_TYPES.ONLINE, { uid: uid, room: roomName, reason: '用户已在房间中' });
@@ -4345,6 +4352,48 @@ async function handleMoveUser(data, socket) {
   scheduleRideCheck(toRoom);
 }
 
+// 两种编辑入口都在保存成功后发布配置，避免重试撮合时采用尚未写入的发车条件。
+function commitRoomEdit(index, next) {
+  const previousName = rooms[index].name;
+  const edited = rooms.slice();
+  edited[index] = next;
+  const renamed = previousName !== next.name;
+  const grants = new Map();
+  if (renamed) {
+    for (const [id, account] of Object.entries(userAccounts)) {
+      if (account.rooms.includes(previousName)) {
+        grants.set(id, account.rooms.map(name => name === previousName ? next.name : name));
+      }
+    }
+  }
+
+  saveDataSync(ROOMS_FILE, edited);
+  if (renamed) {
+    try {
+      const accounts = { ...userAccounts };
+      for (const [id, permissions] of grants) accounts[id] = { ...accounts[id], rooms: permissions };
+      saveDataSync(USER_ACCOUNTS_FILE, accounts);
+    } catch (error) {
+      saveDataSync(ROOMS_FILE, rooms);
+      throw error;
+    }
+  }
+
+  rooms[index] = next;
+  if (renamed) {
+    // 只更新房权，保留已有账号对象及其关联的统计。
+    for (const [id, permissions] of grants) userAccounts[id].rooms = permissions;
+    RideManager.invalidateRoom(previousName, '房间已改名');
+    if (roomUsers.has(previousName)) {
+      const queue = roomUsers.get(previousName);
+      roomUsers.delete(previousName);
+      roomUsers.set(next.name, queue);
+    }
+  }
+  resetDataChangeTimer();
+  if (roomUsers.get(next.name)?.users.length) scheduleRideCheck(next.name);
+}
+
 /**
  * 处理编辑房间名称
  * @param {Object} data - 编辑房间名称数据
@@ -4402,30 +4451,8 @@ async function handleEditRoomName(data, socket) {
     return;
   }
   
-  // 从rooms数组中更新名称
-  rooms[roomIndex].name = newRoomName;
-  await saveData(ROOMS_FILE, rooms);
-  resetDataChangeTimer();
-  
-  RideManager.invalidateRoom(roomName, '房间已改名');
-  // 从roomUsers中更新房间名称
-  if (roomUsers.has(roomName)) {
-    const roomData = roomUsers.get(roomName);
-    roomUsers.delete(roomName);
-    roomUsers.set(newRoomName, roomData);
-  }
-  
-  // 更新所有用户的房间权限中的房间名称
-  for (const accountId in userAccounts) {
-    const account = userAccounts[accountId];
-    const roomIndex = account.rooms.indexOf(roomName);
-    if (roomIndex > -1) {
-      account.rooms[roomIndex] = newRoomName;
-    }
-  }
-  await saveData(USER_ACCOUNTS_FILE, userAccounts);
-  resetDataChangeTimer();
-  
+  commitRoomEdit(roomIndex, { ...rooms[roomIndex], name: newRoomName });
+
   socket.emit('message', {
     type: 'room-edited',
     message: '房间名称修改成功'
@@ -4498,34 +4525,8 @@ async function handleEditRoomProperties(data, socket) {
     return;
   }
 
-  // 更新房间属性
-  rooms[roomIndex].name = newRoomName;
-  rooms[roomIndex].mode = roomMode;
-  rooms[roomIndex].count = normalizedRoomCount;
-  await saveData(ROOMS_FILE, rooms);
-  resetDataChangeTimer();
-  
-  // 如果房间名称改变，更新roomUsers中的房间名称
-  if (newRoomName !== roomName) {
-    RideManager.invalidateRoom(roomName, '房间已改名');
-    if (roomUsers.has(roomName)) {
-      const roomData = roomUsers.get(roomName);
-      roomUsers.delete(roomName);
-      roomUsers.set(newRoomName, roomData);
-    }
-    
-    // 更新所有用户的房间权限中的房间名称
-    for (const accountId in userAccounts) {
-      const account = userAccounts[accountId];
-      const roomIndex = account.rooms.indexOf(roomName);
-      if (roomIndex > -1) {
-        account.rooms[roomIndex] = newRoomName;
-      }
-    }
-    await saveData(USER_ACCOUNTS_FILE, userAccounts);
-    resetDataChangeTimer();
-  }
-  
+  commitRoomEdit(roomIndex, { ...rooms[roomIndex], name: newRoomName, mode: roomMode, count: normalizedRoomCount });
+
   socket.emit('message', {
     type: 'room-edited',
     message: '房间属性修改成功'
@@ -4550,7 +4551,7 @@ async function handleEditRoomProperties(data, socket) {
  * 调度发车检查（带防抖机制）
  * @param {string} roomName - 房间名称
  */
-function scheduleRideCheck(roomName) {
+function scheduleRideCheck(roomName, retry = 0) {
   if (groupPurchasingFrozen || restartPending) return;
   if (roomRideCheckTimers.has(roomName)) {
     const existingTimer = roomRideCheckTimers.get(roomName);
@@ -4558,14 +4559,15 @@ function scheduleRideCheck(roomName) {
     log(`房间 ${roomName} 的发车检查计时器已重置`, LOG_TYPES.DEBUG);
   }
 
+  const delay = 1000 * (2 ** retry);
   const timerId = timerManager.setTimeout(async () => {
     if (roomRideCheckTimers.get(roomName) !== timerId) return;
     roomRideCheckTimers.delete(roomName);
-    await checkAndHandleRideInternal(roomName);
-  }, 1000);
+    await checkAndHandleRideInternal(roomName, retry);
+  }, delay);
 
   roomRideCheckTimers.set(roomName, timerId);
-  log(`房间 ${roomName} 的发车检查已安排，1秒后执行`, LOG_TYPES.DEBUG);
+  log(`房间 ${roomName} 的发车检查已安排，${delay / 1000}秒后执行`, LOG_TYPES.DEBUG);
 }
 
 function scheduleQueuedRideChecks() {
@@ -4578,7 +4580,7 @@ function scheduleQueuedRideChecks() {
  * 实际执行发车检查（带锁机制）
  * @param {string} roomName - 房间名称
  */
-async function checkAndHandleRideInternal(roomName) {
+async function checkAndHandleRideInternal(roomName, retry = 0) {
   // 已排定的检查可能在冻结发车或受理重启后才执行。
   if (groupPurchasingFrozen || restartPending) return;
   if (RideManager.roomLocks.get(roomName)) return;
@@ -4715,30 +4717,39 @@ async function checkAndHandleRideInternal(roomName) {
       room: roomName
     };
 
-    // 生成发车标识：日期-房间-第几次发车
-    const createdAt = Date.now();
-    const dateStr = getRideDateString(createdAt);
-    const byRoom = getRoomRideNumbers(dateStr);
-    const rideNumber = (byRoom.get(roomName) || 0) + 1;
-    byRoom.set(roomName, rideNumber);
-    const rideId = `${dateStr}-${roomName}-${rideNumber}`;
+    let rideRecord;
+    try {
+      // 生成发车标识：日期-房间-第几次发车
+      const createdAt = Date.now();
+      const dateStr = getRideDateString(createdAt);
+      const byRoom = getRoomRideNumbers(dateStr);
+      const rideNumber = (byRoom.get(roomName) || 0) + 1;
+      const rideId = `${dateStr}-${roomName}-${rideNumber}`;
 
-    // 保存发车记录（用于炸车处理）
-    const rideRecord = {
-      rideId: rideId,
-      roomName: roomName,
-      riders: allRiders.map(rider => ({
-        username: rider.username,
-        uid: rider.uid,
-        accountId: rider.accountId
-      })),
-      rideInfo: rideInfo,
-      createdAt,
-      status: 'waiting_for_ready',
-      charged: false,
-      crashReports: []
-    };
-    saveRideRecord(rideRecord);
+      // 保存发车记录（用于炸车处理）
+      rideRecord = {
+        rideId: rideId,
+        roomName: roomName,
+        riders: allRiders.map(rider => ({
+          username: rider.username,
+          uid: rider.uid,
+          accountId: rider.accountId
+        })),
+        rideInfo: rideInfo,
+        createdAt,
+        status: 'waiting_for_ready',
+        charged: false,
+        crashReports: []
+      };
+      saveRideRecord(rideRecord);
+      byRoom.set(roomName, rideNumber);
+    } catch (error) {
+      // 记录尚未保存，不动队列、不通知发车。重试时重新检查当前房间和每个席位。
+      handleError(error, `房间 ${roomName} 创建发车记录失败，${retry < 3 ? '等待重试' : '重试已达上限'}`);
+      if (retry < 3) scheduleRideCheck(roomName, retry + 1);
+      return;
+    }
+    const { rideId } = rideRecord;
     const rideData = RideManager.createRideState(roomName, host, teamMembers);
     rideData.record = rideRecord;
     RideManager.activeRides.set(rideId, rideData);
