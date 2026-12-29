@@ -66,6 +66,105 @@ function desktop(storage = new Map(), owner = '甲') {
         reconnect: () => run('isLoggedIn = true; socket.connected = true; processRetryQueue()') };
 }
 
+function frozenDesktop() {
+    const d = desktop();
+    d.api.confirmSelfUnfreeze = async () => '已确认';
+    d.api.endUnfreezeLogs = () => {};
+    d.run(`
+        isLoggedIn = socket.connected = true;
+        socket.timeout = () => socket;
+        socket.emitWithAck = async (name, data) => {
+            sent.push(data);
+            return {ok:true, id:'申请一', upload:true};
+        };
+        const offer = { id:'冻结一', available:true, rides:[{createdAt:1}, {createdAt:2}] };
+        const notice = document.getElementById('unfreeze-notice');
+        const applyButton = document.getElementById('self-unfreeze-btn');
+        updateAccountInfo({account:owner, frozen:true, selfUnfreeze:offer});
+    `);
+    return d;
+}
+
+test('桌面自助解冻只接受手动确认，取消不申请，切号或人工冻结使原确认失效', async () => {
+    const d = frozenDesktop();
+    let prompts = 0;
+    d.api.confirmSelfUnfreeze = async () => { prompts++; return null; };
+    await d.run('requestSelfUnfreeze({isTrusted:false})');
+    assert.equal(prompts, 0);
+    assert.equal(d.run('applyButton.hidden'), false);
+    await d.run('requestSelfUnfreeze({isTrusted:true})');
+    assert.equal(prompts, 1);
+    assert.equal(d.run('applyButton.disabled'), false);
+    for (const change of ["updateAccountInfo({account:owner,frozen:true})", "bindCommandAccount('乙')"]) {
+        const confirm = deferred();
+        d.api.confirmSelfUnfreeze = () => confirm.promise;
+        d.run('updateAccountInfo({account:owner, frozen:true, selfUnfreeze:offer})');
+        const pending = d.run('requestSelfUnfreeze({isTrusted:true})');
+        assert.ok(d.run('applyButton.disabled'));
+        d.run(change);
+        confirm.resolve('原申请');
+        await pending;
+        assert.ok(d.run('applyButton.hidden'));
+        assert.equal(d.sent.length, 0);
+    }
+});
+
+test('桌面自助解冻本周额度已用仅提示北京时间，跨周刷新与断线清理', async () => {
+    const d = frozenDesktop();
+    d.run(`
+        const resetAt = Date.parse('2026-12-28T04:00:00+08:00');
+        let automatic;
+        setTimeout = (fn, delay) => (automatic = {fn, delay});
+        refreshAccountInfo = () => sent.push('刷新');
+        updateAccountInfo({account:owner,frozen:true,selfUnfreeze:{...offer, available:false, resetAt, now:resetAt-10000}});
+    `);
+    assert.equal(d.run('applyButton.hidden'), true);
+    assert.match(d.run('notice.textContent'), /2026-12-28 04:00（北京时间）/);
+    assert.equal(d.run('automatic.delay'), 10250);
+    await d.run('requestSelfUnfreeze({isTrusted:true})');
+    d.run('automatic.fn(); resetSelfUnfreeze(); isLoggedIn=false; automatic.fn()');
+    assert.deepEqual(d.sent, ['刷新']);
+    assert.equal(d.run('notice.textContent'), '');
+});
+
+test('桌面自助解冻后日志读取失败不撤销放行，期间再次冻结保留新状态', async () => {
+    for (const refrozen of [false, true]) {
+        const d = frozenDesktop();
+        d.api.listUnfreezeLogs = async () => {
+            d.run('updateAccountInfo({account:owner, frozen:false})');
+            if (refrozen) d.run('updateAccountInfo({account:owner, frozen:true})');
+            throw new Error('本地日志不可读');
+        };
+        await d.run('requestSelfUnfreeze({isTrusted:true})');
+        assert.deepEqual(d.sent.map(m => m.action), ['apply', 'finish']);
+        assert.equal(d.sent[1].failed, true);
+        assert.equal(d.run("document.getElementById('account-status').textContent"), refrozen ? '已冻结' : '正常');
+        assert.match(d.run('notice.textContent'), refrozen ? /联系管理员/ : /已解冻.*仍可正常上线/);
+        assert.ok(d.run('applyButton.hidden'));
+    }
+});
+
+test('桌面自助解冻时首个文件消失，后续文件继续上传', async () => {
+    const d = frozenDesktop();
+    d.api.listUnfreezeLogs = async () => ({
+        files: [{ name: '莫酱', size: 9 }, { name: 'BGI', size: 1 }], incomplete: false
+    });
+    d.api.readUnfreezeChunk = async (_token, index) => {
+        if (!index) throw Error('文件已清理');
+        return { chunk: Buffer.from([1]), gzip: false, bytesRead: 1 };
+    };
+    d.run(`
+        socket.emitWithAck = async (name, data) => {
+            sent.push(data);
+            return {ok:true, id:'申请一', upload:true, offset:1, status:'partial'};
+        }
+    `);
+    await d.run('requestSelfUnfreeze({isTrusted:true})');
+    assert.deepEqual(d.sent.map(m => m.action), ['apply', 'skip', 'upload', 'finish']);
+    assert.equal(d.sent[2].name, 'BGI');
+    assert.match(d.run('notice.textContent'), /已解冻.*部分日志未保存/);
+});
+
 test('暂时断线后同账号同车恢复，文件内报告等待回执，上线只执行一次', async () => {
     const d = desktop();
     d.snapshot('one');

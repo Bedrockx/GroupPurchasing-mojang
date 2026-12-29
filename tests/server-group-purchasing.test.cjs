@@ -153,6 +153,124 @@ test('按北京四点划分日榜、最近七天和最近四十二天，保留�
   }
 });
 
+async function freezeForTest(app) {
+  const rides = [];
+  for (let i = 0; i < 2; i++) {
+    const id = await app.openRide();
+    await prepare(app, id, []);
+    app.report('B', id);
+    app.get('processCrashReports')(id);
+    rides.push(id);
+  }
+  const account = app.get('userAccounts').B;
+  assert.equal(account.isFrozen, true);
+  assert.deepEqual(Array.from(account.autoFreeze.rides, ride => ride.rideId), rides);
+  return account.autoFreeze.id;
+}
+
+test('桌面自助解冻以账号为单位，周一北京四点整恢复，重启和换桌面均不补次数', async t => {
+  const dir = temporaryData(t);
+  const reset = Date.parse('2026-12-28T04:00:00+08:00');
+  const app = await boot(dir, { now: reset - 1 });
+  const freezeId = await freezeForTest(app);
+  const account = app.get('userAccounts').B;
+  const balance = account.points;
+  const state = app.get('selfUnfreezeInfo')(account);
+  assert.equal(state.resetAt, reset);
+  assert.ok(state.available);
+  await app.send('B', { type: 'get-current-user-info' });
+  assert.equal(app.messages.at(-1).data.data.selfUnfreeze.id, freezeId);
+  const request = { action: 'apply', freezeId };
+  const apply = app.get('handleSelfUnfreeze');
+  const results = await Promise.all([apply(app.connect('B'), request), apply(app.connect('C'), request)]);
+  assert.equal(results.filter(r => r.ok).length, 1);
+  assert.equal(account.isFrozen, false);
+  assert.equal(account.points, balance);
+  assert.equal(account.autoFreeze, null);
+  assert.equal(app.get('crashFreezeState').get(account).count, 0);
+  assert.equal(app.get('collectUserOnlineItems')('B').length, 0);
+
+  const secondId = await freezeForTest(app);
+  const next = await boot(dir, { now: reset - 1 });
+  const again = next.get('handleSelfUnfreeze');
+  const c = next.connect('C');
+  const row = next.get('userAccounts').B;
+  assert.equal(row.autoFreeze.id, secondId);
+  assert.equal(row.lastSelfUnfreeze.at, reset - 1);
+  assert.equal(next.get('selfUnfreezeInfo')(row).available, false);
+  assert.match((await again(c, { action: 'apply', freezeId: secondId })).error, /本周/);
+  next.clock.now = reset;
+  assert.equal(next.get('selfUnfreezeInfo')(row).available, true);
+  assert.ok((await again(c, request)).error, '上一次申请不能用于新冻结');
+  assert.ok((await again(c, { action: 'apply', freezeId: secondId })).ok);
+  assert.equal(row.lastSelfUnfreeze.at, reset);
+  assert.equal(row.isFrozen, false);
+});
+
+test('手动冻结、旧冻结、手机和其他账号不能申请，管理员解冻保留每周额度边界', async t => {
+  const app = await boot(temporaryData(t));
+  const b = app.connect('B'), mobile = app.connect('C'), admin = app.connect('control');
+  app.get('getConnectionBySocketId')('C').connection.isMobile = true;
+  app.get('adminConnections').set('admin', {
+    adminInfo: { username: '管理员' }, connections: [{ socketId: 'control' }]
+  });
+  const account = app.get('userAccounts').B;
+  const apply = app.get('handleSelfUnfreeze');
+  account.isFrozen = true;
+  assert.ok((await apply(b, { action: 'apply' })).error);
+  const manual = isFrozen => app.send('control', { type: 'toggle-freeze-user', accountId: 'B', isFrozen });
+  await manual(false);
+  const freezeId = await freezeForTest(app);
+  const request = { action: 'apply', freezeId };
+  for (const socket of [mobile, admin, app.connect('A'), app.connect('unknown')]) {
+    assert.ok((await apply(socket, request)).error);
+  }
+  assert.ok((await apply(b, { ...request, accountId: 'A' })).error);
+  assert.equal(account.lastSelfUnfreeze, undefined);
+  assert.ok(account.isFrozen);
+  await manual(false);
+  await manual(true);
+  assert.equal(account.autoFreeze, null);
+  assert.ok((await apply(b, request)).error);
+  assert.ok(account.isFrozen);
+  await manual(false);
+  const fresh = await freezeForTest(app);
+  assert.ok((await apply(b, { action: 'apply', freezeId: fresh })).ok);
+  await freezeForTest(app);
+  await app.send('control', { type: 'unfreeze-all-users' });
+  assert.equal(account.autoFreeze, null);
+  await freezeForTest(app);
+  assert.equal(app.get('selfUnfreezeInfo')(account).available, false);
+});
+
+test('账号落盘失败保持冻结与额度，单独的日志写入失败仍立即解冻', async t => {
+  const dir = temporaryData(t);
+  const app = await boot(dir);
+  const b = app.connect('B'), account = app.get('userAccounts').B;
+  const apply = app.get('handleSelfUnfreeze');
+  const request = { action: 'apply', freezeId: await freezeForTest(app) };
+  const rename = app.disk.renameSync;
+  app.disk.renameSync = () => { throw Error('测试账户保存失败'); };
+  await assert.rejects(apply(b, request), /测试账户保存失败/);
+  assert.equal(account.isFrozen, true);
+  assert.equal(account.lastSelfUnfreeze, undefined);
+  app.disk.renameSync = rename;
+  const mkdir = app.disk.mkdirSync;
+  app.disk.mkdirSync = () => { throw Error('测试日志目录不可用'); };
+  const result = await apply(b, request);
+  app.disk.mkdirSync = mkdir;
+  assert.ok(result.ok);
+  assert.equal(result.upload, false);
+  assert.equal(account.isFrozen, false);
+  const next = await boot(dir);
+  assert.equal(next.get('userAccounts').B.isFrozen, false);
+  assert.equal(next.get('listUnfreezeRecords')().records[0].status, 'failed');
+  next.disk.readdirSync = () => { throw Error('测试日志目录不可读'); };
+  const history = next.get('listUnfreezeRecords')();
+  assert.equal(history.records[0].id, account.lastSelfUnfreeze.id);
+  assert.equal(history.records[0].status, 'failed');
+});
+
 test('同一运行中从历史文件读回的车仍计冻结，重启前的车只结算积分', async t => {
   const dir = temporaryData(t);
   const app = await boot(dir);

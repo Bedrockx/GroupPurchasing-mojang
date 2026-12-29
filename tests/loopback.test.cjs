@@ -125,7 +125,8 @@ async function start(t, previous) {
       client.disconnect();
       await closed;
     }
-    return { send, next, online, close, info, uid, id: client.id, inbox };
+    const unfreeze = data => client.timeout(6000).emitWithAck('self-unfreeze', data);
+    return { send, next, online, close, info, uid, id: client.id, inbox, client, unfreeze };
   }
   async function restart() {
     await stop();
@@ -159,6 +160,202 @@ test('旧版客户端可登录，管理端设置的发布版本与桌面、团�
   assert.deepEqual({ ...(await old.next('version-check-result')).data }, { ...expected, serverVersion });
   const result = await fetch(app.url + '/api/version', { signal: AbortSignal.timeout(4500) });
   assert.deepEqual(await result.json(), expected);
+});
+
+// 在临时目录放两种按不同日期分卷的日志，实际执行桌面 IPC、渲染页、Socket.IO 和管理页下载。
+test('自助解冻实连：先解冻，原文跨日分卷上传，重启后管理员下载与原件逐字节一致',
+  t => verifyUnfreezeLogs(t, false));
+test('自助解冻实连：BGI 每份最多 5 MiB，超限不传，途中超限清除分片，莫酱大日志仍传',
+  t => verifyUnfreezeLogs(t, true));
+
+async function verifyUnfreezeLogs(t, checkLimit) {
+  const app = await start(t);
+  const desktopClient = await app.login('B');
+  const phone = await app.login('B', { isMobile: true });
+  const other = await app.login('B');
+  const dates = ['2026-12-19T15:59:00Z', '2026-12-19T16:02:00Z'].map(value => Date.parse(value));
+  const freeze = { id: randomUUID(), frozenAt: Date.now(),
+    rides: dates.map((createdAt, i) => ({ rideId: '本地测试-' + i, createdAt })) };
+  const account = app.get('userAccounts').B;
+  Object.assign(account, { isFrozen: true, autoFreeze: freeze });
+  const request = { action: 'apply', freezeId: freeze.id };
+  assert.ok((await phone.unfreeze(request)).error);
+  assert.equal((await desktopClient.online()).type, 'error');
+  desktopClient.send({ type: 'get-current-user-info' });
+  const info = (await desktopClient.next('user-info')).data;
+  assert.equal(info.selfUnfreeze.id, freeze.id);
+
+  const clientRoot = path.join(app.dir, 'desktop-log'), bgiFolder = path.join(app.dir,'测试BGI');
+  fs.mkdirSync(clientRoot);
+  fs.mkdirSync(path.join(bgiFolder, 'log'), { recursive: true });
+  const limit = 5 * 1024 * 1024;
+  const large = 'better-genshin-impact20261220_002.log';
+  const growing = 'better-genshin-impact20261220_003.log';
+  const received = [];
+  const originals = new Map([
+    ['log-2026-12-19.txt', Buffer.from('原文（含中文）\r\n'.repeat(220000))],
+    ['better-genshin-impact20261219.log', Buffer.from('本机第一天\r\n')],
+    ['better-genshin-impact20261220.log', Buffer.from([0xef, 0xbb, 0xbf, 0xc4, 0xe3, 0xba, 0xc3, 13, 10])],
+    ['better-genshin-impact20261220_001.log', require('node:crypto').randomBytes(100000)]
+  ]);
+  if (checkLimit) {
+    // 大量相同字节压缩后很小，按原文件大小判定。已有分卷和边界文件的总大小也超过 5 MiB。
+    originals.set('log-2026-12-19.txt', Buffer.alloc(limit + 1, 65));
+    originals.set('better-genshin-impact20261219.log', Buffer.alloc(limit, 66));
+    fs.writeFileSync(path.join(bgiFolder, 'log', large), Buffer.alloc(limit + 1, 67));
+    const changing = path.join(bgiFolder, 'log', growing);
+    fs.writeFileSync(changing, Buffer.alloc(limit, 68));
+    app.get('io').sockets.sockets.get(desktopClient.id).on('self-unfreeze', data => {
+      if (data.action !== 'upload') return;
+      received.push(data.name);
+      if (data.name === growing && !data.offset) fs.appendFileSync(changing, 'X');
+    });
+  }
+  for (const [name, contents] of originals) {
+    fs.writeFileSync(path.join(name.endsWith('txt') ? clientRoot : path.join(bgiFolder, 'log'), name), contents);
+  }
+  fs.writeFileSync(path.join(clientRoot, 'log-2026-12-20.txt'), '无关日期');
+  fs.writeFileSync(path.join(bgiFolder, 'log', 'config.json'), '无关文件');
+  const main = fs.readFileSync(path.resolve(__dirname, '../client/main.js'), 'utf8');
+  const ipc = new Map(), sender = {};
+  const native = vm.createContext({
+    ipcMain: { handle: (id, fn) => ipc.set(id, fn), on: (id, fn) => ipc.set(id, fn) },
+    mainWindow: { webContents: sender }, dialog: { showMessageBox: async () => ({ response: 0 }) },
+    path, fs, require, Buffer, crypto: require('node:crypto'), desktopConfig: { bgiFolder },
+    getClientLogDirectory: () => clientRoot,
+    Date: class extends Date {
+      getFullYear() { return new Date(+this + 28800000).getUTCFullYear(); }
+      getMonth() { return new Date(+this + 28800000).getUTCMonth(); }
+      getDate() { return new Date(+this + 28800000).getUTCDate(); }
+    }
+  });
+  vm.runInContext(main.slice(main.indexOf('let unfreezeConsent;'), main.indexOf("ipcMain.handle('list-remote-executables'")), native);
+  const window = { addEventListener: noop };
+  const invoke = (id, data) => ipc.get(id)({ sender }, data);
+  const bridge = { ipcRenderer: { invoke, send: invoke }, contextBridge: {
+    exposeInMainWorld(name, api) { window[name] = api; }
+  } };
+  vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../client/preload.js'), 'utf8'),
+    { window, require: name => { assert.equal(name, 'electron'); return bridge; } });
+  const list = ipc.get('list-unfreeze-logs');
+  let uploadedId;
+  ipc.set('list-unfreeze-logs', async (...args) => {
+    assert.equal(account.isFrozen, false, '开始读取日志时已经解冻');
+    uploadedId = account.lastSelfUnfreeze.id;
+    assert.ok((await other.unfreeze({ action: 'finish', id: uploadedId })).error);
+    const result = await list(...args);
+    assert.equal(result.bgiTooLarge, checkLimit);
+    assert.ok(!result.files.some(file => file.name === large));
+    fs.appendFileSync(path.join(clientRoot,'log-2026-12-19.txt'), '上传开始后新增的行');
+    return result;
+  });
+  const elements = {};
+  const doc = { getElementById: id => elements[id] ||= {} };
+  const ui = { window, socket: desktopClient.client, document: doc, accountId: 'B', isLoggedIn: true,
+    info, addLog: noop, refreshAccountInfo: noop, showAlertModal: (_title, msg) => assert.fail(msg),
+    setTimeout, clearTimeout };
+  const html = fs.readFileSync(path.resolve(__dirname, '../client/index.html'), 'utf8');
+  await vm.runInNewContext(html.slice(html.indexOf('let unfreezeOffer ='), html.indexOf('// 刷新房间信息')) +
+    '\nupdateAccountInfo(info);requestSelfUnfreeze({isTrusted:true})', ui);
+  assert.ok(uploadedId);
+  assert.match(elements['unfreeze-notice'].textContent, checkLimit ? /已解冻.*BGI.*5 MiB/ : /日志已上传/);
+  if (checkLimit) {
+    assert.ok(!received.includes(large), '原文件超限时服务端不应收到任何分片');
+    assert.equal(received.filter(name => name === growing).length, 1);
+    assert.ok(!fs.readdirSync(app.get('selfUnfreezeDir')).some(name => name.endsWith('.part')));
+  }
+  assert.equal(vm.runInContext('unfreezeConsent',native), null);
+  assert.equal((await phone.next('account-state')).data.frozen, false);
+  assert.ok((await other.unfreeze({ action: 'list' })).error);
+  assert.equal((await desktopClient.online()).type, 'user-online-success');
+  const next = await app.restart();
+  const admin = await next.login('admin', { isAdminLogin: true });
+  const { records } = await admin.unfreeze({ action:'list' });
+  assert.equal(records.length, 1);
+  assert.equal(records[0].id, uploadedId);
+  assert.equal(records[0].status, checkLimit ? 'partial' : 'complete');
+  assert.equal(!!records[0].bgiTooLarge, checkLimit);
+  assert.equal(records[0].files.length, originals.size);
+  const member = await next.login('B');
+  assert.ok((await member.unfreeze({ action: 'download', id: uploadedId, index: 0, offset: 0 })).error);
+  const adminHtml = fs.readFileSync(path.resolve(__dirname, '../admin/admin.html'), 'utf8');
+  const saved = new Map();
+  const page = vm.createContext({ socket: admin.client, adminAuthenticated: true, document: doc,
+    Blob, Response, DecompressionStream, record: records[0], downloadFile: (name, blob) => saved.set(name, blob) });
+  vm.runInContext(adminHtml.slice(adminHtml.indexOf('let unfreezeView ='), adminHtml.indexOf('// 切换到用户管理面板')) +
+    '\nunfreezeView = {source: socket}', page);
+  for (let index = 0; index < originals.size; index++) {
+    page.index = index;
+    await vm.runInContext('downloadUnfreezeFile(unfreezeView,record,index,{})', page);
+  }
+  assert.equal(saved.size, originals.size);
+  for (const [name, blob] of saved) assert.ok(originals.get(name)?.equals(Buffer.from(await blob.arrayBuffer())), name);
+}
+
+test('自助解冻实连：仅有超限 BGI 日志时保留跳过原因，服务端拒绝接收超过上限的文件', async t => {
+  const app = await start(t);
+  const admin = await app.login('admin', { isAdminLogin: true });
+  for (const accountId of ['A', 'B']) {
+    const user = await app.login(accountId);
+    const row = app.get('userAccounts')[accountId], createdAt = Date.now(), freezeId = randomUUID();
+    Object.assign(row, { isFrozen: true, autoFreeze: { id: freezeId, frozenAt: createdAt, rides: [{ createdAt, rideId: '模拟' }] } });
+    const { id } = await user.unfreeze({ action: 'apply', freezeId });
+    if (accountId === 'A') {
+      const result = await user.unfreeze({ action: 'finish', id, bgiTooLarge: true, incomplete: true });
+      assert.equal(result.status, 'skipped');
+    } else {
+      const date = new Date(createdAt).toISOString().slice(0, 10).replace(/-/g, '');
+      const result = await user.unfreeze({ action: 'upload', id, name: 'better-genshin-impact' + date + '_001.log',
+        size: 5 * 1024 * 1024 + 1, offset: 0, chunk: Buffer.alloc(96 * 1024) });
+      assert.ok(result.error);
+    }
+    const record = (await admin.unfreeze({ action: 'list' })).records.find(r => r.id === id);
+    assert.equal(record.status, accountId === 'A' ? 'skipped' : 'failed');
+    if (accountId === 'A') assert.equal(record.bgiTooLarge, true);
+    assert.equal(record.files.length, 0);
+    assert.equal(row.isFrozen, false);
+  }
+  assert.ok(fs.readdirSync(app.get('selfUnfreezeDir')).every(name => name.endsWith('.json')));
+});
+
+test('自助解冻实连：日志缺失、部分上传后断线都不撤回解冻，未传完的文件不可下载', async t => {
+  const app = await start(t);
+  const admin = await app.login('admin', { isAdminLogin:true });
+  for (const accountId of ['A', 'B', 'C', 'D']) {
+    const user = await app.login(accountId);
+    const row = app.get('userAccounts')[accountId], createdAt = Date.now(), freezeId = randomUUID();
+    Object.assign(row, { isFrozen: true, autoFreeze: { id: freezeId, frozenAt: createdAt, rides: [{ createdAt, rideId: '模拟' }] } });
+    const { id, ok } = await user.unfreeze({ action: 'apply', freezeId });
+    assert.ok(ok);
+    if (accountId === 'A') {
+      await user.unfreeze({ action: 'finish', id, incomplete: true });
+    } else {
+      const name = 'log-' + new Date(createdAt).toISOString().slice(0, 10) + '.txt';
+      const chunk = Buffer.alloc(96 * 1024, 65);
+      const size = accountId === 'C' ? chunk.length : chunk.length + 1;
+      assert.ok((await user.unfreeze({ action: 'upload', id, name, size, offset: 0, chunk })).ok);
+      if (accountId === 'B') await user.close();
+      if (accountId === 'C') await user.unfreeze({ action: 'finish', id, incomplete: true });
+      if (accountId === 'D') {
+        // 第一份读到一半消失，后续 BGI 分卷仍可原样保存。
+        assert.ok((await user.unfreeze({ action: 'skip', id })).ok);
+        const date = new Date(createdAt).toISOString().slice(0, 10).replace(/-/g, '');
+        assert.ok((await user.unfreeze({ action: 'upload', id, name: 'better-genshin-impact' + date + '.log',
+          size: 2, offset: 0, chunk: Buffer.from('OK') })).ok);
+        await user.unfreeze({ action: 'finish', id });
+      }
+    }
+    assert.equal(row.isFrozen, false);
+    const record = (await admin.unfreeze({ action:'list' })).records.find(r => r.id === id);
+    assert.equal(record.status, ({ A: 'missing', B: 'interrupted', C: 'partial', D: 'partial' })[accountId]);
+    const file = await admin.unfreeze({ action: 'download', id, index: 0, offset: 0 });
+    if (accountId === 'A' || accountId === 'B') assert.ok(file.error);
+    if (accountId === 'D') {
+      assert.equal(record.files.length, 1);
+      assert.equal(Buffer.from(file.chunk).toString(), 'OK');
+    }
+  }
+  assert.ok(!fs.readdirSync(app.get('selfUnfreezeDir')).some(file => file.endsWith('.part')));
 });
 
 test('同一连接重复上线只占一个位置，保留原排队时间，其他连接不能接管', async t => {

@@ -397,6 +397,108 @@ ipcMain.handle('read-log-tail', async (_event, { kind = 'client', bgiFolder = ''
   }
 });
 
+// 解冻只由本机窗口确认。渲染页只拿到本次文件编号，不能指定读取路径。
+let unfreezeConsent;
+const maxUnfreezeBgiBytes = 5 * 1024 * 1024;
+const gzipUnfreezeLog = require('util').promisify(require('zlib').gzip);
+
+function unfreezeLogDays(times) {
+  const client = new Set(), bgi = new Set();
+  for (const value of times) {
+    const at = new Date(value);
+    client.add(at.toISOString().slice(0, 10));
+    bgi.add([at.getFullYear(), String(at.getMonth() + 1).padStart(2, '0'), String(at.getDate()).padStart(2, '0')].join('-'));
+  }
+  return { client, bgi };
+}
+
+ipcMain.handle('confirm-self-unfreeze', async (event, { account, times }) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents || !Array.isArray(times) || !times.length ||
+      times.length > 100 || !times.every(n => Number.isSafeInteger(n) && n > 0 && n <= 8640000000000000)) return null;
+  const days = unfreezeLogDays(times);
+  const bgiFolder = desktopConfig.bgiFolder;
+  const choice = await dialog.showMessageBox(mainWindow, {
+    type: 'question', title: '申请解冻', message: '确认已检查电脑，申请解除账号 ' + account + ' 的自动冻结？',
+    detail: '每个账号每周一次，北京时间周一 04:00 重置。解冻后请自行上线。\n\n' +
+      '将上传本机以下日期的日志原文，供管理员下载核对。单个超过 5 MiB 的 BGI 日志不上传。日志可能包含其他账号和本机路径，当前连接未加密。\n' +
+      '莫酱（UTC） ' + [...days.client].join('、') + '\nBGI（本地） ' + [...days.bgi].join('、'),
+    buttons: ['确认申请并上传日志', '取消'], defaultId: 1, cancelId: 1, noLink: true
+  });
+  if (choice.response !== 0) return null;
+  const token = crypto.randomUUID();
+  unfreezeConsent = { token, days, bgiFolder, files: [], expires: Date.now() + 120000 };
+  return token;
+});
+
+function currentUnfreezeConsent(event, token) {
+  if (!mainWindow || event.sender !== mainWindow.webContents || !unfreezeConsent ||
+      token !== unfreezeConsent.token || Date.now() >= unfreezeConsent.expires) throw new Error('本次申请已结束');
+  unfreezeConsent.expires = Date.now() + 120000;
+  return unfreezeConsent;
+}
+
+ipcMain.handle('list-unfreeze-logs', async (event, token) => {
+  const consent = currentUnfreezeConsent(event, token);
+  const { days, bgiFolder } = consent;
+  const files = [];
+  let incomplete = false, bgiTooLarge = false;
+  for (const kind of ['client', 'bgi']) {
+    const root = kind === 'client' ? getClientLogDirectory() :
+      bgiFolder && bgiFolder === desktopConfig.bgiFolder && path.join(bgiFolder, 'log');
+    const missing = new Set(days[kind]);
+    try {
+      if (root) {
+        const entries = await fs.promises.readdir(root, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isFile()) continue;
+          const match = kind === 'client' ? /^log-(\d{4}-\d{2}-\d{2})\.txt$/.exec(entry.name) :
+            /^better-genshin-impact(\d{4})(\d{2})(\d{2})(?:_\d{3})*\.log$/i.exec(entry.name);
+          if (!match) continue;
+          const date = match.slice(1).join('-');
+          if (!days[kind].has(date)) continue;
+          const file = path.join(root, entry.name);
+          try {
+            const stat = await fs.promises.lstat(file);
+            if (!stat.isFile() || !stat.size) { incomplete = true; continue; }
+            missing.delete(date);
+            if (kind === 'bgi' && stat.size > maxUnfreezeBgiBytes) {
+              bgiTooLarge = true;
+              continue;
+            }
+            files.push({ kind, name: entry.name, file, size: stat.size, dev: stat.dev, ino: stat.ino });
+          } catch { incomplete = true; }
+        }
+      }
+    } catch { incomplete = true; }
+    if (missing.size) incomplete = true;
+  }
+  consent.files = files;
+  return { incomplete, bgiTooLarge, files: files.map(({ name, size }) => ({ name, size })) };
+});
+
+ipcMain.handle('read-unfreeze-chunk', async (event, { token, index, offset }) => {
+  const consent = currentUnfreezeConsent(event, token);
+  const file = Number.isSafeInteger(index) && consent.files[index];
+  if (!file || !Number.isSafeInteger(offset) || offset < 0 || offset >= file.size) throw new Error('日志位置无效');
+  const fd = await fs.promises.open(file.file, 'r');
+  try {
+    // 日志还在写入，只上传列出文件时的内容，不追读新追加的行。
+    const stat = await fd.stat();
+    if (stat.dev !== file.dev || stat.ino !== file.ino || stat.size < file.size) throw new Error('日志已变化');
+    if (file.kind === 'bgi' && stat.size > maxUnfreezeBgiBytes) return { bgiTooLarge: true };
+    const bytes = Buffer.alloc(Math.min(96 * 1024, file.size - offset));
+    const { bytesRead } = await fd.read(bytes, 0, bytes.length, offset);
+    if (bytesRead !== bytes.length) throw new Error('日志读取不完整');
+    const packed = await gzipUnfreezeLog(bytes);
+    const chunk = packed.length < bytes.length ? packed : bytes;
+    return { chunk, gzip: chunk !== bytes, bytesRead };
+  } finally { await fd.close(); }
+});
+
+ipcMain.on('end-unfreeze-logs', (event, token) => {
+  if (event.sender === mainWindow?.webContents && unfreezeConsent?.token === token) unfreezeConsent = null;
+});
+
 ipcMain.handle('list-remote-executables', async () => {
   remoteExecutableCache.clear();
   const folders = readRemoteWhitelist();

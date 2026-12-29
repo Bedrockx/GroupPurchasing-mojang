@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const gzipLog = require('util').promisify(require('zlib').gzip);
+const gunzipLog = require('util').promisify(require('zlib').gunzip);
 
 // ==================== 2. 常量定义 ====================
 // 服务端版本号
@@ -387,6 +388,7 @@ const DATA_DIR = path.join(__dirname, 'data');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
 const PLACEHOLDER_FILE = path.join(DATA_DIR, 'placeholder_rides.json');
 const USER_ACCOUNTS_FILE = path.join(DATA_DIR, 'user_accounts.json');
+const selfUnfreezeDir = path.join(DATA_DIR, 'self-unfreeze');
 const VERSIONS_FILE = path.join(DATA_DIR, 'versions.json');
 const ADMIN_ACCOUNTS_FILE = path.join(DATA_DIR, 'adminAccounts.json');
 const logDir = path.join(__dirname, 'log');
@@ -2683,7 +2685,8 @@ async function handleToggleFreezeUser(data, socket) {
 
   if (Boolean(account.isFrozen) !== isFrozen) {
     // 先落盘，再发布状态和解冻边界。重复请求不影响解冻后的新计数。
-    saveDataSync(USER_ACCOUNTS_FILE, { ...userAccounts, [accountId]: { ...account, isFrozen } });
+    saveDataSync(USER_ACCOUNTS_FILE, { ...userAccounts, [accountId]: { ...account, isFrozen, autoFreeze: null } });
+    account.autoFreeze = null;
     if (isFrozen) {
       account.isFrozen = true;
       offlineFrozenAccount(accountId);
@@ -2696,9 +2699,251 @@ async function handleToggleFreezeUser(data, socket) {
   socket.emit('message', { type: 'freeze-user-success', accountId, isFrozen });
 }
 
+// 按北京时间周一 04:00 划周，不依赖主机时区或服务端是否重启。
+function selfUnfreezeInfo(account, now = Date.now()) {
+  if (!account.isFrozen || !account.autoFreeze) return null;
+  const week = 7 * 86400000;
+  const monday = Date.UTC(1970, 0, 4, 20);
+  const start = monday + Math.floor((now - monday) / week) * week;
+  return {
+    ...account.autoFreeze, now, resetAt: start + week,
+    available: !(account.lastSelfUnfreeze?.at >= start)
+  };
+}
+
 function unfreezeAccount(account) {
   account.isFrozen = false;
+  account.autoFreeze = null;
   crashFreezeState.set(account, { count: 0, ignoredThrough: crashReportSequence });
+}
+
+// 解冻与日志传输分开处理。每次申请只允许发起申请的桌面连接追加本次日志。
+const selfUnfreezeUploads = new Map();
+const unfreezeRecordId = /^\d{13}-[0-9a-f-]{36}$/;
+const unfreezeChunkBytes = 96 * 1024;
+const maxUnfreezeBgiBytes = 5 * 1024 * 1024;
+
+function saveUnfreezeRecord(record) {
+  fs.mkdirSync(selfUnfreezeDir, { recursive: true });
+  saveDataSync(path.join(selfUnfreezeDir, record.id + '.json'), record);
+}
+
+function discardUnfreezePart(upload) {
+  if (!upload.part) return;
+  try { fs.unlinkSync(upload.part.path); } catch (error) {
+    if (error.code !== 'ENOENT') handleError(error, '清理解冻日志临时文件');
+  }
+  upload.total += upload.part.offset;
+  upload.part = null;
+}
+
+function endUnfreezeUpload(socket, status) {
+  const upload = selfUnfreezeUploads.get(socket);
+  if (!upload) return;
+  selfUnfreezeUploads.delete(socket);
+  clearTimeout(upload.timer);
+  discardUnfreezePart(upload);
+  const { record } = upload;
+  record.status = status;
+  try { saveUnfreezeRecord(record); } catch (error) {
+    handleError(error, '保存解冻日志状态');
+    record.status = 'failed';
+  }
+  log('自助解冻日志 ' + record.id + '，状态=' + record.status + '，已保存 ' + record.files.length + ' 份',
+    LOG_TYPES.ADMIN, { accountId: record.accountId });
+  return record.status;
+}
+
+function armUnfreezeTimeout(socket, upload) {
+  clearTimeout(upload.timer);
+  upload.timer = setTimeout(() => {
+    if (selfUnfreezeUploads.get(socket) === upload) endUnfreezeUpload(socket, 'interrupted');
+  }, TRAFFIC_TRANSFER_TIMEOUT);
+  upload.timer.unref?.();
+}
+
+function applySelfUnfreeze(socket, sender, account, freezeId) {
+  const { accountId, connectionId } = sender;
+  const info = selfUnfreezeInfo(account);
+  if (!info || info.id !== freezeId) return { error: '本次冻结已变化或不支持自助解冻，请刷新账号状态' };
+  if (!info.available) return { error: '本周已使用自助解冻，请联系管理员' };
+
+  // 同步提交资格、解冻状态和申请记录，中间不让出事件循环。失败时不占用次数。
+  const request = {
+    id: info.now + '-' + info.id, at: info.now, accountId, connectionId,
+    frozenAt: info.frozenAt, rides: info.rides
+  };
+  saveDataSync(USER_ACCOUNTS_FILE, { ...userAccounts, [accountId]: {
+    ...account, isFrozen: false, autoFreeze: null, lastSelfUnfreeze: request
+  } });
+  account.lastSelfUnfreeze = request;
+  unfreezeAccount(account);
+  sendAccountState(accountId);
+  log('桌面端自助解冻成功，申请 ' + request.id, LOG_TYPES.ADMIN, { accountId, socketId: socket.id });
+
+  endUnfreezeUpload(socket, 'interrupted');
+  const record = { ...request, status: 'uploading', files: [] };
+  try { saveUnfreezeRecord(record); } catch (error) {
+    // 账号文件已保存本次申请。日志目录不可用不影响放行，管理员仍可看到失败记录。
+    handleError(error, '建立解冻日志记录');
+    return { ok: true, upload: false };
+  }
+  const upload = { account, record, total: 0 };
+  selfUnfreezeUploads.set(socket, upload);
+  armUnfreezeTimeout(socket, upload);
+  return { ok: true, upload: true, id: request.id };
+}
+
+function validUnfreezeFile(name, size, rides) {
+  if (typeof name !== 'string' || name.length > 80) return false;
+  const bgi = /^better-genshin-impact(\d{8})(?:_\d{3})*\.log$/i.exec(name);
+  if (bgi && size > maxUnfreezeBgiBytes) return false;
+  return rides.some(({ createdAt }) => {
+    const day = new Date(createdAt).toISOString().slice(0, 10);
+    if (!bgi) return name === 'log-' + day + '.txt';
+    // BGI 按桌面本地日期分卷，莫酱按 UTC。这里只限定文件范围，不判读日志内容。
+    const first = new Date(createdAt - 12 * 3600000).toISOString().slice(0, 10).replace(/-/g, '');
+    const last = new Date(createdAt + 14 * 3600000).toISOString().slice(0, 10).replace(/-/g, '');
+    return bgi[1] >= first && bgi[1] <= last;
+  });
+}
+
+function scheduleUnfreezeChunk(scheduler, socket, bytes) {
+  return new Promise((resolve, reject) => {
+    const jobId = 'self-unfreeze:' + socket.id;
+    if (!scheduler.enqueue({ jobId, priority: TRAFFIC_PRIORITY.TEXT, bytes, send: resolve, onError: reject })) {
+      reject(new Error('解冻日志传输队列已满'));
+    }
+    scheduler.close(jobId);
+  });
+}
+
+async function storeUnfreezeChunk(socket, upload, data) {
+  const { name, size, offset, chunk } = data;
+  const { record } = upload;
+  if (!Buffer.isBuffer(chunk) || !chunk.length || chunk.length > unfreezeChunkBytes ||
+      !Number.isSafeInteger(size) || size < 1 || !Number.isSafeInteger(offset) ||
+      !validUnfreezeFile(name, size, record.rides)) throw new Error('解冻日志分片无效');
+  if (!upload.part) {
+    if (offset !== 0 || size + upload.total > MAX_UPLOAD_SIZE || record.files.length >= 256 ||
+        record.files.some(file => file.name === name)) throw new Error('解冻日志重复或过大');
+    upload.part = { name, size, offset: 0, path: path.join(selfUnfreezeDir, record.id + '.part') };
+  }
+  const part = upload.part;
+  if (part.offset !== offset || part.name !== name || part.size !== size) throw new Error('解冻日志分片不连续');
+  await scheduleUnfreezeChunk(ingressScheduler, socket, chunk.length);
+  const bytes = data.gzip ? await gunzipLog(chunk, { maxOutputLength: unfreezeChunkBytes }) : chunk;
+  if (selfUnfreezeUploads.get(socket) !== upload) return { error: '本次上传已结束' };
+  if (bytes.length !== Math.min(size - offset, unfreezeChunkBytes)) throw new Error('解冻日志分片长度不符');
+  fs.writeFileSync(part.path, bytes, { flag: offset ? 'a' : 'wx' });
+  part.offset += bytes.length;
+  if (part.offset === size) {
+    // 路径仅使用服务端编号，原始文件名只作展示。完整写入后才出现在下载列表。
+    fs.renameSync(part.path, path.join(selfUnfreezeDir, record.id + '-' + record.files.length + '.bin'));
+    record.files.push({ name, size });
+    upload.total += size;
+    upload.part = null;
+    saveUnfreezeRecord(record);
+  }
+  return { ok: true, offset: part.offset };
+}
+
+function readUnfreezeRecord(id) {
+  if (typeof id !== 'string' || !unfreezeRecordId.test(id)) return null;
+  try {
+    const record = JSON.parse(fs.readFileSync(path.join(selfUnfreezeDir, id + '.json'), 'utf8'));
+    if (record.id !== id || !Array.isArray(record.files)) return null;
+    if (record.status === 'uploading' &&
+        ![...selfUnfreezeUploads.values()].some(item => item.record.id === id)) record.status = 'interrupted';
+    return record;
+  } catch (error) {
+    if (error.code !== 'ENOENT') handleError(error, '读取解冻记录');
+    return null;
+  }
+}
+
+function listUnfreezeRecords(before) {
+  const fallback = new Map();
+  for (const { lastSelfUnfreeze } of Object.values(userAccounts)) {
+    if (lastSelfUnfreeze) fallback.set(lastSelfUnfreeze.id, lastSelfUnfreeze);
+  }
+  const ids = new Set(fallback.keys());
+  let archives;
+  try {
+    archives = fs.readdirSync(selfUnfreezeDir);
+    for (const file of archives) {
+      if (file.endsWith('.json') && unfreezeRecordId.test(file.slice(0, -5))) ids.add(file.slice(0, -5));
+    }
+  } catch (error) {
+    // 日志目录不可用时，仍能从账号文件查看最近一次已放行的申请。
+    if (error.code !== 'ENOENT') handleError(error, '读取解冻日志目录');
+  }
+  const page = [...ids].filter(id => !before || id < before).sort().reverse();
+  const records = [];
+  for (const id of page.slice(0, 20)) {
+    const record = archives && readUnfreezeRecord(id);
+    if (record) records.push(record);
+    else if (fallback.has(id)) records.push({ ...fallback.get(id), status: 'failed', files: [] });
+  }
+  return { ok: true, records, next: page.length > 20 ? page[19] : null };
+}
+
+async function downloadUnfreezeChunk(socket, { id, index, offset, gzip }) {
+  const record = readUnfreezeRecord(id);
+  const file = Number.isSafeInteger(index) && record?.files[index];
+  if (!file || !Number.isSafeInteger(offset) || offset < 0 || offset >= file.size) {
+    return { error: '解冻日志不存在或读取位置无效' };
+  }
+  const bytes = Buffer.alloc(Math.min(unfreezeChunkBytes, file.size - offset));
+  const fd = await fs.promises.open(path.join(selfUnfreezeDir, id + '-' + index + '.bin'), 'r');
+  try {
+    const result = await fd.read(bytes, 0, bytes.length, offset);
+    if (result.bytesRead !== bytes.length) throw new Error('解冻日志读取不完整');
+  } finally { await fd.close(); }
+  const packed = gzip ? await gzipLog(bytes) : bytes;
+  const chunk = packed.length < bytes.length ? packed : bytes;
+  await scheduleUnfreezeChunk(egressScheduler, socket, chunk.length);
+  return { ok: true, offset, chunk, gzip: chunk !== bytes };
+}
+
+async function handleSelfUnfreeze(socket, data) {
+  const sender = getConnectionBySocketId(socket.id);
+  if (!sender || !socket.connected || !data) return { error: '请先登录' };
+  if (sender.isAdmin) {
+    if (data.action === 'list') return listUnfreezeRecords(data.before);
+    if (data.action === 'download') return downloadUnfreezeChunk(socket, data);
+    return { error: '请使用桌面客户端申请' };
+  }
+  const account = userAccounts[sender.accountId];
+  if (!account || sender.connection.isMobile || data.accountId != null && data.accountId !== sender.accountId) {
+    return { error: '仅允许桌面端操作本人账号' };
+  }
+  if (data.action === 'apply') return applySelfUnfreeze(socket, sender, account, data.freezeId);
+
+  const upload = selfUnfreezeUploads.get(socket);
+  if (!upload || upload.account !== account || data.id !== upload.record.id) return { error: '本次上传已结束' };
+  if (data.action === 'skip') {
+    discardUnfreezePart(upload);
+    if (data.bgiTooLarge === true) upload.record.bgiTooLarge = true;
+    else upload.readFailed = true;
+    return { ok: true };
+  }
+  if (data.action === 'finish') {
+    const { record } = upload;
+    if (data.bgiTooLarge === true) record.bgiTooLarge = true;
+    const incomplete = data.incomplete === true || upload.part || upload.readFailed || record.bgiTooLarge;
+    let status = incomplete ? 'partial' : 'complete';
+    if (!record.files.length) status = record.bgiTooLarge ? 'skipped' : 'missing';
+    if (data.failed || (upload.readFailed && !record.files.length)) status = 'failed';
+    return { ok: true, status: endUnfreezeUpload(socket, status) };
+  }
+  if (data.action !== 'upload') return { error: '不支持的解冻请求' };
+  armUnfreezeTimeout(socket, upload);
+  try { return await storeUnfreezeChunk(socket, upload, data); }
+  catch (error) {
+    if (selfUnfreezeUploads.get(socket) === upload) endUnfreezeUpload(socket, 'failed');
+    throw error;
+  }
 }
 
 function handleUnfreezeAllUsers(socket) {
@@ -2708,7 +2953,7 @@ function handleUnfreezeAllUsers(socket) {
   if (frozenAccounts.length > 0) {
     const updatedAccounts = { ...userAccounts };
     for (const [accountId, account] of frozenAccounts) {
-      updatedAccounts[accountId] = { ...account, isFrozen: false };
+      updatedAccounts[accountId] = { ...account, isFrozen: false, autoFreeze: null };
     }
     try {
       saveDataSync(USER_ACCOUNTS_FILE, updatedAccounts);
@@ -2926,6 +3171,7 @@ function handleGetCurrentUserInfo(data, socket) {
       data: {
         account: accountId,
         frozen: account.isFrozen,
+        ...(!socketData.connection.isMobile && account.autoFreeze ? { selfUnfreeze: selfUnfreezeInfo(account) } : {}),
         points: account.points || 0,
         rooms: account.rooms || []
       }
@@ -3438,7 +3684,10 @@ function sendAccountState(accountId) {
   if (!account) return;
   const data = { account: accountId, points: account.points || 0, pointSequence: account.pointSequence || 0, frozen: Boolean(account.isFrozen) };
   for (const conn of userConnections.get(accountId)?.connections || []) {
-    io.sockets.sockets.get(conn.socketId)?.emit('message', { type: 'account-state', data });
+    const info = !conn.isMobile && account.autoFreeze && selfUnfreezeInfo(account);
+    io.sockets.sockets.get(conn.socketId)?.emit('message', {
+      type: 'account-state', data: info ? { ...data, selfUnfreeze: info } : data
+    });
   }
 }
 
@@ -5730,9 +5979,12 @@ function processCrashReports(rideKey) {
         if (firstReportSequence <= state.ignoredThrough) continue;
 
         const count = state.count + 1;
-        countsToCommit.set(account, { count, ignoredThrough: state.ignoredThrough });
+        const rides = [...(state.rides || []), { rideId: ride.rideId, createdAt: ride.createdAt }];
+        countsToCommit.set(account, { count, ignoredThrough: state.ignoredThrough, rides });
         if (count >= (account.safe ? 100 : 2)) {
           updatedAccounts[accountId].isFrozen = true;
+          // 只为本次自动冻结签发标识。旧数据和管理员冻结无法自助解除。
+          updatedAccounts[accountId].autoFreeze = { id: crypto.randomUUID(), frozenAt: Date.now(), rides };
           newlyFrozen.push(accountId);
         }
       }
@@ -7699,8 +7951,24 @@ io.on('connection', (socket) => {
     await handleReceivedMessage(socket, data);
   });
 
+  // 申请和日志都需要逐次确认，避免断线后缓存的动作作用于下一次冻结。
+  let unfreezeBusy = false;
+  socket.on('self-unfreeze', async (data, reply) => {
+    if (typeof reply !== 'function') return;
+    if (unfreezeBusy) return reply({ error: '上一项操作尚未完成' });
+    unfreezeBusy = true;
+    try {
+      const result = await handleSelfUnfreeze(socket, data);
+      if (socket.connected) reply(result);
+    } catch (error) {
+      handleError(error, 'self-unfreeze');
+      if (socket.connected) reply({ error: '处理失败，请刷新后重试' });
+    } finally { unfreezeBusy = false; }
+  });
+
   // Handle disconnection
   socket.on('disconnect', () => {
+    endUnfreezeUpload(socket, 'interrupted');
     activeGainQueries.delete(socket);
     activeLogQueries.delete(socket);
     logSearchIndexes.delete(socket);

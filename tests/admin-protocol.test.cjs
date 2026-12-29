@@ -209,6 +209,68 @@ function checkInitialQueries(socket, id) {
     for (const query of initialQueries) assert.ok(commands.includes(query), query);
 }
 
+test('管理端自助解冻记录按需分页，离开用户管理或断线后旧回执不再显示', async () => {
+    const panel = adminPage.slice(adminPage.indexOf('<div id="user-management-panel"'), adminPage.indexOf('<div id="online-users-panel"'));
+    assert.match(panel, /id="room-permissions-output"[\s\S]*id="unfreeze-toggle"[^>]*aria-expanded="false"[\s\S]*<section id="unfreeze-records" hidden>/);
+    const browser = adminBrowser();
+    const socket = startAdminSession(browser);
+    const toggle = browser.element('unfreeze-toggle');
+    toggle.setAttribute = (name, value) => { toggle[name] = value; };
+    const records = browser.element('unfreeze-records');
+    records.hidden = true;
+    let scrolls = 0;
+    records.scrollIntoView = () => { scrolls++; };
+    const list = browser.element('unfreeze-record-list');
+    const requests = [];
+    socket.timeout = () => socket;
+    socket.emitWithAck = (event, data) => {
+        assert.equal(event, 'self-unfreeze');
+        return new Promise(resolve => requests.push({ data, resolve }));
+    };
+    const item = {
+        accountId: '测试<甲>', connectionId: '电脑', at: 123, frozenAt: 10, status: 'partial',
+        rides: [{ rideId: '车次<一>' }], files: [{ name: 'better-genshin-impact20261228_001.log', size: 1024 }]
+    };
+    browser.evaluate('switchToUserManagement()');
+    assert.equal(requests.length, 0);
+    assert.equal(records.hidden, true);
+    const pending = browser.evaluate('openUnfreezeRecords()');
+    assert.equal(records.hidden, false);
+    assert.equal(toggle['aria-expanded'], 'true');
+    assert.equal(requests[0].data.action, 'list');
+    requests[0].resolve({ ok:true, records:[item], next:'游标一' });
+    await pending;
+    assert.equal(scrolls, 1);
+    const [head, rides, download] = list.children[0].children;
+    assert.match(head.innerHTML, /测试&lt;甲&gt;.*部分缺失/);
+    assert.match(rides.innerHTML, /车次&lt;一&gt;/);
+    assert.equal(download.title, item.files[0].name);
+    assert.match(download.textContent, /BGI 2026-12-28_001/);
+    assert.equal(browser.element('unfreeze-more').hidden, false);
+    const next = browser.evaluate('loadUnfreezeRecords()');
+    assert.equal(requests[1].data.before, '游标一');
+    requests[1].resolve({ ok:true, records:[{ ...item, files:[], status:'skipped', bgiTooLarge:true }], next:null });
+    await next;
+    assert.equal(list.children.length, 2);
+    assert.match(list.children[1].children[1].innerHTML, /超过 5 MiB 的 BGI 日志未上传/);
+    assert.equal(list.children[1].children.length, 2, '超限日志没有下载按钮');
+    assert.equal(browser.element('unfreeze-more').hidden, true);
+
+    const refresh = browser.evaluate('openUnfreezeRecords()');
+    browser.evaluate('switchToRoomsOverview()');
+    requests[2].resolve({ ok:true, records:[item], next:null });
+    await refresh;
+    assert.equal(list.children.length, 0);
+    assert.equal(toggle['aria-expanded'], 'false');
+    const last = browser.evaluate('switchToUserManagement(); openUnfreezeRecords()');
+    socket.receiveDisconnect();
+    requests[3].resolve({ ok:true, records:[item], next:null });
+    await last;
+    assert.equal(list.children.length, 0);
+    assert.equal(records.hidden, true);
+    assert.equal(scrolls, 1);
+});
+
 test('登录挑战和管理查询使用同一连接，认证前不发送管理请求', () => {
     const browser = adminBrowser();
     const socket = browser.login();
