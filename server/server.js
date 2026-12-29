@@ -12,10 +12,11 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const gzipLog = require('util').promisify(require('zlib').gzip);
+const gunzipLog = require('util').promisify(require('zlib').gunzip);
 
 // ==================== 2. 常量定义 ====================
 // 服务端版本号
-const SERVER_VERSION = '1.5.2';
+const SERVER_VERSION = '1.5.3';
 
 // 错误类型枚举
 const ErrorType = {
@@ -387,6 +388,7 @@ const DATA_DIR = path.join(__dirname, 'data');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
 const PLACEHOLDER_FILE = path.join(DATA_DIR, 'placeholder_rides.json');
 const USER_ACCOUNTS_FILE = path.join(DATA_DIR, 'user_accounts.json');
+const selfUnfreezeDir = path.join(DATA_DIR, 'self-unfreeze');
 const VERSIONS_FILE = path.join(DATA_DIR, 'versions.json');
 const ADMIN_ACCOUNTS_FILE = path.join(DATA_DIR, 'adminAccounts.json');
 const logDir = path.join(__dirname, 'log');
@@ -557,6 +559,7 @@ const RIDE_PROTECTION_MS = 120000;
 const RideManager = {
   activeRides: new Map(),
   roomLocks: new Map(),
+  onlineChecks: new Map(),
   pendingOnlineRequests: new Map(),
   recentCompletedRides: new Map(),
   protectedSockets: new Map(),
@@ -660,7 +663,7 @@ const RideManager = {
       (!account.rooms || account.rooms.includes(item.originalRoom)) && rooms.some(room => room.name === item.originalRoom));
     const originalRooms = entries.map(item => item.originalRoom);
     if (entries.length) {
-      const recovery = { seat, account, record: { rideId }, removedUsersCache: entries,
+      const recovery = { seat, account, record: { rideId, roomName: ride.roomName }, removedUsersCache: entries,
         until: ride.protectedUntil, cleaned: false };
       this.launchRecoveries.set(uid, recovery);
       // 无回执时仅释放资格，不能假定已安全关闭。正常重排仍以本车原保护截止时刻为准。
@@ -680,7 +683,11 @@ const RideManager = {
     if (!recovery || recovery.cleaned || recovery.record.rideId !== rideId || typeof success !== 'boolean' ||
         recovery.seat.socketId !== socket.id || !sender || sender.isAdmin || sender.connection.isMobile ||
         sender.accountId !== recovery.seat.accountId) return;
-    if (!success) return this.finishLaunchRecovery(recovery, '本机清理失败');
+    if (!success) {
+      const reason = '本机清理失败：' + rideProblem(message.reasonCode);
+      notifyRideProblem(recovery.seat, recovery.record.roomName, '车次 ' + rideId + ' 未自动重排，' + reason);
+      return this.finishLaunchRecovery(recovery, reason);
+    }
     recovery.cleaned = true;
     timerManager.clearTimeout(recovery.timer);
     log('取消车清理已确认', LOG_TYPES.RIDE, { rideId, uid, accountId: sender.accountId });
@@ -731,7 +738,11 @@ const RideManager = {
     }
   },
 
-  stopLaunchRecoveries(matches, reason, room = null) {
+  stopPendingQueues(matches, reason, room = null) {
+    // 撤权后再授权、冻结后解冻、凌晨清场都不能恢复尚在等待电脑检查的旧请求。
+    for (const check of this.onlineChecks.values()) {
+      if (matches(check) && (room === null || check.room === room)) check.cancel(reason);
+    }
     for (const recovery of this.launchRecoveries.values()) {
       if (matches(recovery.seat) && (room === null || recovery.removedUsersCache.some(item => item.originalRoom === room))) {
         this.finishLaunchRecovery(recovery, reason, room);
@@ -740,7 +751,7 @@ const RideManager = {
   },
 
   invalidateRoom(roomName, reason) {
-    this.stopLaunchRecoveries(() => true, reason, roomName);
+    this.stopPendingQueues(() => true, reason, roomName);
     for (const [uid, pending] of this.pendingOnlineRequests) {
       pending.byRoom.delete(roomName);
       if (!pending.byRoom.size) this.pendingOnlineRequests.delete(uid);
@@ -804,6 +815,9 @@ const RideManager = {
       const cleanup = duringLaunch && ride.cleanupSeats.has(rider.uid);
       if (duringLaunch && !cleanup) {
         log('客户端未协商取消清理，跳过自动重排', LOG_TYPES.RIDE, { rideId, uid: rider.uid, accountId: rider.accountId });
+        const message = '车次 ' + rideId + ' 已取消，当前桌面版本不支持取消清理，请更新客户端并确认本机状态后手动上线';
+        target.emit('message', { type: 'error', message });
+        notifyRideProblem(rider, ride.roomName, message);
       }
       target.emit('message', { type: 'ride-cancel', rideId, reason,
         ...(cleanup ? this.beginLaunchRecovery(ride, rider) : {}) });
@@ -2096,6 +2110,7 @@ function handleUserLogin(data, socket) {
         key: randomKey,
         isAdminLogin: isAdminLogin,
         isMobile: data.isMobile === true,
+        supportsRidePrecheck: data.supportsRidePrecheck === true,
         connectionName: data.connectionName, // 存储连接名称
         version: version || '未知', // 存储版本号
         timestamp: Date.now(),
@@ -2284,7 +2299,8 @@ function handleUserLogin(data, socket) {
               username: account.username,
               uid: '',
               connectionId: connectionId,
-              isMobile: loginInfo.isMobile
+              isMobile: loginInfo.isMobile,
+              supportsRidePrecheck: !loginInfo.isMobile && loginInfo.supportsRidePrecheck
             });
 
             // 重连只同步本机剩余保护，不转移原连接的取消车重排资格。
@@ -2683,7 +2699,8 @@ async function handleToggleFreezeUser(data, socket) {
 
   if (Boolean(account.isFrozen) !== isFrozen) {
     // 先落盘，再发布状态和解冻边界。重复请求不影响解冻后的新计数。
-    saveDataSync(USER_ACCOUNTS_FILE, { ...userAccounts, [accountId]: { ...account, isFrozen } });
+    saveDataSync(USER_ACCOUNTS_FILE, { ...userAccounts, [accountId]: { ...account, isFrozen, autoFreeze: null } });
+    account.autoFreeze = null;
     if (isFrozen) {
       account.isFrozen = true;
       offlineFrozenAccount(accountId);
@@ -2696,9 +2713,251 @@ async function handleToggleFreezeUser(data, socket) {
   socket.emit('message', { type: 'freeze-user-success', accountId, isFrozen });
 }
 
+// 按北京时间周一 04:00 划周，不依赖主机时区或服务端是否重启。
+function selfUnfreezeInfo(account, now = Date.now()) {
+  if (!account.isFrozen || !account.autoFreeze) return null;
+  const week = 7 * 86400000;
+  const monday = Date.UTC(1970, 0, 4, 20);
+  const start = monday + Math.floor((now - monday) / week) * week;
+  return {
+    ...account.autoFreeze, now, resetAt: start + week,
+    available: !(account.lastSelfUnfreeze?.at >= start)
+  };
+}
+
 function unfreezeAccount(account) {
   account.isFrozen = false;
+  account.autoFreeze = null;
   crashFreezeState.set(account, { count: 0, ignoredThrough: crashReportSequence });
+}
+
+// 解冻与日志传输分开处理。每次申请只允许发起申请的桌面连接追加本次日志。
+const selfUnfreezeUploads = new Map();
+const unfreezeRecordId = /^\d{13}-[0-9a-f-]{36}$/;
+const unfreezeChunkBytes = 96 * 1024;
+const maxUnfreezeBgiBytes = 5 * 1024 * 1024;
+
+function saveUnfreezeRecord(record) {
+  fs.mkdirSync(selfUnfreezeDir, { recursive: true });
+  saveDataSync(path.join(selfUnfreezeDir, record.id + '.json'), record);
+}
+
+function discardUnfreezePart(upload) {
+  if (!upload.part) return;
+  try { fs.unlinkSync(upload.part.path); } catch (error) {
+    if (error.code !== 'ENOENT') handleError(error, '清理解冻日志临时文件');
+  }
+  upload.total += upload.part.offset;
+  upload.part = null;
+}
+
+function endUnfreezeUpload(socket, status) {
+  const upload = selfUnfreezeUploads.get(socket);
+  if (!upload) return;
+  selfUnfreezeUploads.delete(socket);
+  clearTimeout(upload.timer);
+  discardUnfreezePart(upload);
+  const { record } = upload;
+  record.status = status;
+  try { saveUnfreezeRecord(record); } catch (error) {
+    handleError(error, '保存解冻日志状态');
+    record.status = 'failed';
+  }
+  log('自助解冻日志 ' + record.id + '，状态=' + record.status + '，已保存 ' + record.files.length + ' 份',
+    LOG_TYPES.ADMIN, { accountId: record.accountId });
+  return record.status;
+}
+
+function armUnfreezeTimeout(socket, upload) {
+  clearTimeout(upload.timer);
+  upload.timer = setTimeout(() => {
+    if (selfUnfreezeUploads.get(socket) === upload) endUnfreezeUpload(socket, 'interrupted');
+  }, TRAFFIC_TRANSFER_TIMEOUT);
+  upload.timer.unref?.();
+}
+
+function applySelfUnfreeze(socket, sender, account, freezeId) {
+  const { accountId, connectionId } = sender;
+  const info = selfUnfreezeInfo(account);
+  if (!info || info.id !== freezeId) return { error: '本次冻结已变化或不支持自助解冻，请刷新账号状态' };
+  if (!info.available) return { error: '本周已使用自助解冻，请联系管理员' };
+
+  // 同步提交资格、解冻状态和申请记录，中间不让出事件循环。失败时不占用次数。
+  const request = {
+    id: info.now + '-' + info.id, at: info.now, accountId, connectionId,
+    frozenAt: info.frozenAt, rides: info.rides
+  };
+  saveDataSync(USER_ACCOUNTS_FILE, { ...userAccounts, [accountId]: {
+    ...account, isFrozen: false, autoFreeze: null, lastSelfUnfreeze: request
+  } });
+  account.lastSelfUnfreeze = request;
+  unfreezeAccount(account);
+  sendAccountState(accountId);
+  log('桌面端自助解冻成功，申请 ' + request.id, LOG_TYPES.ADMIN, { accountId, socketId: socket.id });
+
+  endUnfreezeUpload(socket, 'interrupted');
+  const record = { ...request, status: 'uploading', files: [] };
+  try { saveUnfreezeRecord(record); } catch (error) {
+    // 账号文件已保存本次申请。日志目录不可用不影响放行，管理员仍可看到失败记录。
+    handleError(error, '建立解冻日志记录');
+    return { ok: true, upload: false };
+  }
+  const upload = { account, record, total: 0 };
+  selfUnfreezeUploads.set(socket, upload);
+  armUnfreezeTimeout(socket, upload);
+  return { ok: true, upload: true, id: request.id };
+}
+
+function validUnfreezeFile(name, size, rides) {
+  if (typeof name !== 'string' || name.length > 80) return false;
+  const bgi = /^better-genshin-impact(\d{8})(?:_\d{3})*\.log$/i.exec(name);
+  if (bgi && size > maxUnfreezeBgiBytes) return false;
+  return rides.some(({ createdAt }) => {
+    const day = new Date(createdAt).toISOString().slice(0, 10);
+    if (!bgi) return name === 'log-' + day + '.txt';
+    // BGI 按桌面本地日期分卷，莫酱按 UTC。这里只限定文件范围，不判读日志内容。
+    const first = new Date(createdAt - 12 * 3600000).toISOString().slice(0, 10).replace(/-/g, '');
+    const last = new Date(createdAt + 14 * 3600000).toISOString().slice(0, 10).replace(/-/g, '');
+    return bgi[1] >= first && bgi[1] <= last;
+  });
+}
+
+function scheduleUnfreezeChunk(scheduler, socket, bytes) {
+  return new Promise((resolve, reject) => {
+    const jobId = 'self-unfreeze:' + socket.id;
+    if (!scheduler.enqueue({ jobId, priority: TRAFFIC_PRIORITY.TEXT, bytes, send: resolve, onError: reject })) {
+      reject(new Error('解冻日志传输队列已满'));
+    }
+    scheduler.close(jobId);
+  });
+}
+
+async function storeUnfreezeChunk(socket, upload, data) {
+  const { name, size, offset, chunk } = data;
+  const { record } = upload;
+  if (!Buffer.isBuffer(chunk) || !chunk.length || chunk.length > unfreezeChunkBytes ||
+      !Number.isSafeInteger(size) || size < 1 || !Number.isSafeInteger(offset) ||
+      !validUnfreezeFile(name, size, record.rides)) throw new Error('解冻日志分片无效');
+  if (!upload.part) {
+    if (offset !== 0 || size + upload.total > MAX_UPLOAD_SIZE || record.files.length >= 256 ||
+        record.files.some(file => file.name === name)) throw new Error('解冻日志重复或过大');
+    upload.part = { name, size, offset: 0, path: path.join(selfUnfreezeDir, record.id + '.part') };
+  }
+  const part = upload.part;
+  if (part.offset !== offset || part.name !== name || part.size !== size) throw new Error('解冻日志分片不连续');
+  await scheduleUnfreezeChunk(ingressScheduler, socket, chunk.length);
+  const bytes = data.gzip ? await gunzipLog(chunk, { maxOutputLength: unfreezeChunkBytes }) : chunk;
+  if (selfUnfreezeUploads.get(socket) !== upload) return { error: '本次上传已结束' };
+  if (bytes.length !== Math.min(size - offset, unfreezeChunkBytes)) throw new Error('解冻日志分片长度不符');
+  fs.writeFileSync(part.path, bytes, { flag: offset ? 'a' : 'wx' });
+  part.offset += bytes.length;
+  if (part.offset === size) {
+    // 路径仅使用服务端编号，原始文件名只作展示。完整写入后才出现在下载列表。
+    fs.renameSync(part.path, path.join(selfUnfreezeDir, record.id + '-' + record.files.length + '.bin'));
+    record.files.push({ name, size });
+    upload.total += size;
+    upload.part = null;
+    saveUnfreezeRecord(record);
+  }
+  return { ok: true, offset: part.offset };
+}
+
+function readUnfreezeRecord(id) {
+  if (typeof id !== 'string' || !unfreezeRecordId.test(id)) return null;
+  try {
+    const record = JSON.parse(fs.readFileSync(path.join(selfUnfreezeDir, id + '.json'), 'utf8'));
+    if (record.id !== id || !Array.isArray(record.files)) return null;
+    if (record.status === 'uploading' &&
+        ![...selfUnfreezeUploads.values()].some(item => item.record.id === id)) record.status = 'interrupted';
+    return record;
+  } catch (error) {
+    if (error.code !== 'ENOENT') handleError(error, '读取解冻记录');
+    return null;
+  }
+}
+
+function listUnfreezeRecords(before) {
+  const fallback = new Map();
+  for (const { lastSelfUnfreeze } of Object.values(userAccounts)) {
+    if (lastSelfUnfreeze) fallback.set(lastSelfUnfreeze.id, lastSelfUnfreeze);
+  }
+  const ids = new Set(fallback.keys());
+  let archives;
+  try {
+    archives = fs.readdirSync(selfUnfreezeDir);
+    for (const file of archives) {
+      if (file.endsWith('.json') && unfreezeRecordId.test(file.slice(0, -5))) ids.add(file.slice(0, -5));
+    }
+  } catch (error) {
+    // 日志目录不可用时，仍能从账号文件查看最近一次已放行的申请。
+    if (error.code !== 'ENOENT') handleError(error, '读取解冻日志目录');
+  }
+  const page = [...ids].filter(id => !before || id < before).sort().reverse();
+  const records = [];
+  for (const id of page.slice(0, 20)) {
+    const record = archives && readUnfreezeRecord(id);
+    if (record) records.push(record);
+    else if (fallback.has(id)) records.push({ ...fallback.get(id), status: 'failed', files: [] });
+  }
+  return { ok: true, records, next: page.length > 20 ? page[19] : null };
+}
+
+async function downloadUnfreezeChunk(socket, { id, index, offset, gzip }) {
+  const record = readUnfreezeRecord(id);
+  const file = Number.isSafeInteger(index) && record?.files[index];
+  if (!file || !Number.isSafeInteger(offset) || offset < 0 || offset >= file.size) {
+    return { error: '解冻日志不存在或读取位置无效' };
+  }
+  const bytes = Buffer.alloc(Math.min(unfreezeChunkBytes, file.size - offset));
+  const fd = await fs.promises.open(path.join(selfUnfreezeDir, id + '-' + index + '.bin'), 'r');
+  try {
+    const result = await fd.read(bytes, 0, bytes.length, offset);
+    if (result.bytesRead !== bytes.length) throw new Error('解冻日志读取不完整');
+  } finally { await fd.close(); }
+  const packed = gzip ? await gzipLog(bytes) : bytes;
+  const chunk = packed.length < bytes.length ? packed : bytes;
+  await scheduleUnfreezeChunk(egressScheduler, socket, chunk.length);
+  return { ok: true, offset, chunk, gzip: chunk !== bytes };
+}
+
+async function handleSelfUnfreeze(socket, data) {
+  const sender = getConnectionBySocketId(socket.id);
+  if (!sender || !socket.connected || !data) return { error: '请先登录' };
+  if (sender.isAdmin) {
+    if (data.action === 'list') return listUnfreezeRecords(data.before);
+    if (data.action === 'download') return downloadUnfreezeChunk(socket, data);
+    return { error: '请使用桌面客户端申请' };
+  }
+  const account = userAccounts[sender.accountId];
+  if (!account || sender.connection.isMobile || data.accountId != null && data.accountId !== sender.accountId) {
+    return { error: '仅允许桌面端操作本人账号' };
+  }
+  if (data.action === 'apply') return applySelfUnfreeze(socket, sender, account, data.freezeId);
+
+  const upload = selfUnfreezeUploads.get(socket);
+  if (!upload || upload.account !== account || data.id !== upload.record.id) return { error: '本次上传已结束' };
+  if (data.action === 'skip') {
+    discardUnfreezePart(upload);
+    if (data.bgiTooLarge === true) upload.record.bgiTooLarge = true;
+    else upload.readFailed = true;
+    return { ok: true };
+  }
+  if (data.action === 'finish') {
+    const { record } = upload;
+    if (data.bgiTooLarge === true) record.bgiTooLarge = true;
+    const incomplete = data.incomplete === true || upload.part || upload.readFailed || record.bgiTooLarge;
+    let status = incomplete ? 'partial' : 'complete';
+    if (!record.files.length) status = record.bgiTooLarge ? 'skipped' : 'missing';
+    if (data.failed || (upload.readFailed && !record.files.length)) status = 'failed';
+    return { ok: true, status: endUnfreezeUpload(socket, status) };
+  }
+  if (data.action !== 'upload') return { error: '不支持的解冻请求' };
+  armUnfreezeTimeout(socket, upload);
+  try { return await storeUnfreezeChunk(socket, upload, data); }
+  catch (error) {
+    if (selfUnfreezeUploads.get(socket) === upload) endUnfreezeUpload(socket, 'failed');
+    throw error;
+  }
 }
 
 function handleUnfreezeAllUsers(socket) {
@@ -2708,7 +2967,7 @@ function handleUnfreezeAllUsers(socket) {
   if (frozenAccounts.length > 0) {
     const updatedAccounts = { ...userAccounts };
     for (const [accountId, account] of frozenAccounts) {
-      updatedAccounts[accountId] = { ...account, isFrozen: false };
+      updatedAccounts[accountId] = { ...account, isFrozen: false, autoFreeze: null };
     }
     try {
       saveDataSync(USER_ACCOUNTS_FILE, updatedAccounts);
@@ -2727,7 +2986,7 @@ function handleUnfreezeAllUsers(socket) {
 
 // 冻结后下线该账户在各房间的所有 UID。
 function offlineFrozenAccount(accountId) {
-  RideManager.stopLaunchRecoveries(seat => seat.accountId === accountId, '账户已冻结');
+  RideManager.stopPendingQueues(seat => seat.accountId === accountId, '账户已冻结');
   for (const [uid, pending] of RideManager.pendingOnlineRequests) {
     if (pending.accountId === accountId) {
       RideManager.pendingOnlineRequests.delete(uid);
@@ -2827,7 +3086,7 @@ async function handleDeleteUser(data, socket) {
     delete remaining[accountId];
     saveDataSync(USER_ACCOUNTS_FILE, remaining);
     delete userAccounts[accountId];
-    RideManager.stopLaunchRecoveries(seat => seat.accountId === accountId, '账户已删除');
+    RideManager.stopPendingQueues(seat => seat.accountId === accountId, '账户已删除');
     for (const [rideId, ride] of RideManager.activeRides) {
       if (ride.riders.some(seat => seat.accountId === accountId)) {
         RideManager.handleRideCancel(rideId, '参车账户已删除');
@@ -2926,6 +3185,7 @@ function handleGetCurrentUserInfo(data, socket) {
       data: {
         account: accountId,
         frozen: account.isFrozen,
+        ...(!socketData.connection.isMobile && account.autoFreeze ? { selfUnfreeze: selfUnfreezeInfo(account) } : {}),
         points: account.points || 0,
         rooms: account.rooms || []
       }
@@ -2976,6 +3236,15 @@ function handleUserOffline(data, socket) {
   if (!operatorAccountId) {
     log(`操作者未认证`, LOG_TYPES.ONLINE, { reason: '操作者未认证' });
     return rejectQueueAction(socket, '操作者未认证');
+  }
+
+  const checking = socket && RideManager.onlineChecks.get(onlineCheckKey(socket.id, uid, roomName));
+  if (data.cancelledRideId === undefined && checking) {
+    const message = '已撤销本次上线检查';
+    checking.cancel(message);
+    log(message, LOG_TYPES.ONLINE, { uid, room: roomName, accountId: operatorAccountId });
+    socket.emit('message', { type: 'user-offline-success', data: { uid, room: roomName } });
+    return { success: true, executed: true, message };
   }
 
   // 取消重排只影响原车指定房间，迟到的按钮事件不能撤销后续车次。
@@ -3104,8 +3373,115 @@ function handleUserOffline(data, socket) {
   return { success: true, executed: true, message: '下线成功' };
 }
 
+// 来自桌面的原因仅按约定的编号解释，不把本机目录、原始异常或其他报文写到服务端日志。
+const RIDE_PROBLEMS = Object.freeze({
+  NO_RIDE: '没有匹配的发车调度，请核对“触发发车 → 启动联机”的游戏名和 UID',
+  UID_MISMATCH: '游戏名已匹配，但 UID 与发车调度不一致',
+  NAME_MISMATCH: 'UID 已匹配，但游戏名与发车调度不一致',
+  BAD_ACTION: '请将发车调度的执行动作设为“启动联机”',
+  NO_DRAGON: '请在发车调度中填写一条龙名称',
+  NO_SCRIPT: '请在发车调度中选择团购脚本目录',
+  NO_BGI: '请在客户端选择 BGI 主目录',
+  DIR_MISMATCH: '联机脚本和 BGI 主目录不一致，请检查发车调度',
+  BGI_MISSING: '未找到 BetterGI.exe，请检查 BGI 主目录',
+  SCRIPT_MISSING: '未找到团购脚本，请检查联机脚本目录或更新团购',
+  DRAGON_MISSING: '未找到指定的一条龙，请核对发车调度中的名称',
+  DRAGON_INVALID: '一条龙配置无法读取或名称不符，请在 BGI 中核对',
+  CONFIG_CHANGED: '发车调度或 BGI 主目录已变更，请重新上线',
+  CHECK_FAILED: '无法核对本机发车配置，请检查客户端日志',
+  BUSY_RIDE: '本机正在准备其他车次',
+  BUSY_CLEANUP: '本机正在清理取消车或等待原联机保护结束',
+  BUSY_PLACEHOLDER: '本机仍在占位或等待清场',
+  PROTECTED: '本机处于联机保护期',
+  IMAGES_READ: '读取发车图片信息失败',
+  WRITE_MATCH: '写入匹配信息失败，请检查脚本目录和写入权限',
+  NO_SEAT: '找不到已就绪座位',
+  IMAGES_WRITE: '保存队员图片失败',
+  CLOSE_BGI: '未能确认 BGI 已关闭',
+  CLOSE_GAME: '未能确认原神已关闭',
+  CLOSE_BOTH: '未能确认 BGI 和原神已关闭',
+  CLOSE_PENDING: '另有关闭操作尚未结束，本次未启动，请核对本机状态',
+  BGI_CHANGED: '关闭期间 BGI 进程已更换，已停止清理，请核对本机状态',
+  GAME_CHANGED: '关闭期间原神进程已更换，已停止清理，请核对本机状态',
+  DRAGON_START: '联机一条龙启动失败，请检查 BGI 和一条龙配置',
+  CLEANUP_FAILED: '取消车进程清理出错'
+});
+
+function rideProblem(code) {
+  return typeof code === 'string' && Object.hasOwn(RIDE_PROBLEMS, code)
+    ? RIDE_PROBLEMS[code] : '客户端未提供具体原因';
+}
+
+function notifyRideProblem(seat, room, message, skipSocketId) {
+  const owner = getConnectionBySocketId(seat.socketId);
+  if (!owner || owner.accountId !== seat.accountId) return;
+  for (const connection of userConnections.get(seat.accountId)?.connections || []) {
+    if (!connection.isMobile || connection.socketId === skipSocketId) continue;
+    io.sockets.sockets.get(connection.socketId)?.emit('message', {
+      type: 'ride-error', targetConnectionId: owner.connectionId, uid: seat.uid, room, message
+    });
+  }
+}
+
+function onlineCheckKey(socketId, uid, room) {
+  return JSON.stringify([socketId, String(uid), room]);
+}
+
+// 桌面、文件、重连和手机请求均在真正入队前请目标桌面检查，待机房不需要发车调度。
+async function checkOnlineRide(data, socket, desktop, mobile, roomConfig, previous) {
+  const uid = String(data.uid);
+  const room = data.room;
+  const key = onlineCheckKey(socket.id, uid, room);
+  const checks = RideManager.onlineChecks;
+  const source = mobile ? getConnectionBySocketId(mobile.id)?.connection : null;
+  const account = userAccounts[desktop.accountId];
+  const rejected = message => ({ success: false, executed: false, message });
+  if (checks.has(key)) return rejectQueueAction(socket, '正在核对该房间的发车调度，请稍候');
+  const check = { accountId: desktop.accountId, socketId: socket.id, mobileId: mobile?.id, uid, room };
+  checks.set(key, check);
+  const reply = new Promise(resolve => {
+    check.cancel = reason => {
+      check.cancelled = reason;
+      checks.delete(key);
+      resolve(null);
+    };
+    if (roomConfig?.mode === 'none') return resolve({ ok: true });
+    socket.timeout(6000).emit('ride-precheck', { uid, username: data.username, room },
+      (error, answer) => resolve(error ? null : answer));
+  }).catch(() => null);
+  // 检查并行，入队按同一桌面、同一 UID 的请求顺序。待机不能抢在可当房主的请求之前。
+  check.done = Promise.all([previous?.done, reply]);
+  const [, response] = await check.done;
+  if (checks.get(key) !== check) {
+    const reason = check.cancelled || '本次上线检查已撤销';
+    if (socket.connected && getConnectionBySocketId(socket.id)?.connection === desktop.connection) {
+      socket.emit('message', { type: 'info', message: '上线检查已停止：' + reason });
+    }
+    return rejected(reason);
+  }
+  checks.delete(key);
+  const current = getConnectionBySocketId(socket.id);
+  if (!socket.connected || current?.connection !== desktop.connection ||
+      current.accountId !== desktop.accountId || userAccounts[desktop.accountId] !== account ||
+      io.sockets.sockets.get(socket.id) !== socket) return rejected('目标电脑连接已变更，请重新选择');
+  if (mobile && (!mobile.connected || getConnectionBySocketId(mobile.id)?.connection !== source ||
+      resolveMobileTarget(mobile, desktop.connectionId)?.targetSocket !== socket)) return rejected('手机连接已变更');
+  if (!rooms.includes(roomConfig) || response?.ok !== true) {
+    const reason = !rooms.includes(roomConfig) ? '房间已变更，请重新上线' :
+      !response ? '目标电脑未在 6 秒内完成检查，请重试' : rideProblem(response.reasonCode);
+    const message = '未上线：' + room + '，' + reason;
+    log('上线前检查未通过：' + reason, LOG_TYPES.ONLINE, { accountId: desktop.accountId, uid, room, socketId: socket.id });
+    socket.emit('message', { type: 'error', requestType: 'ride-precheck', uid, room, message });
+    // 发起操作的手机会收到本次命令结果，避免重复提示。自动上线失败也通知正在查看这台电脑的手机。
+    notifyRideProblem(check, room, message, mobile?.id);
+    return rejected(message);
+  }
+  // 磁盘和网络检查期间权限、冻结、冷却、排队状态都可能发生变化，重新走入队判断。
+  return handleUserOnline(data, socket, mobile, true);
+}
+
 // 处理用户上线（添加到房间）
-function handleUserOnline(data, socket) {
+function handleUserOnline(data, socket, mobile = null, checked = false) {
   const { username, room: roomName, operatorAccountId, notHost } = data;
   const uid = typeof data.uid === 'number' ? String(data.uid) : data.uid;
   const memberOnly = typeof data.memberOnly === 'boolean' ? data.memberOnly : Boolean(notHost);
@@ -3176,8 +3552,8 @@ function handleUserOnline(data, socket) {
   }
 
   // 检查房间是否存在
-  const roomExists = rooms.some(room => room.name === roomName);
-  if (!roomExists) {
+  const roomConfig = rooms.find(room => room.name === roomName);
+  if (!roomConfig) {
     // 检查用户是否有创建房间的权限（只有管理员可以创建新房间）
     if (socket && !isAdmin) {
       log(`用户 ${socketData ? socketData.accountId : '未知'} 无权创建新房间 ${roomName}`, LOG_TYPES.ONLINE, { accountId: socketData ? socketData.accountId : '未知', room: roomName, reason: '无创建房间权限' });
@@ -3268,6 +3644,16 @@ function handleUserOnline(data, socket) {
     if (!notHost) {
       log(`上线被拒绝：该 UID 已在房间 ${rName} 排队`, LOG_TYPES.ONLINE, { uid, room: roomName, accountId: effectiveOperatorAccountId });
       return rejectQueueAction(socket, `该用户已在房间 ${rName} 中`);
+    }
+  }
+
+  if (!checked && socketData?.connection.supportsRidePrecheck) {
+    let previous;
+    for (const pending of RideManager.onlineChecks.values()) {
+      if (pending.socketId === socket.id && pending.uid === uid) previous = pending;
+    }
+    if (roomConfig?.mode !== 'none' || previous) {
+      return checkOnlineRide(data, socket, socketData, mobile, roomConfig, previous);
     }
   }
 
@@ -3438,7 +3824,10 @@ function sendAccountState(accountId) {
   if (!account) return;
   const data = { account: accountId, points: account.points || 0, pointSequence: account.pointSequence || 0, frozen: Boolean(account.isFrozen) };
   for (const conn of userConnections.get(accountId)?.connections || []) {
-    io.sockets.sockets.get(conn.socketId)?.emit('message', { type: 'account-state', data });
+    const info = !conn.isMobile && account.autoFreeze && selfUnfreezeInfo(account);
+    io.sockets.sockets.get(conn.socketId)?.emit('message', {
+      type: 'account-state', data: info ? { ...data, selfUnfreeze: info } : data
+    });
   }
 }
 
@@ -3811,7 +4200,9 @@ async function handleReceivedMessage(socket, message) {
                 })).filter(item => item.fileName && item.sha256);
               }
 
-              log(`发车准备：${ride.riders.indexOf(rider) + 1}号 ${rider.username} ${ready ? '就绪' : '未就绪'}`,
+              const result = ready ? '就绪' : '未就绪，原因：' + rideProblem(message.reasonCode);
+              if (!ready) notifyRideProblem(rider, ride.roomName, '车次 ' + rideId + ' 未自动重排，' + result);
+              log(`发车准备：${ride.riders.indexOf(rider) + 1}号 ${rider.username} ${result}`,
                 LOG_TYPES.RIDE, { uid, accountId: rider.accountId, rideId, room: ride.roomName });
 
               // 检查是否所有用户都已回复
@@ -3847,8 +4238,10 @@ async function handleReceivedMessage(socket, message) {
           const seat = ride.riders.find(r => r.uid === uid);
           if (!seat || seat.accountId !== sender.accountId || seat.socketId !== socket.id) break;
           const position = ride.riders.indexOf(seat) + 1;
-          log(`席位 ${position} 启动${success ? '成功' : '失败'}`, LOG_TYPES.RIDE, { rideId, uid, accountId: seat.accountId });
+          const result = success ? '成功' : '失败，原因：' + rideProblem(message.reasonCode);
+          log(`席位 ${position} 启动${result}`, LOG_TYPES.RIDE, { rideId, uid, accountId: seat.accountId });
           if (!success) {
+            notifyRideProblem(seat, ride.roomName, '车次 ' + rideId + ' 启动' + result);
             if (!ride.cleanupSeats.has(uid)) RideManager.clearProtection(socket.id);
             RideManager.handleRideCancel(rideId, `${position}号席位启动失败`);
           } else {
@@ -5202,7 +5595,7 @@ async function handleMobileCommand(message, socket) {
       const action = { uid: String(uid), room: roomName, operatorAccountId: socketData.accountId };
       let result;
       if (command === 'online') {
-        result = handleUserOnline({ ...action, username: username || '移动端', notHost: Boolean(notHost) }, targetSocket);
+        result = await handleUserOnline({ ...action, username: username || '移动端', notHost: Boolean(notHost) }, targetSocket, socket);
       } else {
         const queued = roomUsers.get(roomName)?.users.find(item => item.uid === action.uid);
         const active = RideManager.getRoomActiveRide(roomName)?.ride.riders.find(item => item.uid === action.uid);
@@ -5211,12 +5604,13 @@ async function handleMobileCommand(message, socket) {
         if (params.cancelledRideId !== undefined && params.cancelledRideId !== recovery?.record.rideId) {
           return emitMobileCommandError(socket, requestId, '本车自动重排已结束');
         }
-        if ((queued || active || pendingSeat)?.socketId !== targetSocket.id) {
+        const checking = RideManager.onlineChecks.has(onlineCheckKey(targetSocket.id, action.uid, roomName));
+        if (!checking && (queued || active || pendingSeat)?.socketId !== targetSocket.id) {
           return emitMobileCommandError(socket, requestId, '该用户不在所选连接的指定房间中');
         }
         result = handleUserOffline({ ...action, cancelledRideId: params.cancelledRideId, reason: '移动端手动下线' }, targetSocket);
       }
-      socket.emit('message', { type: 'mobile-command-result', data: { ...result, command, requestId, targetConnectionId } });
+      socket.emit('message', { type: 'mobile-command-result', data: { ...result, command, requestId, targetConnectionId, uid: action.uid, room: roomName } });
       break;
     }
     case 'execute-schedule':
@@ -5730,9 +6124,12 @@ function processCrashReports(rideKey) {
         if (firstReportSequence <= state.ignoredThrough) continue;
 
         const count = state.count + 1;
-        countsToCommit.set(account, { count, ignoredThrough: state.ignoredThrough });
+        const rides = [...(state.rides || []), { rideId: ride.rideId, createdAt: ride.createdAt }];
+        countsToCommit.set(account, { count, ignoredThrough: state.ignoredThrough, rides });
         if (count >= (account.safe ? 100 : 2)) {
           updatedAccounts[accountId].isFrozen = true;
+          // 只为本次自动冻结签发标识。旧数据和管理员冻结无法自助解除。
+          updatedAccounts[accountId].autoFreeze = { id: crypto.randomUUID(), frozenAt: Date.now(), rides };
           newlyFrozen.push(accountId);
         }
       }
@@ -6184,7 +6581,7 @@ async function handleUpdateRoomPermission(data, socket) {
   saveDataSync(USER_ACCOUNTS_FILE, { ...userAccounts, [accountId]: { ...account, rooms: updatedRooms } });
   account.rooms = updatedRooms;
   if (!isGranted) {
-    RideManager.stopLaunchRecoveries(seat => seat.accountId === accountId, '房间权限已移除', room);
+    RideManager.stopPendingQueues(seat => seat.accountId === accountId, '房间权限已移除', room);
     for (const [uid, pending] of RideManager.pendingOnlineRequests) {
       if (pending.accountId !== accountId) continue;
       pending.byRoom.delete(room);
@@ -6530,7 +6927,7 @@ function setupDailyOfflineTask() {
   // 执行下线任务
   async function executeOfflineTask() {
     log('开始执行每天凌晨4点的自动下线任务', LOG_TYPES.CLEANUP);
-    RideManager.stopLaunchRecoveries(() => true, '凌晨自动下线');
+    RideManager.stopPendingQueues(() => true, '凌晨自动下线');
     RideManager.pendingOnlineRequests.clear();
     // 已下发的车仍可正常结算，但清场后再取消不能恢复凌晨四点前的排队项。
     for (const ride of RideManager.activeRides.values()) ride.removedUsersCache = [];
@@ -7699,8 +8096,24 @@ io.on('connection', (socket) => {
     await handleReceivedMessage(socket, data);
   });
 
+  // 申请和日志都需要逐次确认，避免断线后缓存的动作作用于下一次冻结。
+  let unfreezeBusy = false;
+  socket.on('self-unfreeze', async (data, reply) => {
+    if (typeof reply !== 'function') return;
+    if (unfreezeBusy) return reply({ error: '上一项操作尚未完成' });
+    unfreezeBusy = true;
+    try {
+      const result = await handleSelfUnfreeze(socket, data);
+      if (socket.connected) reply(result);
+    } catch (error) {
+      handleError(error, 'self-unfreeze');
+      if (socket.connected) reply({ error: '处理失败，请刷新后重试' });
+    } finally { unfreezeBusy = false; }
+  });
+
   // Handle disconnection
   socket.on('disconnect', () => {
+    endUnfreezeUpload(socket, 'interrupted');
     activeGainQueries.delete(socket);
     activeLogQueries.delete(socket);
     logSearchIndexes.delete(socket);
@@ -7730,7 +8143,7 @@ io.on('connection', (socket) => {
     if (socket.authTimeout) timerManager.clearTimeout(socket.authTimeout);
     loginKeys.delete(socket.id);
     RideManager.clearProtection(socket.id);
-    RideManager.stopLaunchRecoveries(seat => seat.socketId === socket.id, '原桌面连接已断开');
+    RideManager.stopPendingQueues(seat => seat.socketId === socket.id || seat.mobileId === socket.id, '原连接已断开');
 
     // 按连接 ID 清理，管理员和普通账号可能同名。
     if (hasConnection(socket.id)) {

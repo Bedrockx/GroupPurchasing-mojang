@@ -13,6 +13,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   minimizeWindow: () => ipcRenderer.send('minimize-window'),
   getAppPath: () => ipcRenderer.sendSync('get-app-path'),
   captureDesktop: options => ipcRenderer.invoke('capture-desktop', options),
+  confirmSelfUnfreeze: (account, times) => ipcRenderer.invoke('confirm-self-unfreeze', { account, times }),
+  listUnfreezeLogs: token => ipcRenderer.invoke('list-unfreeze-logs', token),
+  readUnfreezeChunk: (token, index, offset) => ipcRenderer.invoke('read-unfreeze-chunk', { token, index, offset }),
+  endUnfreezeLogs: token => ipcRenderer.send('end-unfreeze-logs', token),
   listLogFiles: (kind, bgiFolder) => ipcRenderer.invoke('list-log-files', { kind, bgiFolder }),
   readLogTail: (kind, bgiFolder, filePath, bytes) => ipcRenderer.invoke('read-log-tail', { kind, bgiFolder, filePath, bytes }),
   listRemoteExecutables: () => ipcRenderer.invoke('list-remote-executables'),
@@ -27,9 +31,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     if (command !== 'BetterGI.exe' || args?.[0] !== 'startOneDragon') return Promise.reject(new Error('无效的一条龙任务'));
     return ipcRenderer.invoke('start-dragon', { name: args[1], folder, channel });
   },
+  checkRideSetup: task => ipcRenderer.invoke('check-ride-setup', task),
   takePlaceholder: task => ipcRenderer.invoke('take-placeholder', task),
   finishPlaceholder: task => ipcRenderer.invoke('finish-placeholder', task),
-  closeProcess: name => ipcRenderer.invoke('close-process', name),
+  closeProcess: (name, verifyOnly = false, expectedPid) => ipcRenderer.invoke('close-process', name, verifyOnly, expectedPid),
   writeLog: (level, message) => ipcRenderer.invoke('write-log', { level, message }),
   readFile: (file, callback) => ipcRenderer.invoke('read-file', file).then(data => callback(null, data), error => callback(error.message)),
   getFileContent: file => ipcRenderer.invoke('read-file', file),

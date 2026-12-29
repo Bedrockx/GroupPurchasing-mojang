@@ -2,7 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog, screen, desktopCapturer, shell } = 
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { execFileSync, spawn } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const { pipeline } = require('stream/promises');
 const os = require('os');
 
@@ -397,6 +397,108 @@ ipcMain.handle('read-log-tail', async (_event, { kind = 'client', bgiFolder = ''
   }
 });
 
+// 解冻只由本机窗口确认。渲染页只拿到本次文件编号，不能指定读取路径。
+let unfreezeConsent;
+const maxUnfreezeBgiBytes = 5 * 1024 * 1024;
+const gzipUnfreezeLog = require('util').promisify(require('zlib').gzip);
+
+function unfreezeLogDays(times) {
+  const client = new Set(), bgi = new Set();
+  for (const value of times) {
+    const at = new Date(value);
+    client.add(at.toISOString().slice(0, 10));
+    bgi.add([at.getFullYear(), String(at.getMonth() + 1).padStart(2, '0'), String(at.getDate()).padStart(2, '0')].join('-'));
+  }
+  return { client, bgi };
+}
+
+ipcMain.handle('confirm-self-unfreeze', async (event, { account, times }) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents || !Array.isArray(times) || !times.length ||
+      times.length > 100 || !times.every(n => Number.isSafeInteger(n) && n > 0 && n <= 8640000000000000)) return null;
+  const days = unfreezeLogDays(times);
+  const bgiFolder = desktopConfig.bgiFolder;
+  const choice = await dialog.showMessageBox(mainWindow, {
+    type: 'question', title: '申请解冻', message: '确认已检查电脑，申请解除账号 ' + account + ' 的自动冻结？',
+    detail: '每个账号每周一次，北京时间周一 04:00 重置。解冻后请自行上线。\n\n' +
+      '将上传本机以下日期的日志原文，供管理员下载核对。单个超过 5 MiB 的 BGI 日志不上传。日志可能包含其他账号和本机路径，当前连接未加密。\n' +
+      '莫酱（UTC） ' + [...days.client].join('、') + '\nBGI（本地） ' + [...days.bgi].join('、'),
+    buttons: ['确认申请并上传日志', '取消'], defaultId: 1, cancelId: 1, noLink: true
+  });
+  if (choice.response !== 0) return null;
+  const token = crypto.randomUUID();
+  unfreezeConsent = { token, days, bgiFolder, files: [], expires: Date.now() + 120000 };
+  return token;
+});
+
+function currentUnfreezeConsent(event, token) {
+  if (!mainWindow || event.sender !== mainWindow.webContents || !unfreezeConsent ||
+      token !== unfreezeConsent.token || Date.now() >= unfreezeConsent.expires) throw new Error('本次申请已结束');
+  unfreezeConsent.expires = Date.now() + 120000;
+  return unfreezeConsent;
+}
+
+ipcMain.handle('list-unfreeze-logs', async (event, token) => {
+  const consent = currentUnfreezeConsent(event, token);
+  const { days, bgiFolder } = consent;
+  const files = [];
+  let incomplete = false, bgiTooLarge = false;
+  for (const kind of ['client', 'bgi']) {
+    const root = kind === 'client' ? getClientLogDirectory() :
+      bgiFolder && bgiFolder === desktopConfig.bgiFolder && path.join(bgiFolder, 'log');
+    const missing = new Set(days[kind]);
+    try {
+      if (root) {
+        const entries = await fs.promises.readdir(root, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isFile()) continue;
+          const match = kind === 'client' ? /^log-(\d{4}-\d{2}-\d{2})\.txt$/.exec(entry.name) :
+            /^better-genshin-impact(\d{4})(\d{2})(\d{2})(?:_\d{3})*\.log$/i.exec(entry.name);
+          if (!match) continue;
+          const date = match.slice(1).join('-');
+          if (!days[kind].has(date)) continue;
+          const file = path.join(root, entry.name);
+          try {
+            const stat = await fs.promises.lstat(file);
+            if (!stat.isFile() || !stat.size) { incomplete = true; continue; }
+            missing.delete(date);
+            if (kind === 'bgi' && stat.size > maxUnfreezeBgiBytes) {
+              bgiTooLarge = true;
+              continue;
+            }
+            files.push({ kind, name: entry.name, file, size: stat.size, dev: stat.dev, ino: stat.ino });
+          } catch { incomplete = true; }
+        }
+      }
+    } catch { incomplete = true; }
+    if (missing.size) incomplete = true;
+  }
+  consent.files = files;
+  return { incomplete, bgiTooLarge, files: files.map(({ name, size }) => ({ name, size })) };
+});
+
+ipcMain.handle('read-unfreeze-chunk', async (event, { token, index, offset }) => {
+  const consent = currentUnfreezeConsent(event, token);
+  const file = Number.isSafeInteger(index) && consent.files[index];
+  if (!file || !Number.isSafeInteger(offset) || offset < 0 || offset >= file.size) throw new Error('日志位置无效');
+  const fd = await fs.promises.open(file.file, 'r');
+  try {
+    // 日志还在写入，只上传列出文件时的内容，不追读新追加的行。
+    const stat = await fd.stat();
+    if (stat.dev !== file.dev || stat.ino !== file.ino || stat.size < file.size) throw new Error('日志已变化');
+    if (file.kind === 'bgi' && stat.size > maxUnfreezeBgiBytes) return { bgiTooLarge: true };
+    const bytes = Buffer.alloc(Math.min(96 * 1024, file.size - offset));
+    const { bytesRead } = await fd.read(bytes, 0, bytes.length, offset);
+    if (bytesRead !== bytes.length) throw new Error('日志读取不完整');
+    const packed = await gzipUnfreezeLog(bytes);
+    const chunk = packed.length < bytes.length ? packed : bytes;
+    return { chunk, gzip: chunk !== bytes, bytesRead };
+  } finally { await fd.close(); }
+});
+
+ipcMain.on('end-unfreeze-logs', (event, token) => {
+  if (event.sender === mainWindow?.webContents && unfreezeConsent?.token === token) unfreezeConsent = null;
+});
+
 ipcMain.handle('list-remote-executables', async () => {
   remoteExecutableCache.clear();
   const folders = readRemoteWhitelist();
@@ -547,11 +649,59 @@ function launchDragon(name, folder, channel = '') {
   });
 }
 
-ipcMain.handle('start-dragon', (_event, { name, folder, channel }) => launchDragon(name, folder, channel));
+ipcMain.handle('start-dragon', (_event, { name, folder, channel }) => {
+  // 桌面已等过本页的关闭。若有跨页面的旧请求，直接拒绝并保留现场，不能等待后越过取消再启动。
+  if (closingProcesses.size) return { reasonCode: 'CLOSE_PENDING' };
+  return launchDragon(name, folder, channel);
+});
 
 function readLocalJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
 }
+
+// 只核对已保存的本机调度，不接受服务端传入的文件名或目录。
+ipcMain.handle('check-ride-setup', async (_event, { username, uid, folder, jsFolder, configName }) => {
+  const current = desktopConfig;
+  const schedule = current.schedules?.find(s => s?.trigger?.type === 'trigger-ride' &&
+    s.action?.type === 'start-online-dragon' && s.trigger.config?.username === username &&
+    String(s.trigger.config.uid) === String(uid));
+  const settings = schedule?.action?.config;
+  if (!settings || current.bgiFolder !== folder || settings.jsFolder !== jsFolder ||
+      settings.configName !== configName || !validPath(folder) || !validPath(jsFolder)) return 'CONFIG_CHANGED';
+
+  const isFile = async file => {
+    try { return (await fs.promises.stat(file)).isFile(); } catch { return false; }
+  };
+  if (!await isFile(path.join(folder, 'BetterGI.exe'))) return 'BGI_MISSING';
+  try {
+    const raw = await fs.promises.readFile(path.join(jsFolder, 'manifest.json'), 'utf8');
+    const manifest = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    const entry = manifest.main ?? manifest.Main;
+    if (typeof entry !== 'string' || !entry.trim() || path.isAbsolute(entry)) return 'SCRIPT_MISSING';
+    const file = path.resolve(jsFolder, entry);
+    const relative = path.relative(jsFolder, file);
+    if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative) ||
+        !await isFile(file)) return 'SCRIPT_MISSING';
+  } catch { return 'SCRIPT_MISSING'; }
+
+  // BGI 按 JSON 内的 Name 精确选择一条龙，配置文件名可以不同。
+  const dir = path.join(folder, 'User', 'OneDragon');
+  let files;
+  try { files = await fs.promises.readdir(dir, { withFileTypes: true }); }
+  catch (error) { return error.code === 'ENOENT' ? 'DRAGON_MISSING' : 'DRAGON_INVALID'; }
+  const configs = files.filter(file => file.isFile() && /\.json$/i.test(file.name));
+  configs.sort((a, b) => Number(b.name === configName + '.json') - Number(a.name === configName + '.json'));
+  let invalid = false;
+  for (const file of configs) {
+    try {
+      const content = await fs.promises.readFile(path.join(dir, file.name), 'utf8');
+      const dragon = JSON.parse(content.replace(/^\uFEFF/, ''));
+      if ((dragon?.Name ?? dragon?.name) === configName) return '';
+      if (file.name === configName + '.json') invalid = true;
+    } catch { invalid = true; }
+  }
+  return invalid ? 'DRAGON_INVALID' : 'DRAGON_MISSING';
+});
 
 // BetterGI 找不到指定名称时可能运行原来选中的一条龙。交接前和恢复前都核对。
 function checkPlaceholder(task) {
@@ -666,16 +816,96 @@ ipcMain.handle('execute-file', (_event, file) => {
   });
 });
 
-// 关闭进程
-ipcMain.handle('close-process', (_event, processName) => {
-  if (!['BetterGI.exe', 'YuanShen.exe'].includes(processName)) throw new Error('进程名无效');
-  try { execFileSync('taskkill', ['/F', '/IM', processName, '/FI', 'USERNAME eq ' + process.env.USERNAME], { stdio: 'ignore', windowsHide: true }); }
-  catch (error) { if (error.status !== 128) throw error; }
+// 关闭进程。命令退出码只作诊断，重排前必须核对当前 Windows 用户的进程列表。
+function processCommand(tool, args) {
+  return new Promise(resolve => {
+    const file = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', tool + '.exe');
+    execFile(file, args, { windowsHide: true, timeout: 5000, encoding: 'buffer', maxBuffer: 4 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        if (!error) return resolve({ output: stdout.toString('utf8') });
+        const bytes = stderr?.length ? stderr : stdout;
+        let detail = bytes?.toString('utf8') || '';
+        if (detail.includes('\ufffd')) {
+          try { detail = new TextDecoder('gb18030').decode(bytes); } catch { /* 保留原始诊断和退出码。 */ }
+        }
+        detail = detail.trim().replace(/\s+/g, ' ').slice(0, 240);
+        resolve({ error: tool + (error.killed ? ' 超时' : ' 退出码 ' + (error.code ?? error.signal ?? '未知')) +
+          (detail ? '，' + detail : '') });
+      });
+  });
+}
+
+async function localProcessIds(name, filter) {
+  const result = await processCommand('tasklist', ['/FO', 'CSV', '/NH', '/FI', filter]);
+  if (result.error) throw new Error(result.error);
+  // 只看程序名和 PID。必须能列出莫酱自身，避免把过滤器失效、空输出或本地化错误当成已退出。
+  let hasSelf = false;
+  const ids = [];
+  for (const line of result.output.split(/\r?\n/)) {
+    const item = /^"((?:[^"]|"")*)","(\d+)",/.exec(line);
+    if (!item) continue;
+    if (Number(item[2]) === process.pid) hasSelf = true;
+    if (item[1].toLowerCase() === name.toLowerCase()) ids.push(item[2]);
+  }
+  if (!hasSelf) throw new Error('无法确认当前用户的进程列表');
+  return ids;
+}
+
+async function closeLocalProcess(name, verifyOnly = false, expectedPid) {
+  if (!['BetterGI.exe', 'YuanShen.exe'].includes(name)) throw new Error('进程名无效');
+  if (!process.env.USERNAME) throw new Error('无法确认当前 Windows 用户');
+  const filter = 'USERNAME eq ' + process.env.USERNAME;
+  const errors = [];
+  let pending = await localProcessIds(name, filter);
+  const changed = () => ({
+    reasonCode: name === 'BetterGI.exe' ? 'BGI_CHANGED' : 'GAME_CHANGED',
+    message: [...errors, name + ' 进程已更换，停止关闭'].join('；')
+  });
+  // 若启动已返回 PID，取消只允许清理本车启动的 BGI。已做过关闭的同一阶段只核对是否退出。
+  if (expectedPid != null && pending.some(pid => pid !== String(expectedPid))) return changed();
+  if (verifyOnly) return pending.length === 0;
+  const verify = async () => {
+    try {
+      const current = await localProcessIds(name, filter);
+      if (current.some(pid => !pending.includes(pid))) return false;
+      pending = current;
+      return true;
+    } catch (error) { throw new Error([...errors, error.message].join('；')); }
+  };
+  for (let attempt = 1; pending.length && attempt <= 2; attempt++) {
+    // 只处理此次确认过的进程，复核和补试期间新开的同名进程不能被误关。
+    const args = ['/F', '/FI', filter, '/FI', 'IMAGENAME eq ' + name, ...pending.flatMap(pid => ['/PID', pid])];
+    const result = await processCommand('taskkill', args);
+    if (result.error) errors.push('第 ' + attempt + ' 次' + result.error);
+    if (!await verify()) return changed();
+    if (!pending.length) break;
+    if (attempt === 2) throw new Error([name + ' 重试后仍在运行', ...errors].join('；'));
+    // 给正在退出的进程留出时间。已经消失则不再重复关闭。
+    await new Promise(resolve => setTimeout(resolve, 250));
+    if (!await verify()) return changed();
+  }
+  if (errors.length) {
+    try { writeClientLog('warning', name + ' 已确认退出，' + errors.join('；')); }
+    catch { /* 日志写入失败不改变已核实的进程状态。 */ }
+  }
   return true;
+}
+
+// 重复点击和一条龙启动同时关闭同一程序时，等待同一份核验结果。
+const closingProcesses = new Map();
+ipcMain.handle('close-process', (_event, name, verifyOnly, expectedPid) => {
+  if (verifyOnly === true) return closeLocalProcess(name, true, expectedPid);
+  if (!closingProcesses.has(name)) {
+    const result = closeLocalProcess(name, false, expectedPid).finally(() => closingProcesses.delete(name));
+    closingProcesses.set(name, result);
+  }
+  return closingProcesses.get(name);
 });
 
 // 日志功能
-ipcMain.handle('write-log', (_event, { level, message }) => {
+ipcMain.handle('write-log', (_event, { level, message }) => writeClientLog(level, message));
+
+function writeClientLog(level, message) {
   try {
     // 创建log文件夹
     const logDir = getClientLogDirectory();
@@ -699,7 +929,7 @@ ipcMain.handle('write-log', (_event, { level, message }) => {
     console.error('写入日志失败:', error);
     throw error;
   }
-});
+}
 
 function memberImagePath(filePath) {
   const dir = path.join(clientFolder, 'namePng');
