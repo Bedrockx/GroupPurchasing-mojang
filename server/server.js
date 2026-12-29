@@ -16,7 +16,7 @@ const gunzipLog = require('util').promisify(require('zlib').gunzip);
 
 // ==================== 2. 常量定义 ====================
 // 服务端版本号
-const SERVER_VERSION = '1.5.2';
+const SERVER_VERSION = '1.5.3';
 
 // 错误类型枚举
 const ErrorType = {
