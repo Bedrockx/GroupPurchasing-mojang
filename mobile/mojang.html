@@ -2360,6 +2360,7 @@ lck1Xo0GVk43CXuEg71adSqk+0hJMXvtdGScNrKYiqe8JAJm4OnmISt2u9TKLj30IEkchsqUoZiL04Xp
                 <div class="button-row">
                     <button class="button button-success" onclick="sendOnlineCommand()">上线</button>
                 </div>
+                <p id="ride-problem" role="alert" hidden style="margin:0.625rem 0 0;color:#ae3838;font-size:0.875rem;line-height:1.5;overflow-wrap:anywhere"></p>
             </div>
 
             <!-- 下线面板 -->
@@ -2902,6 +2903,7 @@ lck1Xo0GVk43CXuEg71adSqk+0hJMXvtdGScNrKYiqe8JAJm4OnmISt2u9TKLj30IEkchsqUoZiL04Xp
         }
 
         function resetRemoteControlState(clearResults = false) {
+            setRideProblem();
             stopScreenshotRefresh();
             clearSchedules();
             selectedUser = null;
@@ -3504,6 +3506,17 @@ lck1Xo0GVk43CXuEg71adSqk+0hJMXvtdGScNrKYiqe8JAJm4OnmISt2u9TKLj30IEkchsqUoZiL04Xp
             }, 3000);
         }
 
+        let rideProblemUid = '', rideProblemRoom = '';
+        function setRideProblem(uid, message, room) {
+            if (!message && uid && (String(uid) !== rideProblemUid || (rideProblemRoom && room !== rideProblemRoom))) return;
+            const box = document.getElementById('ride-problem');
+            if (!box) return;
+            rideProblemRoom = message ? room || '' : '';
+            rideProblemUid = message ? String(uid ?? '') : '';
+            box.textContent = message ? (uid ? 'UID ' + maskUid(uid) + ' · ' : '') + message : '';
+            box.hidden = !message;
+        }
+
         function showCmdMessage(text, type = 'error') {
             const msgEl = document.getElementById('cmd-message');
             msgEl.textContent = text;
@@ -3696,6 +3709,10 @@ lck1Xo0GVk43CXuEg71adSqk+0hJMXvtdGScNrKYiqe8JAJm4OnmISt2u9TKLj30IEkchsqUoZiL04Xp
                 const payload = data.data || {};
                 connections = Array.isArray(payload.connections) ? payload.connections : [];
                 renderConnections();
+            } else if (data.type === 'ride-error') {
+                if (!data.targetConnectionId || data.targetConnectionId !== selectedConnectionId) return;
+                setRideProblem(data.uid, data.message, data.room);
+                showCmdMessage(data.message);
             } else if (data.type === 'mobile-command-result') {
                 const result = data.data || {};
                 // 切换连接或退出登录会清空请求，旧连接的迟到结果不能刷新新页面。
@@ -3707,6 +3724,7 @@ lck1Xo0GVk43CXuEg71adSqk+0hJMXvtdGScNrKYiqe8JAJm4OnmISt2u9TKLj30IEkchsqUoZiL04Xp
                         if (item.command === result.command && item.targetConnectionId === selectedConnectionId) remoteRequests.delete(id);
                     }
                 }
+                if (result.command === 'online') setRideProblem(result.uid, result.success ? '' : result.message, result.room);
                 if (result.requestId && result.requestId === activeScreenshotId) {
                     if (!result.success) stopScreenshotRefresh(result.message || '截图获取失败，请手动重试');
                     return;
@@ -3746,6 +3764,8 @@ lck1Xo0GVk43CXuEg71adSqk+0hJMXvtdGScNrKYiqe8JAJm4OnmISt2u9TKLj30IEkchsqUoZiL04Xp
                 } else {
                     onlineUsers = [];
                 }
+                if (rideProblemUid && onlineUsers.some(user => !user.cancelledRideId && String(user.uid) === rideProblemUid &&
+                    (!rideProblemRoom || user.room === rideProblemRoom))) setRideProblem();
                 selectedUser = onlineUsers.find(user => selectedUser && user.uid === selectedUser.uid &&
                     user.room === selectedUser.room && user.cancelledRideId === selectedUser.cancelledRideId) || null;
                 renderOnlineUsers();

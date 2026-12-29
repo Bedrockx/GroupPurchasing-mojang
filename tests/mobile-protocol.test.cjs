@@ -191,6 +191,27 @@ test('图片解码失败、远程超时或拒绝均停止刷新，上一张保�
     }
 });
 
+test('手机上线失败显示具体原因，准备失败只提示选定电脑，保护结束恢复后清除原提示',()=>{
+    const view = mobile();
+    const box = view.inputs['ride-problem'] = {hidden:true};
+    view.run('sendOnlineCommand()');
+    const {requestId,params}=view.sent[0].data;
+    view.receive({type:'mobile-command-result',data:{requestId,command:'online',targetConnectionId:'桌面',
+        success:false,uid:params.uid,message:'未上线：请检查发车调度'}});
+    assert.equal(box.hidden,false);
+    assert.match(box.textContent,/100\*\*\*002.*检查发车调度/);
+    view.receive({type:'ride-error',targetConnectionId:'其他',uid:params.uid,message:'旧电脑错误'});
+    assert.ok(!box.textContent.includes('旧电脑'));
+    view.receive({type:'ride-error',targetConnectionId:'桌面',room:'房间',uid:params.uid,message:'测试车启动失败'});
+    assert.match(box.textContent,/测试车启动失败/);
+    const seat={accountId:'B',uid:params.uid,room:'房间',connectionId:'桌面'};
+    view.receive({type:'rooms-status',allOnlineItems:[{...seat,room:'待机'}],pendingRequeues:[{...seat,cancelledRideId:'测试车'}]});
+    assert.equal(box.hidden,false);
+    view.receive({type:'rooms-status',allOnlineItems:[seat]});
+    assert.equal(box.hidden,true);
+    assert.equal(box.textContent,'');
+});
+
 test('手机待重排只显示当前桌面的原房间，切入新车后清除旧选择', () => {
   const view = mobile();
   const seat = { accountId:'B', uid:'100000002', username:'队员', room:'原房', connectionId:'桌面' };

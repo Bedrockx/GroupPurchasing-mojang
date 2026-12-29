@@ -536,6 +536,287 @@ test('管理端移动用户到已有该 UID 的房间时两边都不改动', asy
   for (const name of ['待机', room]) assert.equal(app.get('roomUsers').get(name).users.length, 1);
 });
 
+test('桌面、团购自动和手机上线均在目标桌面检查，拒绝时不入队，不影响待机或旧版', async t => {
+  const app = await start(t);
+  const pc = await app.login('B', { supportsRidePrecheck:true });
+  const other = await app.login('B', { supportsRidePrecheck:true });
+  const old = await app.login('C', { version:'2.2.1' });
+  const mobile = await app.login('B', { isMobile:true });
+  const html = fs.readFileSync(path.resolve(__dirname, '../client/index.html'),'utf8');
+  const ctx = vm.createContext({
+    window: { addEventListener: noop, electronAPI:{ checkRideSetup:async () => '' } },
+    document: { getElementById:()=>({}) }, addEventListener:noop, noop, localStorage:{getItem:()=>null},
+    socketClient:pc.client, uid:pc.uid, setTimeout, clearTimeout
+  });
+  const run = code => vm.runInContext(code, ctx);
+  run(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
+  run("socket=socketClient; isLoggedIn=true; accountId='B'; addLog=noop; getBgiFolderPath=()=> '本机目录'");
+  let count = 0, wrong = 0;
+  pc.client.on('ride-precheck', (request, reply) => {
+    count++;
+    run('checkBeforeOnline')(request, reply);
+  });
+  other.client.on('ride-precheck', (_request, reply) => { wrong++; reply({ok:true}); });
+  const queue = () => app.get('roomUsers').get(room)?.users || [];
+  const onlineByPhone = async () => {
+    const requestId=randomUUID();
+    mobile.send({type:'mobile-command',data:{command:'online',requestId,targetConnectionId:pc.info.connectionId,
+      params:{uid:pc.uid,username:'B',roomName:room,notHost:true}}});
+    const result=(await mobile.next('mobile-command-result')).data;
+    assert.equal(result.requestId,requestId);
+    assert.equal(result.targetConnectionId,pc.info.connectionId);
+    return result;
+  };
+  const desktopError = await pc.online();
+  assert.equal(desktopError.requestType,'ride-precheck');
+  assert.match(desktopError.message,/本机撮合.*没有匹配的发车调度/);
+  const notice = await mobile.next('ride-error');
+  assert.equal(notice.targetConnectionId,pc.info.connectionId);
+  assert.equal(notice.message,desktopError.message);
+  assert.equal(notice.room,room);
+  run("schedules=[{trigger:{type:'trigger-ride',config:{uid:'不匹配',username:'B'}},action:{type:'start-online-dragon',config:{jsFolder:'模拟脚本',configName:'联机'}}}]");
+  const mobileError = await onlineByPhone();
+  assert.equal(mobileError.success,false);
+  assert.match(mobileError.message,/UID 与发车调度不一致/);
+  assert.equal((await pc.next('error')).message,mobileError.message);
+  assert.equal(mobile.inbox.filter(m => m.type === 'ride-error').length,0);
+  const automatic = await pc.online({rideIdentifier:'本车'});
+  assert.match(automatic.message,/UID 与发车调度不一致/);
+  assert.equal((await mobile.next('ride-error')).message,automatic.message);
+  assert.equal(queue().length,0);
+  assert.equal((await pc.online({room:'待机'})).type,'user-online-success');
+  assert.equal(count,3);
+  assert.equal((await old.online()).type,'user-online-success');
+  run('schedules[0].trigger.config.uid=uid');
+  assert.equal((await onlineByPhone()).executed,true);
+  assert.equal((await pc.next('user-online-success')).data.uid,pc.uid);
+  assert.equal(queue().filter(u=>u.socketId===pc.id).length,1);
+  assert.equal(count,4);
+  assert.equal(wrong,0);
+  assert.ok(app.logs.some(s=>s.includes('上线前检查未通过')&&s.includes('UID 与发车调度不一致')));
+});
+
+test('上线检查并行但同 UID 按发送顺序入队，待机不抢主房，其他 UID 不等', {timeout:10000}, async t => {
+  const app = await start(t);
+  const pc = await app.login('A', { supportsRidePrecheck:true });
+  const extra = '另一发车房';
+  app.get('rooms').push({name:extra, mode:'random', count:4});
+  app.get('userAccounts').A.rooms.push(extra);
+  let first;
+  const checked = [];
+  pc.client.on('ride-precheck', (request, reply) => {
+    checked.push([request.uid, request.room]);
+    if (request.room === room && request.uid === pc.uid) first = reply;
+    else reply({ok:true});
+  });
+  const request = {type:'user-online', username:'A', uid:pc.uid, room, notHost:false};
+  pc.send(request);
+  pc.send({...request, room:extra, notHost:true});
+  pc.send({...request, room:'待机', notHost:true});
+  pc.send({...request, uid:'199999999'});
+  const next = () => pc.next(['user-online-success','error']);
+  assert.equal((await next()).data?.uid,'199999999');
+  assert.equal(app.get('RideManager').onlineChecks.size,3);
+  assert.deepEqual(checked,[[pc.uid,room],[pc.uid,extra],['199999999',room]]);
+  first({ok:true});
+  for (const name of [room,extra,'待机']) {
+    const result = await next();
+    assert.equal(result.data?.room,name);
+    assert.equal(result.data.uid,pc.uid);
+    assert.equal(app.get('roomUsers').get(name).users.filter(u=>u.uid===pc.uid).length,1);
+  }
+  assert.equal(app.get('RideManager').onlineChecks.size,0);
+});
+
+test('同 UID 首房检查拒绝不阻塞后房，先后回执都保留正确的房间', {timeout:10000}, async t => {
+  const app = await start(t);
+  const pc = await app.login('A', {supportsRidePrecheck:true});
+  const extra = '第二房';
+  app.get('rooms').push({name:extra, mode:'random', count:4});
+  app.get('userAccounts').A.rooms.push(extra);
+  const request = {type:'user-online', username:'A', uid:pc.uid, room, notHost:false};
+  for (const ok of [false,true]) {
+    const done = [];
+    const both = new Promise(resolve => {
+      pc.client.on('ride-precheck', (_msg,reply) => { done.push(reply); if (done.length === 2) resolve(); });
+    });
+    pc.send(request);
+    pc.send({...request,room:extra,notHost:true});
+    await both;
+    pc.client.off('ride-precheck');
+    if (ok) { done[0]({ok:true}); done[1]({ok:true}); }
+    else { done[1]({ok:true}); done[0]({ok:false,reasonCode:'NO_RIDE'}); }
+    const next = () => pc.next(['error','user-online-success']);
+    const first = await next();
+    if (ok) assert.equal(first.data.room,room);
+    else assert.match(first.message,/没有匹配的发车调度/);
+    assert.equal((await next()).data.room,extra);
+    assert.equal(app.get('RideManager').onlineChecks.size,0);
+    assert.equal(app.get('roomUsers').get(room).users.length,ok ? 1 : 0);
+    for (const name of ok ? [room,extra] : [extra]) {
+      pc.send({type:'user-offline',uid:pc.uid,room:name});
+      await pc.next('user-offline-success');
+    }
+  }
+});
+
+test('上线检查撤销前一房后放行后一房，撤销后一房后旧检查不反向入队', async t => {
+  const app = await start(t);
+  const pc = await app.login('A', {supportsRidePrecheck:true});
+  const request = {type:'user-online',username:'A',uid:pc.uid,room,notHost:false};
+  for (const cancel of [room,'待机']) {
+    const pending = new Promise(resolve => pc.client.once('ride-precheck', (_msg,reply) => resolve(reply)));
+    pc.send(request);
+    pc.send({...request,room:'待机',notHost:true});
+    const reply = await pending;
+    pc.send({type:'user-offline',uid:pc.uid,room:cancel});
+    await pc.next('user-offline-success');
+    if (cancel === '待机') reply({ok:true});
+    const kept = cancel === room ? '待机' : room;
+    assert.equal((await pc.next('user-online-success')).data.room,kept);
+    if (cancel === room) reply({ok:true});
+    pc.send({type:'user-offline',uid:pc.uid,room:kept});
+    await pc.next('user-offline-success');
+    assert.equal(app.get('RideManager').onlineChecks.size,0);
+    for (const name of [room,'待机']) assert.equal(app.get('roomUsers').get(name)?.users.length || 0,0);
+  }
+});
+
+test('上线检查使用管理员修改后的当前模式，等待期间换模式须重新申请', {timeout:10000}, async t => {
+  const app = await start(t);
+  const pc = await app.login('A', {supportsRidePrecheck:true});
+  const admin = await app.login('admin', {isAdminLogin:true});
+  const update = async (name,mode) => {
+    admin.send({type:'edit-room-properties',roomName:name,newRoomName:name,roomMode:mode,roomCount:4});
+    await admin.next('room-edited');
+  };
+  let count = 0;
+  pc.client.once('ride-precheck', (_msg,reply) => { count++; reply({ok:false,reasonCode:'NO_RIDE'}); });
+  const existing = await app.login('B');
+  assert.equal((await existing.online({room:'待机'})).type,'user-online-success');
+  await update('待机','random');
+  assert.match((await pc.online({room:'待机'})).message,/没有匹配的发车调度/);
+  assert.equal(count,1);
+  const pending = new Promise(resolve => pc.client.once('ride-precheck', (_msg,reply) => resolve(reply)));
+  const online = pc.online();
+  const reply = await pending;
+  await update(room,'none');
+  reply({ok:true});
+  assert.match((await online).message,/房间已变更/);
+  pc.client.on('ride-precheck', (_msg,done) => { count++; done({ok:false}); });
+  assert.equal((await pc.online()).type,'user-online-success');
+  assert.equal(count,1);
+  assert.deepEqual(Array.from(app.get('roomUsers').get('待机').users,u=>u.uid),[existing.uid]);
+  assert.equal(app.get('roomUsers').get(room).users.length,1);
+  // 内置待机房禁止改名，在已有一名用户的自建房验证改名和迟到回执。
+  await update(room,'random');
+  const third = await app.login('C', {supportsRidePrecheck:true});
+  const checking = new Promise(resolve => third.client.once('ride-precheck', (_msg,done) => resolve(done)));
+  third.send({type:'user-online',username:'C',uid:third.uid,room,notHost:true});
+  const late = await checking;
+  admin.send({type:'edit-room-name',roomName:room,newRoomName:'重命名房'});
+  assert.equal((await admin.next(['room-edited','error'])).type,'room-edited');
+  await third.next('info',e=>e.message.includes('房间已改名'));
+  late({ok:true});
+  third.send({type:'get-current-user-info'});
+  await third.next('user-info');
+  assert.equal(app.get('RideManager').onlineChecks.size,0);
+  assert.equal(app.get('roomUsers').has(room),false);
+  assert.deepEqual(Array.from(app.get('roomUsers').get('重命名房').users,u=>u.uid),[pc.uid]);
+});
+
+test('上线检查期间取消、冻结或断开手机，迟到的检查通过不能让用户入队', async t => {
+  const app=await start(t);
+  const pc=await app.login('B',{supportsRidePrecheck:true});
+  const mobile=await app.login('B',{isMobile:true});
+  const queue=()=>app.get('roomUsers').get(room)?.users||[];
+  const checking=()=>new Promise(resolve=>pc.client.once('ride-precheck',(_msg,reply)=>resolve(reply)));
+  const request={type:'user-online',uid:pc.uid,username:'B',room};
+  let started=checking();
+  pc.send(request);
+  let reply=await started;
+  pc.send({type:'user-offline',uid:pc.uid,room});
+  await pc.next('user-offline-success');
+  reply({ok:true});
+  pc.send({type:'get-current-user-info'});
+  await pc.next('user-info');
+  assert.equal(queue().length,0);
+  started=checking();
+  pc.send(request);
+  reply=await started;
+  app.get('userAccounts').B.isFrozen=true;
+  reply({ok:true});
+  assert.match((await pc.next('error')).message,/冻结/);
+  app.get('userAccounts').B.isFrozen=false;
+  assert.equal(queue().length,0);
+  started=checking();
+  mobile.send({type:'mobile-command',data:{command:'online',requestId:randomUUID(),targetConnectionId:pc.info.connectionId,
+    params:{uid:pc.uid,username:'B',roomName:room}}});
+  reply=await started;
+  await mobile.close();
+  assert.equal(app.get('RideManager').onlineChecks.size,0);
+  reply({ok:true});
+  pc.send({type:'get-current-user-info'});
+  await pc.next('user-info');
+  assert.equal(queue().length,0);
+  assert.equal(app.get('RideManager').onlineChecks.size,0);
+});
+
+test('上线前检查不可跨过凌晨清场、冻结后解冻或撤权后再授权，旧回执不影响同房新请求', {timeout:10000}, async t=>{
+  const app=await start(t);
+  const pc=await app.login('A',{supportsRidePrecheck:true});
+  const admin=await app.login('admin',{isAdminLogin:true});
+  const check=()=>new Promise(resolve=>{
+    pc.client.once('ride-precheck',(_msg,done)=>resolve(done));
+    pc.send({type:'user-online',uid:pc.uid,username:'A',room});
+  });
+  const account=app.get('userAccounts').A;
+  for(const mode of ['凌晨清场','冻结','撤权']) {
+    const old=await check();
+    if (mode==='凌晨清场') {
+      const timers=app.get('timerManager');
+      const original=timers.setTimeout;
+      let daily;
+      try {
+        timers.setTimeout=fn=>{ if (fn.name==='executeOfflineTask') daily=fn; };
+        app.get('setupDailyOfflineTask')();
+      } finally { timers.setTimeout=original; }
+      await daily();
+    }
+    if(mode==='冻结') {
+      account.isFrozen=true;
+      app.get('offlineFrozenAccount')('A');
+      account.isFrozen=false;
+    }
+    if(mode==='撤权') {
+      for (const isGranted of [false,true]) {
+        admin.send({ type:'update-room-permission',accountId:'A',room,isGranted });
+        await admin.next('permission-updated');
+      }
+    }
+    await pc.next('info',e=>e.message.includes('上线检查已停止'));
+    const fresh=await check();
+    old({ok:true});
+    pc.send({type:'get-current-user-info'});
+    await pc.next('user-info');
+    assert.equal(app.get('roomUsers').get(room)?.users.length||0,0);
+    assert.equal(app.get('RideManager').onlineChecks.size,1);
+    fresh({ok:false,reasonCode:'NO_RIDE'});
+    await pc.next('error',e=>e.requestType==='ride-precheck');
+    assert.equal(app.get('RideManager').onlineChecks.size,0);
+  }
+});
+
+test('新桌面不回应上线检查时超时拒绝，不回退为旧版直接排队', {timeout:12000}, async t => {
+  const app=await start(t);
+  const pc=await app.login('A',{supportsRidePrecheck:true});
+  pc.send({type:'user-online',username:'A',uid:pc.uid,room});
+  const error=await pc.next('error',()=>true,9000);
+  assert.match(error.message,/未在 6 秒内完成检查/);
+  assert.equal(app.get('roomUsers').get(room)?.users.length||0,0);
+  assert.equal(app.get('RideManager').onlineChecks.size,0);
+});
+
 test('移动端上下线按指定桌面核对席位和执行结果，冻结时拒绝并回传实际原因', async t => {
   const app = await start(t);
   const b = await app.login('B');
@@ -861,7 +1142,10 @@ if (process.env.MOJANG_REAL_CLOCK === '1') {
     const extra = ['待机', '第二候补', '第三候补'];
     for (const name of extra.slice(1)) app.get('rooms').push({ name, count: 4, mode:'none' });
     const ids = accounts.slice(0, 4);
-    const team = await Promise.all(ids.map(id => app.login(id)));
+    const team = await Promise.all(ids.map(id => app.login(id, { supportsRidePrecheck:true })));
+    // 第 15 车时序，3 号还在关旧 BGI，4 号已回报启动失败。
+    let finishClose, pendingLaunch;
+    const closing = new Promise(resolve => { finishClose = resolve; });
     const renderer = fs.readFileSync(path.join(__dirname, '../client/index.html'), 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
     const timers = new Set();
     t.after(() => { for (const timer of timers) clearTimeout(timer); });
@@ -872,7 +1156,12 @@ if (process.env.MOJANG_REAL_CLOCK === '1') {
         writeFile(_path, _data, callback) { callback(); },
         listImageMetadata: async () => ({ success:true, files:[] }),
         readImageMetadata: async () => ({ success:false }),
-        closeProcess: async name => { events.push(name); return true; },
+        checkRideSetup: async () => '',
+        closeProcess: async name => {
+          events.push(name);
+          if (i === 2 && name === 'BetterGI.exe') return events.length === 1 ? closing : false;
+          return true;
+        },
         startProcess: async () => {
           events.push('启动');
           if (i === 3) throw new Error('模拟启动失败');
@@ -901,6 +1190,7 @@ if (process.env.MOJANG_REAL_CLOCK === '1') {
         getBgiFolderPath = () => '模拟BGI';
         schedules = [{ trigger:{ type:'trigger-ride', config:{ uid, username:owner }},
           action:{ type:'start-online-dragon', config:{ jsFolder:'模拟脚本', configName:'联机' } } }];`);
+      player.client.on('ride-precheck', run('checkBeforeOnline'));
       return { events, run };
     });
     for (const [i, p] of team.entries()) {
@@ -915,7 +1205,9 @@ if (process.env.MOJANG_REAL_CLOCK === '1') {
     const until = app.get('RideManager').activeRides.get(rideId).protectedUntil;
     for (const [i, pc] of pcs.entries()) {
       assert.equal(startMessages[i].cancelCleanup, true);
-      await pc.run('handleRideMessage2')(startMessages[i]);
+      const launch = pc.run('handleRideMessage2')(startMessages[i]);
+      if (i === 2) pendingLaunch = launch;
+      else await launch;
       team[i].send({ type:'get-current-user-info' });
       await team[i].next('user-info');
     }
@@ -924,9 +1216,15 @@ if (process.env.MOJANG_REAL_CLOCK === '1') {
     // 模拟电脑间不同的清理耗时，并让清理回执与座位顺序相反。
     await new Promise(resolve => setTimeout(resolve, 1600));
     for (const [i, pc] of [...pcs.entries()].reverse()) {
-      await pc.run('handleRideCancel')(cancels[i]);
+      const cleanup = pc.run('handleRideCancel')(cancels[i]);
       const closes = i % 2 === 0 ? ['BetterGI.exe', 'YuanShen.exe'] : ['BetterGI.exe'];
-      assert.deepEqual(pc.events, [...closes, '启动', ...closes]);
+      if (i === 2) {
+        assert.deepEqual(pc.events,['BetterGI.exe']);
+        finishClose(true);
+        await pendingLaunch;
+      }
+      await cleanup;
+      assert.deepEqual(pc.events, i === 2 ? closes : [...closes, '启动', ...closes]);
       team[i].send({ type:'get-current-user-info' });
       await team[i].next('user-info');
       assert.equal(app.get('RideManager').launchRecoveries.get(team[i].uid).cleaned, true);

@@ -559,6 +559,7 @@ const RIDE_PROTECTION_MS = 120000;
 const RideManager = {
   activeRides: new Map(),
   roomLocks: new Map(),
+  onlineChecks: new Map(),
   pendingOnlineRequests: new Map(),
   recentCompletedRides: new Map(),
   protectedSockets: new Map(),
@@ -662,7 +663,7 @@ const RideManager = {
       (!account.rooms || account.rooms.includes(item.originalRoom)) && rooms.some(room => room.name === item.originalRoom));
     const originalRooms = entries.map(item => item.originalRoom);
     if (entries.length) {
-      const recovery = { seat, account, record: { rideId }, removedUsersCache: entries,
+      const recovery = { seat, account, record: { rideId, roomName: ride.roomName }, removedUsersCache: entries,
         until: ride.protectedUntil, cleaned: false };
       this.launchRecoveries.set(uid, recovery);
       // 无回执时仅释放资格，不能假定已安全关闭。正常重排仍以本车原保护截止时刻为准。
@@ -682,7 +683,11 @@ const RideManager = {
     if (!recovery || recovery.cleaned || recovery.record.rideId !== rideId || typeof success !== 'boolean' ||
         recovery.seat.socketId !== socket.id || !sender || sender.isAdmin || sender.connection.isMobile ||
         sender.accountId !== recovery.seat.accountId) return;
-    if (!success) return this.finishLaunchRecovery(recovery, '本机清理失败');
+    if (!success) {
+      const reason = '本机清理失败：' + rideProblem(message.reasonCode);
+      notifyRideProblem(recovery.seat, recovery.record.roomName, '车次 ' + rideId + ' 未自动重排，' + reason);
+      return this.finishLaunchRecovery(recovery, reason);
+    }
     recovery.cleaned = true;
     timerManager.clearTimeout(recovery.timer);
     log('取消车清理已确认', LOG_TYPES.RIDE, { rideId, uid, accountId: sender.accountId });
@@ -733,7 +738,11 @@ const RideManager = {
     }
   },
 
-  stopLaunchRecoveries(matches, reason, room = null) {
+  stopPendingQueues(matches, reason, room = null) {
+    // 撤权后再授权、冻结后解冻、凌晨清场都不能恢复尚在等待电脑检查的旧请求。
+    for (const check of this.onlineChecks.values()) {
+      if (matches(check) && (room === null || check.room === room)) check.cancel(reason);
+    }
     for (const recovery of this.launchRecoveries.values()) {
       if (matches(recovery.seat) && (room === null || recovery.removedUsersCache.some(item => item.originalRoom === room))) {
         this.finishLaunchRecovery(recovery, reason, room);
@@ -742,7 +751,7 @@ const RideManager = {
   },
 
   invalidateRoom(roomName, reason) {
-    this.stopLaunchRecoveries(() => true, reason, roomName);
+    this.stopPendingQueues(() => true, reason, roomName);
     for (const [uid, pending] of this.pendingOnlineRequests) {
       pending.byRoom.delete(roomName);
       if (!pending.byRoom.size) this.pendingOnlineRequests.delete(uid);
@@ -806,6 +815,9 @@ const RideManager = {
       const cleanup = duringLaunch && ride.cleanupSeats.has(rider.uid);
       if (duringLaunch && !cleanup) {
         log('客户端未协商取消清理，跳过自动重排', LOG_TYPES.RIDE, { rideId, uid: rider.uid, accountId: rider.accountId });
+        const message = '车次 ' + rideId + ' 已取消，当前桌面版本不支持取消清理，请更新客户端并确认本机状态后手动上线';
+        target.emit('message', { type: 'error', message });
+        notifyRideProblem(rider, ride.roomName, message);
       }
       target.emit('message', { type: 'ride-cancel', rideId, reason,
         ...(cleanup ? this.beginLaunchRecovery(ride, rider) : {}) });
@@ -2098,6 +2110,7 @@ function handleUserLogin(data, socket) {
         key: randomKey,
         isAdminLogin: isAdminLogin,
         isMobile: data.isMobile === true,
+        supportsRidePrecheck: data.supportsRidePrecheck === true,
         connectionName: data.connectionName, // 存储连接名称
         version: version || '未知', // 存储版本号
         timestamp: Date.now(),
@@ -2286,7 +2299,8 @@ function handleUserLogin(data, socket) {
               username: account.username,
               uid: '',
               connectionId: connectionId,
-              isMobile: loginInfo.isMobile
+              isMobile: loginInfo.isMobile,
+              supportsRidePrecheck: !loginInfo.isMobile && loginInfo.supportsRidePrecheck
             });
 
             // 重连只同步本机剩余保护，不转移原连接的取消车重排资格。
@@ -2972,7 +2986,7 @@ function handleUnfreezeAllUsers(socket) {
 
 // 冻结后下线该账户在各房间的所有 UID。
 function offlineFrozenAccount(accountId) {
-  RideManager.stopLaunchRecoveries(seat => seat.accountId === accountId, '账户已冻结');
+  RideManager.stopPendingQueues(seat => seat.accountId === accountId, '账户已冻结');
   for (const [uid, pending] of RideManager.pendingOnlineRequests) {
     if (pending.accountId === accountId) {
       RideManager.pendingOnlineRequests.delete(uid);
@@ -3072,7 +3086,7 @@ async function handleDeleteUser(data, socket) {
     delete remaining[accountId];
     saveDataSync(USER_ACCOUNTS_FILE, remaining);
     delete userAccounts[accountId];
-    RideManager.stopLaunchRecoveries(seat => seat.accountId === accountId, '账户已删除');
+    RideManager.stopPendingQueues(seat => seat.accountId === accountId, '账户已删除');
     for (const [rideId, ride] of RideManager.activeRides) {
       if (ride.riders.some(seat => seat.accountId === accountId)) {
         RideManager.handleRideCancel(rideId, '参车账户已删除');
@@ -3224,6 +3238,15 @@ function handleUserOffline(data, socket) {
     return rejectQueueAction(socket, '操作者未认证');
   }
 
+  const checking = socket && RideManager.onlineChecks.get(onlineCheckKey(socket.id, uid, roomName));
+  if (data.cancelledRideId === undefined && checking) {
+    const message = '已撤销本次上线检查';
+    checking.cancel(message);
+    log(message, LOG_TYPES.ONLINE, { uid, room: roomName, accountId: operatorAccountId });
+    socket.emit('message', { type: 'user-offline-success', data: { uid, room: roomName } });
+    return { success: true, executed: true, message };
+  }
+
   // 取消重排只影响原车指定房间，迟到的按钮事件不能撤销后续车次。
   const recovery = RideManager.launchRecoveries.get(uid);
   if (data.cancelledRideId !== undefined && (!recovery || data.cancelledRideId !== recovery.record.rideId ||
@@ -3350,8 +3373,115 @@ function handleUserOffline(data, socket) {
   return { success: true, executed: true, message: '下线成功' };
 }
 
+// 来自桌面的原因仅按约定的编号解释，不把本机目录、原始异常或其他报文写到服务端日志。
+const RIDE_PROBLEMS = Object.freeze({
+  NO_RIDE: '没有匹配的发车调度，请核对“触发发车 → 启动联机”的游戏名和 UID',
+  UID_MISMATCH: '游戏名已匹配，但 UID 与发车调度不一致',
+  NAME_MISMATCH: 'UID 已匹配，但游戏名与发车调度不一致',
+  BAD_ACTION: '请将发车调度的执行动作设为“启动联机”',
+  NO_DRAGON: '请在发车调度中填写一条龙名称',
+  NO_SCRIPT: '请在发车调度中选择团购脚本目录',
+  NO_BGI: '请在客户端选择 BGI 主目录',
+  DIR_MISMATCH: '联机脚本和 BGI 主目录不一致，请检查发车调度',
+  BGI_MISSING: '未找到 BetterGI.exe，请检查 BGI 主目录',
+  SCRIPT_MISSING: '未找到团购脚本，请检查联机脚本目录或更新团购',
+  DRAGON_MISSING: '未找到指定的一条龙，请核对发车调度中的名称',
+  DRAGON_INVALID: '一条龙配置无法读取或名称不符，请在 BGI 中核对',
+  CONFIG_CHANGED: '发车调度或 BGI 主目录已变更，请重新上线',
+  CHECK_FAILED: '无法核对本机发车配置，请检查客户端日志',
+  BUSY_RIDE: '本机正在准备其他车次',
+  BUSY_CLEANUP: '本机正在清理取消车或等待原联机保护结束',
+  BUSY_PLACEHOLDER: '本机仍在占位或等待清场',
+  PROTECTED: '本机处于联机保护期',
+  IMAGES_READ: '读取发车图片信息失败',
+  WRITE_MATCH: '写入匹配信息失败，请检查脚本目录和写入权限',
+  NO_SEAT: '找不到已就绪座位',
+  IMAGES_WRITE: '保存队员图片失败',
+  CLOSE_BGI: '未能确认 BGI 已关闭',
+  CLOSE_GAME: '未能确认原神已关闭',
+  CLOSE_BOTH: '未能确认 BGI 和原神已关闭',
+  CLOSE_PENDING: '另有关闭操作尚未结束，本次未启动，请核对本机状态',
+  BGI_CHANGED: '关闭期间 BGI 进程已更换，已停止清理，请核对本机状态',
+  GAME_CHANGED: '关闭期间原神进程已更换，已停止清理，请核对本机状态',
+  DRAGON_START: '联机一条龙启动失败，请检查 BGI 和一条龙配置',
+  CLEANUP_FAILED: '取消车进程清理出错'
+});
+
+function rideProblem(code) {
+  return typeof code === 'string' && Object.hasOwn(RIDE_PROBLEMS, code)
+    ? RIDE_PROBLEMS[code] : '客户端未提供具体原因';
+}
+
+function notifyRideProblem(seat, room, message, skipSocketId) {
+  const owner = getConnectionBySocketId(seat.socketId);
+  if (!owner || owner.accountId !== seat.accountId) return;
+  for (const connection of userConnections.get(seat.accountId)?.connections || []) {
+    if (!connection.isMobile || connection.socketId === skipSocketId) continue;
+    io.sockets.sockets.get(connection.socketId)?.emit('message', {
+      type: 'ride-error', targetConnectionId: owner.connectionId, uid: seat.uid, room, message
+    });
+  }
+}
+
+function onlineCheckKey(socketId, uid, room) {
+  return JSON.stringify([socketId, String(uid), room]);
+}
+
+// 桌面、文件、重连和手机请求均在真正入队前请目标桌面检查，待机房不需要发车调度。
+async function checkOnlineRide(data, socket, desktop, mobile, roomConfig, previous) {
+  const uid = String(data.uid);
+  const room = data.room;
+  const key = onlineCheckKey(socket.id, uid, room);
+  const checks = RideManager.onlineChecks;
+  const source = mobile ? getConnectionBySocketId(mobile.id)?.connection : null;
+  const account = userAccounts[desktop.accountId];
+  const rejected = message => ({ success: false, executed: false, message });
+  if (checks.has(key)) return rejectQueueAction(socket, '正在核对该房间的发车调度，请稍候');
+  const check = { accountId: desktop.accountId, socketId: socket.id, mobileId: mobile?.id, uid, room };
+  checks.set(key, check);
+  const reply = new Promise(resolve => {
+    check.cancel = reason => {
+      check.cancelled = reason;
+      checks.delete(key);
+      resolve(null);
+    };
+    if (roomConfig?.mode === 'none') return resolve({ ok: true });
+    socket.timeout(6000).emit('ride-precheck', { uid, username: data.username, room },
+      (error, answer) => resolve(error ? null : answer));
+  }).catch(() => null);
+  // 检查并行，入队按同一桌面、同一 UID 的请求顺序。待机不能抢在可当房主的请求之前。
+  check.done = Promise.all([previous?.done, reply]);
+  const [, response] = await check.done;
+  if (checks.get(key) !== check) {
+    const reason = check.cancelled || '本次上线检查已撤销';
+    if (socket.connected && getConnectionBySocketId(socket.id)?.connection === desktop.connection) {
+      socket.emit('message', { type: 'info', message: '上线检查已停止：' + reason });
+    }
+    return rejected(reason);
+  }
+  checks.delete(key);
+  const current = getConnectionBySocketId(socket.id);
+  if (!socket.connected || current?.connection !== desktop.connection ||
+      current.accountId !== desktop.accountId || userAccounts[desktop.accountId] !== account ||
+      io.sockets.sockets.get(socket.id) !== socket) return rejected('目标电脑连接已变更，请重新选择');
+  if (mobile && (!mobile.connected || getConnectionBySocketId(mobile.id)?.connection !== source ||
+      resolveMobileTarget(mobile, desktop.connectionId)?.targetSocket !== socket)) return rejected('手机连接已变更');
+  if (!rooms.includes(roomConfig) || response?.ok !== true) {
+    const reason = !rooms.includes(roomConfig) ? '房间已变更，请重新上线' :
+      !response ? '目标电脑未在 6 秒内完成检查，请重试' : rideProblem(response.reasonCode);
+    const message = '未上线：' + room + '，' + reason;
+    log('上线前检查未通过：' + reason, LOG_TYPES.ONLINE, { accountId: desktop.accountId, uid, room, socketId: socket.id });
+    socket.emit('message', { type: 'error', requestType: 'ride-precheck', uid, room, message });
+    // 发起操作的手机会收到本次命令结果，避免重复提示。自动上线失败也通知正在查看这台电脑的手机。
+    notifyRideProblem(check, room, message, mobile?.id);
+    return rejected(message);
+  }
+  // 磁盘和网络检查期间权限、冻结、冷却、排队状态都可能发生变化，重新走入队判断。
+  return handleUserOnline(data, socket, mobile, true);
+}
+
 // 处理用户上线（添加到房间）
-function handleUserOnline(data, socket) {
+function handleUserOnline(data, socket, mobile = null, checked = false) {
   const { username, room: roomName, operatorAccountId, notHost } = data;
   const uid = typeof data.uid === 'number' ? String(data.uid) : data.uid;
   const memberOnly = typeof data.memberOnly === 'boolean' ? data.memberOnly : Boolean(notHost);
@@ -3422,8 +3552,8 @@ function handleUserOnline(data, socket) {
   }
 
   // 检查房间是否存在
-  const roomExists = rooms.some(room => room.name === roomName);
-  if (!roomExists) {
+  const roomConfig = rooms.find(room => room.name === roomName);
+  if (!roomConfig) {
     // 检查用户是否有创建房间的权限（只有管理员可以创建新房间）
     if (socket && !isAdmin) {
       log(`用户 ${socketData ? socketData.accountId : '未知'} 无权创建新房间 ${roomName}`, LOG_TYPES.ONLINE, { accountId: socketData ? socketData.accountId : '未知', room: roomName, reason: '无创建房间权限' });
@@ -3514,6 +3644,16 @@ function handleUserOnline(data, socket) {
     if (!notHost) {
       log(`上线被拒绝：该 UID 已在房间 ${rName} 排队`, LOG_TYPES.ONLINE, { uid, room: roomName, accountId: effectiveOperatorAccountId });
       return rejectQueueAction(socket, `该用户已在房间 ${rName} 中`);
+    }
+  }
+
+  if (!checked && socketData?.connection.supportsRidePrecheck) {
+    let previous;
+    for (const pending of RideManager.onlineChecks.values()) {
+      if (pending.socketId === socket.id && pending.uid === uid) previous = pending;
+    }
+    if (roomConfig?.mode !== 'none' || previous) {
+      return checkOnlineRide(data, socket, socketData, mobile, roomConfig, previous);
     }
   }
 
@@ -4060,7 +4200,9 @@ async function handleReceivedMessage(socket, message) {
                 })).filter(item => item.fileName && item.sha256);
               }
 
-              log(`发车准备：${ride.riders.indexOf(rider) + 1}号 ${rider.username} ${ready ? '就绪' : '未就绪'}`,
+              const result = ready ? '就绪' : '未就绪，原因：' + rideProblem(message.reasonCode);
+              if (!ready) notifyRideProblem(rider, ride.roomName, '车次 ' + rideId + ' 未自动重排，' + result);
+              log(`发车准备：${ride.riders.indexOf(rider) + 1}号 ${rider.username} ${result}`,
                 LOG_TYPES.RIDE, { uid, accountId: rider.accountId, rideId, room: ride.roomName });
 
               // 检查是否所有用户都已回复
@@ -4096,8 +4238,10 @@ async function handleReceivedMessage(socket, message) {
           const seat = ride.riders.find(r => r.uid === uid);
           if (!seat || seat.accountId !== sender.accountId || seat.socketId !== socket.id) break;
           const position = ride.riders.indexOf(seat) + 1;
-          log(`席位 ${position} 启动${success ? '成功' : '失败'}`, LOG_TYPES.RIDE, { rideId, uid, accountId: seat.accountId });
+          const result = success ? '成功' : '失败，原因：' + rideProblem(message.reasonCode);
+          log(`席位 ${position} 启动${result}`, LOG_TYPES.RIDE, { rideId, uid, accountId: seat.accountId });
           if (!success) {
+            notifyRideProblem(seat, ride.roomName, '车次 ' + rideId + ' 启动' + result);
             if (!ride.cleanupSeats.has(uid)) RideManager.clearProtection(socket.id);
             RideManager.handleRideCancel(rideId, `${position}号席位启动失败`);
           } else {
@@ -5451,7 +5595,7 @@ async function handleMobileCommand(message, socket) {
       const action = { uid: String(uid), room: roomName, operatorAccountId: socketData.accountId };
       let result;
       if (command === 'online') {
-        result = handleUserOnline({ ...action, username: username || '移动端', notHost: Boolean(notHost) }, targetSocket);
+        result = await handleUserOnline({ ...action, username: username || '移动端', notHost: Boolean(notHost) }, targetSocket, socket);
       } else {
         const queued = roomUsers.get(roomName)?.users.find(item => item.uid === action.uid);
         const active = RideManager.getRoomActiveRide(roomName)?.ride.riders.find(item => item.uid === action.uid);
@@ -5460,12 +5604,13 @@ async function handleMobileCommand(message, socket) {
         if (params.cancelledRideId !== undefined && params.cancelledRideId !== recovery?.record.rideId) {
           return emitMobileCommandError(socket, requestId, '本车自动重排已结束');
         }
-        if ((queued || active || pendingSeat)?.socketId !== targetSocket.id) {
+        const checking = RideManager.onlineChecks.has(onlineCheckKey(targetSocket.id, action.uid, roomName));
+        if (!checking && (queued || active || pendingSeat)?.socketId !== targetSocket.id) {
           return emitMobileCommandError(socket, requestId, '该用户不在所选连接的指定房间中');
         }
         result = handleUserOffline({ ...action, cancelledRideId: params.cancelledRideId, reason: '移动端手动下线' }, targetSocket);
       }
-      socket.emit('message', { type: 'mobile-command-result', data: { ...result, command, requestId, targetConnectionId } });
+      socket.emit('message', { type: 'mobile-command-result', data: { ...result, command, requestId, targetConnectionId, uid: action.uid, room: roomName } });
       break;
     }
     case 'execute-schedule':
@@ -6436,7 +6581,7 @@ async function handleUpdateRoomPermission(data, socket) {
   saveDataSync(USER_ACCOUNTS_FILE, { ...userAccounts, [accountId]: { ...account, rooms: updatedRooms } });
   account.rooms = updatedRooms;
   if (!isGranted) {
-    RideManager.stopLaunchRecoveries(seat => seat.accountId === accountId, '房间权限已移除', room);
+    RideManager.stopPendingQueues(seat => seat.accountId === accountId, '房间权限已移除', room);
     for (const [uid, pending] of RideManager.pendingOnlineRequests) {
       if (pending.accountId !== accountId) continue;
       pending.byRoom.delete(room);
@@ -6782,7 +6927,7 @@ function setupDailyOfflineTask() {
   // 执行下线任务
   async function executeOfflineTask() {
     log('开始执行每天凌晨4点的自动下线任务', LOG_TYPES.CLEANUP);
-    RideManager.stopLaunchRecoveries(() => true, '凌晨自动下线');
+    RideManager.stopPendingQueues(() => true, '凌晨自动下线');
     RideManager.pendingOnlineRequests.clear();
     // 已下发的车仍可正常结算，但清场后再取消不能恢复凌晨四点前的排队项。
     for (const ride of RideManager.activeRides.values()) ride.removedUsersCache = [];
@@ -7998,7 +8143,7 @@ io.on('connection', (socket) => {
     if (socket.authTimeout) timerManager.clearTimeout(socket.authTimeout);
     loginKeys.delete(socket.id);
     RideManager.clearProtection(socket.id);
-    RideManager.stopLaunchRecoveries(seat => seat.socketId === socket.id, '原桌面连接已断开');
+    RideManager.stopPendingQueues(seat => seat.socketId === socket.id || seat.mobileId === socket.id, '原连接已断开');
 
     // 按连接 ID 清理，管理员和普通账号可能同名。
     if (hasConnection(socket.id)) {

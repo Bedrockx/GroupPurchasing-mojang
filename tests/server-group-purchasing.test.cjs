@@ -1188,6 +1188,58 @@ async function openCancellingLaunch(t, legacy = []) {
   return { app, scheduled, rideId, manager, ack, cancel, until, fire, other };
 }
 
+test('第 15 车混合版本回放，旧端不补排，已确认清理的席位仅在保护到期恢复原房', async t => {
+  const { app, rideId, manager, ack, until, fire, other } = await openCancellingLaunch(t, ['B']);
+  app.clock.now += 51;
+  await app.send('D', { type:'ride-started',uid:'D',rideId,success:false,reasonCode:'DRAGON_START',message:'本机路径不应外传' });
+  const cancel = who => app.messages.find(m=>m.uid===who && m.data.type==='ride-cancel').data;
+  assert.equal(cancel('B').cleanup, undefined);
+  assert.equal(cancel('C').remainingMs,119949);
+  assert.ok(app.messages.some(m=>m.uid==='B'&&m.data.type==='error'&&m.data.message.includes('更新客户端')));
+  await app.send('D',{type:'ride-cleaned',uid:'D',rideId,success:false,reasonCode:'CLOSE_BGI'});
+  await ack('A');
+  await ack('C');
+  await ack('B');
+  assert.equal(manager.launchRecoveries.size,2);
+  assert.equal(app.get('roomUsers').get('测试房间').users.length,0);
+  assert.equal(app.get('rideRecords')[0].charged,false);
+  assert.ok(app.logs.some(s=>s.includes('席位 4 启动失败')&&s.includes('联机一条龙启动失败')));
+  assert.ok(app.logs.some(s=>s.includes('本机清理失败')&&s.includes('未能确认 BGI 已关闭')));
+  assert.ok(app.logs.every(s=>!s.includes('本机路径不应外传')));
+  app.clock.now = until;
+  await fire(119949);
+  await fire(119949);
+  assert.deepEqual(Array.from(other.users,u=>u.uid),['A','C']);
+  assert.deepEqual(Array.from(app.get('roomUsers').get('测试房间').users,u=>u.uid),['A','C']);
+  assert.equal(manager.launchRecoveries.size,0);
+  assert.equal(manager.recentCompletedRides.size,0);
+});
+
+test('准备拒绝只记录固定原因，原连接的同账号手机可见，其他席位不收到个人配置细节',async t=>{
+  const app=await boot(temporaryData(t));
+  const id=await app.openRide();
+  const addMobile = (account,id) => {
+    app.connect(id);
+    app.get('userConnections').get(account).connections.push({socketId:id,isMobile:true,connectionId:id});
+  };
+  addMobile('B','同账号手机');
+  addMobile('A','其他手机');
+  for(const uid of ['B','A','C','D']) {
+    await app.send(uid,{type:'ride-ready',uid,rideId:id,ready:uid==='C'||uid==='D',
+      reasonCode:uid==='B'?'UID_MISMATCH':'含路径和换行的无效原因\n模拟',message:'本机路径不应外传'});
+  }
+  const notices=app.messages.filter(m=>m.data.type==='ride-error');
+  const own=notices.find(m=>m.uid==='同账号手机').data;
+  assert.equal(own.uid,'B');
+  assert.match(own.message,/UID 与发车调度不一致/);
+  assert.ok(notices.filter(m=>m.uid!=='同账号手机').every(m=>!m.data.message.includes('UID 与发车调度不一致')));
+  assert.ok(app.logs.some(line=>line.includes('未就绪，原因：UID')||line.includes('未就绪，原因：游戏名')));
+  assert.ok(app.logs.some(line=>line.includes('未就绪，原因：客户端未提供具体原因')));
+  assert.ok(app.logs.every(line=>!line.includes('含路径和换行')&&!line.includes('本机路径不应外传')));
+  assert.equal(app.get('rideRecords')[0].charged,false);
+  assert.deepEqual(Array.from(app.get('roomUsers').get('测试房间').users,u=>u.uid),['C','D']);
+});
+
 test('启动失败后四席含失败席原时刻恢复多房，原位置及选项不变，迟到和错连接回执无效', async t => {
   const { app, rideId, manager, ack, cancel, until, fire, other } = await openCancellingLaunch(t);
   await app.send('B', { type:'user-online', uid:'B', username:'B', room:'测试房间', notHost:true });
