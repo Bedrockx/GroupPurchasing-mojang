@@ -1,10 +1,11 @@
 {
   "name": "mojang",
-  "version": "2.3.4",
+  "version": "2.3.5",
   "description": "莫酱妙妙屋",
   "author": "mno",
   "main": "main.js",
   "scripts": {
+    "prestart": "node build-process-snapshot.cjs",
     "start": "electron .",
     "build": "electron-builder",
     "build:release": "electron-builder && node copy-release-files.js"
@@ -12,6 +13,7 @@
   "build": {
     "appId": "com.mojang.app",
     "productName": "mojang",
+    "afterPack": "./build-process-snapshot.cjs",
     "icon": "icon.ico",
     "win": {
       "target": [

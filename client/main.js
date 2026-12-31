@@ -834,12 +834,20 @@ const CLOSE_BUDGET = 15000;
 const processClock = () => typeof performance === 'undefined' ? Date.now() : performance.now();
 
 function processCommand(tool, args, timeout) {
-  const file = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', tool + '.exe');
+  const file = tool === 'taskkill'
+    ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
+    : path.join(app.isPackaged ? process.resourcesPath : path.join(__dirname, 'node_modules', '.cache', 'mojang'),
+        'mojang-process-query.exe');
   return new Promise(resolve => {
     const done = (error, stdout) => {
       if (!error) return resolve({ output: stdout.toString('utf8').trim() });
-      const code = Number.isInteger(error.code) ? error.code : '未知';
-      resolve({ error: error.killed ? '超时' : '退出码 ' + code, timeout: !!error.killed });
+      if (error.killed) return resolve({ error: '超时', timeout: true });
+      if (tool === 'snapshot') {
+        const reason = { ENOENT: '缺少进程查询组件', EACCES: '查询组件启动被拒绝',
+          3: '读取系统快照失败', 4: '快照未确认当前客户端', 5: '进程归属或启动时间未确认' }[error.code];
+        if (reason) return resolve({ error: reason, unconfirmed: error.code === 5 });
+      }
+      resolve({ error: '退出码 ' + (Number.isInteger(error.code) ? error.code : '未知') });
     };
     try {
       execFile(file, args, { windowsHide: true, timeout, encoding: 'buffer', maxBuffer: 64 * 1024 }, done);
@@ -847,33 +855,7 @@ function processCommand(tool, args, timeout) {
   });
 }
 
-// 名称来自下方固定名单。只对同名候选按 PID 核实 SID，不枚举全机各进程的用户名。
-// 全部检查完成才输出一行 ASCII。查询损坏、权限不足或候选中途退出均不能当作空列表。
-function processQuery(name, both) {
-  // 最后一次只读复核从同一份系统快照筛选两项，只有候选进程才查询所属用户。
-  const source = both ? '[Diagnostics.Process]::GetProcesses()'
-    : "[Diagnostics.Process]::GetProcessesByName('" + name.slice(0, -4) + "')";
-  const script = [
-    "$ErrorActionPreference='Stop'",
-    "$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
-    "$self=[Diagnostics.Process]::GetProcessById(" + process.pid + ")",
-    both ? "$bgi=0;$game=0" : "$found=@()",
-    "foreach($p in " + source + ") {",
-    both ? "  if($p.ProcessName -notin @('BetterGI','YuanShen')){continue}" : "",
-    "  $owner=([System.Management.ManagementObject]('Win32_Process.Handle='+[char]39+$p.Id+[char]39)).GetOwnerSid()",
-    "  if($owner.ReturnValue -ne 0 -or !$owner.Sid){throw 'owner'}",
-    "  if($owner.Sid -ne $sid){continue}",
-    both ? "  if($p.ProcessName -eq 'BetterGI'){$bgi++}else{$game++};continue" : "",
-    "  $start=([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds()",
-    "  if($p.HasExited){throw 'exited'}",
-    "  $found+=([string]$p.Id+':'+$start)",
-    "}",
-    both ? "[Console]::WriteLine('PAIR:'+$self.Id+':'+$bgi+':'+$game)"
-      : "[Console]::WriteLine('OK:'+$self.Id+':'+$found.Count+':'+($found -join ','))"
-  ].join('\n');
-  return ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script];
-}
-
+// 只读组件枚举同名候选并按当前用户筛选。回包须匹配本客户端，损坏或不完整的快照不能当作空列表。
 function processSnapshot(output, both) {
   if (both) {
     const pair = /^PAIR:(\d+):(\d{1,7}):(\d{1,7})$/.exec(output);
@@ -918,15 +900,18 @@ async function closeLocalProcess(name, verifyOnly = false, expectedPid, requeste
       const start = processClock();
       const timeout = Math.min(PROCESS_TIMEOUT, remaining());
       const result = timeout > 0
-        ? await processCommand('WindowsPowerShell\\v1.0\\powershell', processQuery(name, both), timeout)
+        ? await processCommand('snapshot', [String(process.pid), both ? 'both' : name], timeout)
         : { error: '总时限已到', timeout: true };
       const snapshot = !result.error && processSnapshot(result.output, both);
       const late = result.timeout || remaining() < 0;
-      logStage(phase, verify ? ++verifyCount : attempt, start,
+      logStage('系统快照' + phase, verify ? ++verifyCount : attempt, start,
         late ? '超时' : snapshot ? '确认 ' + snapshot.size + ' 个进程' : result.error || '结果无效', late || !snapshot);
-      if (late && attempt === 1 && remaining() > 0) {
+      // 进程退出时，系统可能仍列出它，但已无法核对归属或启动时间。只给退出复核一次延迟重查。
+      const retryExit = verify && result.unconfirmed && !late;
+      if ((late || retryExit) && attempt === 1 && remaining() > 0) {
         queryRetried = true;
         if (validate && !await validate(true, remaining())) return { cancelled: true };
+        if (retryExit) await new Promise(resolve => setTimeout(resolve, Math.min(1000, Math.max(0, remaining()))));
         continue;
       }
       if (late) return failure(reason + '_TIMEOUT', phase + '超时');

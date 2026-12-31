@@ -1,6 +1,6 @@
 # 发布打包
 
-在 Windows 上安装 Node.js 和 Git。首次使用时在仓库根目录执行 `npm ci --prefix client`，安装桌面项目锁定的构建依赖。
+在 Windows 上安装 Node.js 和 Git。首次使用时在仓库根目录执行 `npm ci --prefix client`，安装桌面项目锁定的构建依赖。开发启动和 Windows x64 构建使用系统自带的 .NET Framework 4.x 编译器（Framework64 下的 csc.exe）生成只读进程查询组件。使用源码时请通过 npm start 启动，正式客户端无需现场编译。
 
 从仓库根目录执行以下命令。
 
@@ -8,11 +8,11 @@
 node .\packaging\pack.cjs
 ```
 
-也可以在其他目录向 Node 传入脚本路径。脚本从自身所在目录查找项目，只构建一次当前工作区的 Windows x64 桌面端，再用同一份 `app.asar` 生成完整包和更新包。ZIP 内的文件名用 UTF-8 保存，压缩后会检查完整性。团购的新增路线和模板需要先加入 Git，已有发布文件会取工作区当前内容。
+也可以在其他目录向 Node 传入脚本路径。脚本从自身所在目录查找项目，只构建一次当前工作区的 Windows x64 桌面端，再用同一份 `app.asar` 和进程查询组件生成完整包和更新包。ZIP 内的文件名用 UTF-8 保存，压缩后会检查完整性。团购的新增路线和模板需要先加入 Git，已有发布文件会取工作区当前内容。
 
 ## 桌面完整包
 
-`packaging/out/full/mojang-<桌面版本>-full.zip` 用于首次安装。它包含 `mojang.exe`、Electron 运行库、语言文件、`resources/app.asar`、更新器、通用配置模板和空的 `namePng/`。解压到单独目录后运行 `mojang.exe`。文件名中的版本取自 `client/package.json`。重新打包会替换同版本的完整包，并保留其他版本。构建时会使用 `client/icon.ico` 写入 exe 图标和版本信息；桌面更新包不会替换 `mojang.exe`，已有安装的 exe 图标需要通过完整包或手动替换更新。
+`packaging/out/full/mojang-<桌面版本>-full.zip` 用于首次安装。它包含 `mojang.exe`、Electron 运行库、语言文件、`resources/app.asar`、`resources/mojang-process-query.exe`、更新器、通用配置模板和空的 `namePng/`。解压到单独目录后运行 `mojang.exe`。文件名中的版本取自 `client/package.json`。重新打包会替换同版本的完整包，并保留其他版本。构建时会使用 `client/icon.ico` 写入 exe 图标和版本信息；桌面更新包不会替换 `mojang.exe`，已有安装的 exe 图标需要通过完整包或手动替换更新。
 
 ## 管理端上传
 
@@ -23,7 +23,7 @@ node .\packaging\pack.cjs
 | 用户端安装包 | `mojang.zip`，用于自动更新已有客户端 |
 | 团购安装包 | `ArtifactsGroupPurchasing.zip` |
 
-`mojang.zip` 的根目录直接包含 `resources/app.asar`、`updater.ps1` 和 `modelUser/`。更新器会将这些文件安装到已有客户端目录，复用原来的 `mojang.exe` 和运行库。首次安装请使用上方的完整包。
+`mojang.zip` 的根目录直接包含 `resources/app.asar`、`resources/mojang-process-query.exe`、`updater.ps1` 和 `modelUser/`。更新器会将这些文件安装到已有客户端目录，复用原来的 `mojang.exe` 和运行库。首次安装请使用上方的完整包。
 
 上传完成后，在管理页填写脚本输出的桌面版本和团购版本。重新打包会替换上传目录中的上一批发布文件。Git 忽略整个 `packaging/out/`。
 

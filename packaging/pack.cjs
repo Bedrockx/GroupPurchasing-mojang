@@ -41,8 +41,9 @@ function buildPackages(work, ready, fullZip) {
 
     const desktopFull = path.join(build, 'win-unpacked');
     const desktopUpdate = path.join(work, 'desktop-update');
-    const asar = path.join(desktopFull, 'resources', 'app.asar');
-    copy(asar, path.join(desktopUpdate, 'resources', 'app.asar'));
+    for (const file of ['app.asar', 'mojang-process-query.exe']) {
+        copy(path.join(desktopFull, 'resources', file), path.join(desktopUpdate, 'resources', file));
+    }
     for (const file of trackedFiles('client/updater.ps1', 'client/modelUser')) {
         const relative = file.slice('client/'.length);
         copy(path.join(repo, file), path.join(desktopUpdate, relative));
