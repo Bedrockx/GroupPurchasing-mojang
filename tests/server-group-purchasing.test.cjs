@@ -553,12 +553,149 @@ test('进度副本失败时保留旧版占位的登记时间，重启不丢证�
     await app.enter('D',2);
     app.disk.renameSync=move;
     assert.equal(app.get('placeholderRides').get(id).seats[3].registeredAt,app.clock.now);
-    assert.ok(!(await getProgress(app,id)).some(s=>s.stage==='registered'));
+    assert.equal((await getProgress(app,id)).filter(s=>s.stage==='registered').length,1);
     const next=await restartPlaceholderRide(app,1000);
     const ride=next.get('pendingCrashRides').get(id).ride;
     next.get('processCrashReports')(id);
     assert.deepEqual([...ride.crashVerdict.atFaultUids],timely ? ['B','C'] : ['A','D']);
   }
+});
+
+test('有效进场首次收件遇读写失败，判责保留原时间，重启和迟到重试均不误罚或重复入账', async t=>{
+  for (const stage of ['entered','lateEntered','arrived','handoff']) for (const fail of ['读取','写入']) {
+    for (const restart of [false,true]) {
+      const dir=temporaryData(t);
+      const app=await boot(dir);
+      const id=await app.openRide();
+      await prepare(app,id,[]);
+      if(fail==='读取') await sendStep(app,'D',id,'joining');
+      app.report('B',id);
+      app.report('C',id);
+      const deadline=app.get('pendingCrashRides').get(id).ride.crashDeadline;
+      const received=deadline-1000;
+      const at=received-100;
+      app.clock.now=received;
+      const {file}=app.get('readRideProgress')(id);
+      const op=fail==='读取'?'readFileSync':'renameSync';
+      const original=app.disk[op];
+      app.disk[op]=(...args)=>{
+        if(args[fail==='读取'?0:1]===file) throw Error('模拟进度文件暂时不可用');
+        return original(...args);
+      };
+      const payload={type:'report-ride-progress',uid:'D',rideId:id,stage,player:2,reportId:'重复补交',at};
+      await app.send('D',payload);
+      assert.equal(app.messages.at(-1).data.retryable,true);
+      app.disk[op]=original;
+      const current=restart ? await boot(dir,{now:deadline}) : app;
+      current.clock.now=deadline;
+      const ride=current.get('pendingCrashRides').get(id).ride;
+      current.get('processCrashReports')(id);
+      assert.deepEqual([...ride.crashVerdict.atFaultUids],['B','C'],[stage,fail,restart].join('/'));
+      const accounts=current.get('userAccounts');
+      assert.deepEqual(['A','B','D'].map(k=>accounts[k].points),[22,15,23]);
+      assert.deepEqual(['A','B','D'].map(k=>current.get('crashFreezeState').get(accounts[k])?.count || 0),[0,restart?0:1,0]);
+      current.clock.now+=60000;
+      await current.send('D',payload);
+      assert.equal(current.messages.at(-1).data.success,true);
+      await current.send('D',{...payload,reportId:'另一个重试号'});
+      const entries=(await getProgress(current,id)).filter(s=>s.stage===stage);
+      assert.deepEqual(entries.map(s=>[s.at,s.receivedAt,!!s.late]),[[at,received,false]]);
+      current.get('processCrashReports')(id);
+      assert.deepEqual(['A','B','D'].map(k=>accounts[k].points),[22,15,23]);
+    }
+  }
+});
+
+test('旧版本占位登记缺时间，升级只认恢复时刻，重连不得倒填截止后的未知时间',async t=>{
+  for(const before of [true,false]) for(const timely of [true,false]) {
+    const app=await startPlaceholderRide(t);
+    const id=app.rideId;
+    await app.enter('A',1);
+    await app.enter('D',2);
+    const file=app.get('PLACEHOLDER_FILE');
+    const records=JSON.parse(fs.readFileSync(file));
+    for (const row of records) for (const seat of row.seats) delete seat.registeredAt;
+    fs.writeFileSync(file,JSON.stringify(records));
+    const progress=app.get('readRideProgress')(id);
+    fs.writeFileSync(progress.file,JSON.stringify({rideId:id,steps:progress.steps.filter(s=>s.stage!=='registered')}));
+    if(before) {app.report('B',id);app.report('C',id);}
+    const restored=await restartPlaceholderRide(app,timely?20000:120000);
+    const received=restored.clock.now;
+    await restored.enter('A',1);
+    await restored.enter('D',2);
+    assert.equal(restored.ack().accepted,true);
+    if(!before){restored.report('B',id);restored.report('C',id);}
+    const ride=restored.get('pendingCrashRides').get(id).ride;
+    restored.clock.now=ride.crashDeadline;
+    restored.get('processCrashReports')(id);
+    const eligible=!before || timely;
+    assert.deepEqual([...ride.crashVerdict.atFaultUids],eligible ? ['B','C'] : ['A','D']);
+    const step=(await getProgress(restored,id)).filter(s=>s.stage==='registered');
+    assert.deepEqual(step.map(s=>[s.uid,s.receivedAt,!!s.late]),[['D',received,!eligible]]);
+  }
+});
+
+test('占位交接已过两小时清理期，主进度写入失败的及时登记仍独立保存',async t=>{
+  for(const restart of [true,false]) for(const elapsed of [7199000,7201000]) {
+    const expirations=[];
+    const app=await startPlaceholderRide(t,false,{onTimeout(fn,ms){if(ms===7200000) expirations.push(fn);}});
+    const id=app.rideId;
+    await app.enter('A',1);
+    const rename=app.disk.renameSync;
+    app.disk.renameSync=(from,to)=>{
+      if(path.dirname(to)===app.get('rideProgressDir')) throw Error('模拟登记副本失败');
+      rename(from,to);
+    };
+    await app.enter('D',2);
+    app.disk.renameSync=rename;
+    app.clock.now+=elapsed;
+    if(elapsed>7200000){for(const fn of expirations) fn();await new Promise(setImmediate);}
+    app.report('B',id);
+    app.report('C',id);
+    app.clock.now+=120000;
+    if(elapsed<7200000){for(const fn of expirations) fn();await new Promise(setImmediate);}
+    assert.equal(app.get('placeholderRides').has(id),false);
+    const current=restart?await restartPlaceholderRide(app):app;
+    const ride=current.get('pendingCrashRides').get(id).ride;
+    current.get('processCrashReports')(id);
+    assert.deepEqual([...ride.crashVerdict.atFaultUids],['B','C']);
+    assert.equal((await getProgress(current,id)).filter(s=>s.stage==='registered').length,1);
+  }
+});
+
+test('入场进度与备用收件记录同时写失败时不按缺报扣分，恢复后只补写原始收件时间一次',async t=>{
+  let restarts=0;
+  const app=await boot(temporaryData(t),{execFile(_cmd,_args,done){restarts++;done(null,'','');}});
+  const id=await app.openRide();
+  await prepare(app,id,[]);
+  app.report('B',id);
+  app.report('C',id);
+  const ride=app.get('pendingCrashRides').get(id).ride;
+  const before=JSON.stringify(app.get('userAccounts'));
+  const append=app.disk.appendFileSync,rename=app.disk.renameSync;
+  app.disk.appendFileSync=()=>{throw Error('备用收件写入失败');};
+  app.disk.renameSync=(from,to)=>{
+    if(path.dirname(to)===app.get('rideProgressDir')) throw Error('主进度写入失败');
+    rename(from,to);
+  };
+  const received=ride.crashDeadline-1000;
+  app.clock.now=received;
+  assert.equal((await sendStep(app,'D',id,'entered',2)).retryable,true);
+  app.clock.now+=2000;
+  assert.equal((await sendStep(app,'D',id,'entered',2)).retryable,true);
+  app.get('processCrashReports')(id);
+  assert.equal(ride.crashVerdict,undefined);
+  assert.equal(JSON.stringify(app.get('userAccounts')),before);
+  await app.get('executeServerRestart')();
+  assert.equal(restarts,0);
+  app.disk.appendFileSync=append;
+  app.disk.renameSync=rename;
+  await app.get('saveAllData')();
+  assert.equal(app.get('pendingEntryReceipts').size,0);
+  app.get('processCrashReports')(id);
+  assert.deepEqual([...ride.crashVerdict.atFaultUids],['B','C']);
+  const entries=await getProgress(app,id);
+  assert.deepEqual(entries.map(s=>[s.uid,s.receivedAt,!!s.late]),[['D',received,false]]);
 });
 
 test('进度损坏时暂停判责，仅保留一次重试，恢复后按原截止时间核对且不重复扣分', async t=>{
