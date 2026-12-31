@@ -4127,10 +4127,11 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
         
         // 文件指令、用户点击和联机启动都可发起关闭。切换一条龙前要等已交出的关闭操作结束。
         const pendingProgramCloses = new Map();
+        let programCloseSequence = 0;
 
         function rememberCloseResult(ride, name, result) {
             const closed = result === true || result?.closed === true;
-            if (ride) {
+            if (ride && (name !== 'YuanShen.exe' || ride.closeGame !== false)) {
                 if (result?.queryRetried) ride.queryRetried = true;
                 if (result?.reasonCode === 'BGI_CHANGED' || result?.reasonCode === 'GAME_CHANGED') {
                     ride.cleanupBlocker = result.reasonCode;
@@ -4162,6 +4163,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                 return rememberCloseResult(ride, name, false);
             }
             if (verifyOnly) {
+                if (bgi) ride.bgiCheckSequence = pendingProgramCloses.size ? -1 : programCloseSequence;
                 addLog('重新确认' + label + '是否已退出', 'info');
                 try {
                     const result = await window.electronAPI.closeProcess(name, true, expectedPid, ride.closeRequestedAt, ride.validateClose, both);
@@ -4186,11 +4188,33 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                         return false;
                     })
                     .finally(() => pendingProgramCloses.delete(name));
+                programCloseSequence++;
                 pendingProgramCloses.set(name, closing);
             }
+            if (bgi && ride) ride.bgiCheckSequence = pendingProgramCloses.has('YuanShen.exe') ? -1 : programCloseSequence;
             // 按钮、手机或文件指令也能在启动后、取消清理中发现进程更换。直到清理回执前都归本车。
             const owner = ride || preparedRide || (launchRecovery?.generation === loginGeneration && launchRecovery.cleanupRide);
             return rememberCloseResult(owner, name, await pendingProgramCloses.get(name));
+        }
+
+        // 独立关闭可能与末次查询交错。先等已知请求，结果过期时只再核一次，不能无限追查。
+        async function confirmProgramCloses(state, closeGame, checkActive, verify) {
+            for (let pass = 0; pass < 2; pass++) {
+                const waiting = Array.from(pendingProgramCloses);
+                for (const [name, pending] of waiting) {
+                    rememberCloseResult(state, name, await pending);
+                    checkActive();
+                }
+                if (pendingProgramCloses.size) continue;
+                const sequence = programCloseSequence;
+                if (state.cleanupBlocker || !state.bgiClosed || (closeGame && !state.gameClosed)) return sequence;
+                if (closeGame || waiting.length || state.bgiCheckSequence !== sequence) {
+                    await verify();
+                    checkActive();
+                }
+                if (programCloseSequence === sequence && !pendingProgramCloses.size) return sequence;
+            }
+            return -1;
         }
 
         // 关闭BGI
@@ -4533,6 +4557,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             const sourceRide = currentRideIdentifier;
             const bgiFolder = getBgiFolderPath();
             const state = ride || {};
+            state.closeGame = closeGame;
             state.closeRequestedAt = Date.now();
             const originalSchedule = schedule && JSON.parse(JSON.stringify(schedule));
             let retried = false;
@@ -4582,19 +4607,15 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             if (closeGame) {
                 await closeBeforeLaunch('YuanShen.exe');
                 checkActive();
-                // 一次取样复核两个已关目标，不能用旧确认覆盖中途另开的进程。
-                await closeBeforeLaunch('BetterGI.exe', true);
-                checkActive();
             }
-            // 等待原神退出时，文件指令仍可能再次要求关闭 BGI。等候期间收到取消就不提交启动。
-            while (pendingProgramCloses.size) {
-                const [name, pending] = pendingProgramCloses.entries().next().value;
-                const closed = rememberCloseResult(state, name, await pending);
-                checkActive();
-                if (!closed) throw closeFailed(name);
+            const verified = await confirmProgramCloses(state, closeGame, checkActive,
+                () => closeBeforeLaunch('BetterGI.exe', closeGame));
+            checkActive();
+            if (verified !== programCloseSequence || pendingProgramCloses.size) {
+                throw Object.assign(new Error(RIDE_PROBLEMS.CLOSE_PENDING), { reasonCode: 'CLOSE_PENDING' });
             }
-            if (state.cleanupBlocker || state.bgiClosed === false) throw closeFailed('BetterGI.exe');
-            if (state.gameClosed === false) throw closeFailed('YuanShen.exe');
+            if (state.cleanupBlocker || !state.bgiClosed) throw closeFailed('BetterGI.exe');
+            if (closeGame && !state.gameClosed) throw closeFailed('YuanShen.exe');
             // 一旦启动交给主进程，即使调用报错也不能再沿用之前的关闭结果。
             if (ride) {
                 ride.startRequested = true;
@@ -6723,7 +6744,9 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             updateOnlineList();
             addLog(`正在清理取消车，${closeGame ? '同时关闭' : '保留'}原神，原保护剩余 ${Math.ceil(delay / 1000)} 秒`, 'info');
 
-            const previouslyClosed = !ride.startRequested && ride.bgiClosed === true;
+            ride.closeGame = closeGame;
+            if (!closeGame && ride.cleanupBlocker === 'GAME_CHANGED') delete ride.cleanupBlocker;
+            if (ride.bgiClosed) delete ride.bgiCheckSequence;
             // 已经交给主进程的启动不能中途撤回。等其返回再清理，避免先关后开。
             if (activeDragonLaunch) await activeDragonLaunch.catch(() => {});
             clearTimeout(dragonTimer);
@@ -6736,27 +6759,21 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                 // 取消可能恰好落在关闭旧进程的等待中。只复用本车已确认的关闭，不能跨过启动调用。
                 const reuse = !ride.startRequested;
                 // 等待期间别的关闭也可能更换进程。先收齐结果，再决定能否沿用本车的关闭确认。
-                while (pendingProgramCloses.size) {
-                    const [name, pending] = pendingProgramCloses.entries().next().value;
+                for (const [name, pending] of Array.from(pendingProgramCloses)) {
                     rememberCloseResult(ride, name, await pending);
                     if (recovery.generation !== loginGeneration) return;
                 }
+                if (pendingProgramCloses.size) { reasonCode = 'CLOSE_PENDING'; return; }
                 if (ride.cleanupBlocker) { reasonCode = ride.cleanupBlocker; return; }
                 if (!(reuse && ride.bgiClosed)) await closeBGI(ride);
                 if (recovery.generation !== loginGeneration) return;
                 if (closeGame && !(reuse && ride.gameClosed)) await closeGenshin(true, ride);
-                // 最后一次关闭期间也可能有另一目标的独立请求。全部完成后再报告最终状态。
-                while (pendingProgramCloses.size) {
-                    const [name, pending] = pendingProgramCloses.entries().next().value;
-                    rememberCloseResult(ride, name, await pending);
-                    if (recovery.generation !== loginGeneration) return;
-                }
-                if (ride.bgiClosed && !ride.cleanupBlocker && (closeGame ? ride.gameClosed : previouslyClosed)) {
-                    // 旧确认不能跨过另一程序的清理或取消等待。新出现的进程只能阻断重排。
-                    await closeProgram('BetterGI.exe', ride, closeGame);
-                    if (recovery.generation !== loginGeneration) return;
-                    if (pendingProgramCloses.size) { reasonCode = 'CLOSE_PENDING'; return; }
-                }
+                if (recovery.generation !== loginGeneration) return;
+                const verified = await confirmProgramCloses(ride, closeGame, () => {
+                    if (recovery.generation !== loginGeneration) throw new Error('账号已变更');
+                }, () => closeProgram('BetterGI.exe', ride, closeGame));
+                if (recovery.generation !== loginGeneration) return;
+                if (verified !== programCloseSequence || pendingProgramCloses.size) { reasonCode = 'CLOSE_PENDING'; return; }
                 const bgiClosed = ride.bgiClosed === true;
                 const gameClosed = !closeGame || ride.gameClosed === true;
                 success = !ride.cleanupBlocker && bgiClosed && gameClosed;
