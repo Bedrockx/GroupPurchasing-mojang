@@ -188,6 +188,18 @@
         .admin-ride-verdict { border-left: 0.1875rem solid #5bace1; background: #f1f8ff; border-radius: 0.25rem; padding: 0.375rem 0.75rem; margin-top: 0.5625rem; }
         .admin-ride-verdict p { margin: 0.125rem 0; }
         .admin-ride-verdict strong { color: #195986; }
+        .ride-progress { margin-top: 0.5rem; color: #244d6b; font-size: 0.8125rem; }
+        .ride-progress summary { color: #185882; font-size: 0.875rem; font-weight: 600; cursor: pointer; padding-block: 0.25rem; }
+        .ride-progress-body { border: 0.0625rem solid #c7dff0; background: #f9fcff; border-radius: 0.4375rem; padding: 0.5rem 0.75rem; }
+        .ride-progress-row { display: grid; grid-template-columns: 8.75rem minmax(7rem, 1fr) 3.5rem minmax(9rem, 1.5fr); align-items: center; gap: 0.25rem 0.5rem; border-top: 0.0625rem solid #dfecf5; padding-block: 0.375rem; overflow-wrap: anywhere; }
+        .ride-progress-row time { font-variant-numeric: tabular-nums; }
+        .ride-progress-row small { display: block; color: #52718a; font-size: 0.75rem; }
+        .ride-progress-row strong { color: #195986; }
+        .ride-progress-note { color: #52718a; margin-bottom: 0.375rem; }
+        @media (max-aspect-ratio: 1/1) {
+            .ride-progress-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); }
+            .ride-progress-row strong { grid-column: 1; }
+        }
         .admin-ride-report { border-radius: 0.4375rem; border: 0.0625rem solid #c7dff0; background: #f9fcff; padding: 0.5625rem 0.75rem; margin: 0.375rem 0 0; }
         .admin-ride-toggle { display: flex; align-items: center; gap: 0.375rem; background: none; border: 0; color: #185882; font-weight: 600; padding: 0.1875rem 0; font-size: 0.875rem; cursor: pointer; }
         .log-pager, .log-filters, .log-commands { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
@@ -3445,12 +3457,15 @@ mHnMmWdQ01asVLBAy7bInh0C9Y8BDB2aYGZI5MhciqSGPVsBntOCN5q5sW5hYLPDFg85EBm9UIlLnVVE
                             if (current()) showAlertModal('错误', '下载日志解压失败，请重试');
                         });
                     } else downloadFile(data.fileName, data.content);
+                } else if (data.type === 'ride-progress') {
+                    showRideProgress(data);
                 } else if (data.type === 'ride-records') {
                     // 日文件异步读取时，旧日期的响应可能晚于当前日期。
                     if (data.date && data.date !== document.getElementById('ride-record-date').value) return;
                     // 处理发车记录
                     // 保存原始数据用于筛选
                     window.rideRecordsData = data.data || [];
+                    rideProgressAvailable = data.supportsRideProgress === true;
                     
                     // 更新房间筛选列表
                     updateRideRoomFilter(window.rideRecordsData);
@@ -4469,11 +4484,76 @@ mHnMmWdQ01asVLBAy7bInh0C9Y8BDB2aYGZI5MhciqSGPVsBntOCN5q5sW5hYLPDFg85EBm9UIlLnVVE
                     </div>
                     ${verdictHTML ? '<div class="admin-ride-verdict">' + verdictHTML + '</div>' : ''}
                     ${crashReportHTML}
+                    ${rideProgressAvailable ? `<details id="ride-progress-${originalIndex}" class="ride-progress"
+                        ontoggle="loadRideProgress(this, ${originalIndex})">
+                        <summary>单车进度</summary>
+                        <div class="ride-progress-body" aria-live="polite"></div>
+                    </details>` : ''}
                 `;
                 container.appendChild(recordDiv);
             });
         }
         
+        // 展开时只请求这一车，收起或重新筛选后不接收旧响应。
+        let rideProgressAvailable = false;
+        let rideProgressSequence = 0;
+        function loadRideProgress(panel, index) {
+            clearTimeout(panel.progressTimer);
+            panel.progressRequest = null;
+            const rideId = window.rideRecordsData?.[index]?.rideId;
+            if (!panel.open || !rideId || !rideProgressAvailable) return;
+            const body = panel.lastElementChild;
+            const requestId = ++rideProgressSequence;
+            panel.progressRequest = requestId;
+            body.textContent = '正在读取单车进度…';
+            if (!sendAdminMessage({ type: 'get-ride-progress', rideId, requestId })) {
+                body.textContent = '连接已断开，请重连后重新展开';
+                return;
+            }
+            panel.progressTimer = setTimeout(() => {
+                if (panel.progressRequest !== requestId) return;
+                panel.progressRequest = null;
+                body.textContent = '读取超时，请重新展开';
+            }, 10000);
+        }
+
+        function showRideProgress(data) {
+            const index = window.rideRecordsData?.findIndex(record => record.rideId === data.rideId);
+            if (!(index >= 0)) return;
+            const panel = document.getElementById('ride-progress-' + index);
+            if (!panel?.open || !Number.isSafeInteger(data.requestId) || panel.progressRequest !== data.requestId) return;
+            clearTimeout(panel.progressTimer);
+            panel.progressRequest = null;
+            const body = panel.lastElementChild;
+            if (!data.success || !Array.isArray(data.steps)) {
+                body.textContent = '进度读取失败，请重新展开';
+                return;
+            }
+            const riders = window.rideRecordsData[index].riders || [];
+            const steps = data.steps.filter(step => Number.isSafeInteger(step?.seat) && step.seat > 0 &&
+                String(riders[step.seat - 1]?.uid) === step.uid && Number.isFinite(step.at) && Number.isFinite(step.receivedAt));
+            if (!steps.length) {
+                body.textContent = '本车暂无进度报告，缺少记录不代表缺席。';
+                return;
+            }
+            const formatTime = ms => {
+                const t = new Date(ms + 8 * 3600000);
+                return Number.isFinite(t.getTime()) ? t.toISOString().slice(5, 19).replace('T', ' ') : '时间未知';
+            };
+            steps.sort((a, b) => a.at - b.at || a.receivedAt - b.receivedAt);
+            const rows = steps.map(step => {
+                const rider = riders[step.seat - 1];
+                const player = [2, 3, 4].includes(step.player) ? step.player + 'P' : '—';
+                const received = Math.abs(step.receivedAt - step.at) > 5000 ? '<small>收件 ' + formatTime(step.receivedAt) + '</small>' : '';
+                return `<div class="ride-progress-row">
+                    <time>${formatTime(step.at)}${received}</time>
+                    <span>席位 ${step.seat} · ${userText(rider.username || rider.accountId)}<small>UID ${escapeHtml(step.uid)}</small></span>
+                    <strong>${player}</strong><span>${escapeHtml(step.label)}${step.late ? '<small>收证结束后收到，仅供排查</small>' : ''}</span>
+                </div>`;
+            }).join('');
+            body.innerHTML = '<div class="ride-progress-note">北京时间 · 匹配席位 · 游戏内位置 · 事件。归责以最终结论为准。</div>' + rows;
+        }
+
         // 清除发车记录筛选
         function clearRideFilters() {
             document.getElementById('ride-filter-room').value = 'all';

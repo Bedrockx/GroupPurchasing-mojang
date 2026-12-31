@@ -12,6 +12,8 @@ other/
 
 # 敏感数据（含明文密码/真实用户信息，不应上传）
 server/data/
+server/rideRecords/progress/
+js/ArtifactsGroupPurchasing/ride-progress.json
 client/config.json
 js/AAA-Artifacts-Bulk-Supply/CDInfo/
 js/AAA-Artifacts-Bulk-Supply/records/

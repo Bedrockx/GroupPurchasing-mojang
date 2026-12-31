@@ -393,6 +393,7 @@ const VERSIONS_FILE = path.join(DATA_DIR, 'versions.json');
 const ADMIN_ACCOUNTS_FILE = path.join(DATA_DIR, 'adminAccounts.json');
 const logDir = path.join(__dirname, 'log');
 const rideRecordsDir = path.join(__dirname, 'rideRecords');
+const rideProgressDir = path.join(rideRecordsDir, 'progress');
 const gainRecordsDir = path.join(__dirname, 'gainRecords');
 
 const MAX_UPLOAD_SIZE = 500 * 1024 * 1024;
@@ -683,6 +684,7 @@ const RideManager = {
     if (!recovery || recovery.cleaned || recovery.record.rideId !== rideId || typeof success !== 'boolean' ||
         recovery.seat.socketId !== socket.id || !sender || sender.isAdmin || sender.connection.isMobile ||
         sender.accountId !== recovery.seat.accountId) return;
+    recordDesktopStep(rideId, uid, true, success, message.reasonCode);
     if (!success) {
       const reason = '本机清理失败：' + rideProblem(message.reasonCode);
       notifyRideProblem(recovery.seat, recovery.record.roomName, '车次 ' + rideId + ' 未自动重排，' + reason);
@@ -1171,7 +1173,15 @@ function handlePlaceholder(socket, message) {
       const remaining = message.remainingMs;
       if (!isHost && (!Number.isFinite(remaining) || remaining <= 0 || remaining > PLACEHOLDER_MS)) return reply(false);
       if (!commitProgress({ player, until: isHost ? 0 : Date.now() + remaining })) return;
-      if (!isHost) schedulePlaceholderTimeout(seat);
+      if (!isHost) {
+        schedulePlaceholderTimeout(seat);
+        // 旧版桌面也能登记占位，服务端保留其确认时间，不能只依赖新版脚本。
+        try {
+          const ride = progressRide(rideId);
+          const index = ride?.riders.findIndex(r => r.accountId === seat.accountId && String(r.uid) === String(uid));
+          if (index > 0) saveRideStep(ride, index, { stage: 'registered', player, label: '服务端已登记占位', at: Date.now() });
+        } catch (error) { handleError(error, 'recordPlaceholderStep'); }
+      }
       log(isHost ? '房主已声明支持占位通知' : `已登记游戏内 ${player}P 占位`, LOG_TYPES.RIDE, context);
     }
     seat.socketId = socket.id;
@@ -2313,6 +2323,7 @@ function handleUserLogin(data, socket) {
             socket.emit('message', {
               type: 'login-success',
               supportsReportAck: true,
+              supportsRideProgress: true,
               isAdmin: false,
               accountId: accountId,
               username: account.username,
@@ -4250,6 +4261,7 @@ async function handleReceivedMessage(socket, message) {
           const seat = ride.riders.find(r => r.uid === uid);
           if (!seat || seat.accountId !== sender.accountId || seat.socketId !== socket.id) break;
           const position = ride.riders.indexOf(seat) + 1;
+          recordDesktopStep(rideId, uid, false, success, message.reasonCode);
           const result = success ? '成功' : '失败，原因：' + rideProblem(message.reasonCode);
           log(`席位 ${position} 启动${result}`, LOG_TYPES.RIDE, { rideId, uid, accountId: seat.accountId });
           if (!success) {
@@ -4402,6 +4414,12 @@ async function handleReceivedMessage(socket, message) {
           break;
         case 'download-log-file':
           await handleDownloadLogFile(message, socket);
+          break;
+        case 'report-ride-progress':
+          handleRideProgress(message, socket);
+          break;
+        case 'get-ride-progress':
+          handleGetRideProgress(message, socket);
           break;
         case 'report-crash':
           handleReportCrash(message, socket);
@@ -5300,6 +5318,7 @@ async function checkAndHandleRideInternal(roomName, retry = 0) {
           rideId: rideId,
           seatUid: rider.uid,
           placeholderProtocol: 1,
+          progressProtocol: 1,
           rideInfo: rideInfo,
           rideIdentifier: rideId // 发送发车标识给客户端
         });
@@ -5889,6 +5908,125 @@ function getOrCreateGainRecords(dateStr) {
 function getTodayDateStr() {
   // 北京时间四点等于 UTC 前一日二十点；平移后用 UTC 日历读取业务日期。
   return new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+// 进度按车另存，不重写当天账本、不下发到个人列表。进度本身不会触发炸车收证。
+const RIDE_STEPS = Object.freeze({
+  started: { role: 'all', label: '团购脚本启动' },
+  waiting: { role: 'host', label: '开始等队员进入' },
+  joining: { role: 'guest', label: '开始进入房主世界' },
+  requested: { role: 'guest', label: '已点击申请加入' },
+  entered: { role: 'guest', label: '已识别入场', player: true },
+  lateEntered: { role: 'guest', label: '超时后识别到入场', player: true },
+  playerMismatch: { role: 'guest', label: '入场后队伍编号未能复核' },
+  full: { role: 'host', label: '已确认人数到齐' },
+  fullRechecked: { role: 'host', label: '超时复核确认全员到齐' },
+  waitTimeout: { role: 'host', label: '等待队员进入超时' },
+  joinTimeout: { role: 'guest', label: '进入房主世界超时' },
+  arrived: { role: 'guest', label: '已确认占位到位', player: true },
+  arrivalUnknown: { role: 'guest', label: '占位路线结束，未确认到位', player: true },
+  ready: { role: 'host', label: '已确认队员到位', player: true },
+  readyTimeout: { role: 'host', label: '等待队员到位超时' },
+  kicked: { role: 'host', label: '已确认踢出', player: true },
+  cleared: { role: 'host', label: '已确认清场' },
+  clearUnknown: { role: 'host', label: '未能确认清场' },
+  left: { role: 'guest', label: '已检测到返回单人世界', player: true },
+  holdTimeout: { role: 'guest', label: '占位等待达到 90 分钟', player: true },
+  handoff: { role: 'guest', label: '客户端已接管占位', player: true },
+  released: { role: 'guest', label: '收到房主清场通知', player: true },
+  launchAfter: { role: 'guest', label: '已启动占位后的一条龙', player: true },
+  afterFailed: { role: 'guest', label: '占位后的一条龙启动失败', player: true },
+  finished: { role: 'all', label: '团购流程结束' },
+  stopped: { role: 'all', label: '团购流程异常收尾' },
+  interrupted: { role: 'all', label: '团购脚本中断' },
+});
+
+function progressRide(rideId) {
+  if (typeof rideId !== 'string' || !/^\d{4}-\d{2}-\d{2}-.+-\d+$/.test(rideId)) return null;
+  return pendingCrashRides.get(rideId)?.ride || rideRecords.find(record => record.rideId === rideId) ||
+    readRideDay(path.join(rideRecordsDir, rideId.slice(0, 10) + '.json')).find(record => record.rideId === rideId);
+}
+
+function readRideProgress(rideId) {
+  const key = crypto.createHash('sha256').update(rideId).digest('hex');
+  const file = path.join(rideProgressDir, rideId.slice(0, 10) + '-' + key + '.json');
+  let data;
+  try { data = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return { file, steps: [] };
+    throw error;
+  }
+  if (data?.rideId !== rideId || !Array.isArray(data.steps) || data.steps.some(item =>
+      !Number.isInteger(item?.seat) || typeof item.uid !== 'string' || typeof item.stage !== 'string' ||
+      !Number.isSafeInteger(item.at) || !Number.isSafeInteger(item.receivedAt))) throw new Error('团购进度格式无效');
+  return { file, steps: data.steps };
+}
+
+function saveRideStep(ride, seat, step) {
+  const { rideId } = ride;
+  const { uid, accountId } = ride.riders[seat];
+  const { file, steps } = readRideProgress(rideId);
+  // 同席的同一节点只认第一次。房主可逐个确认多个不同 P 位。
+  if (steps.some(item => item.seat === seat + 1 && item.stage === step.stage &&
+      (!['ready', 'kicked'].includes(step.stage) || item.player === step.player))) return;
+  const entry = { seat: seat + 1, uid: String(uid), ...step, receivedAt: Date.now() };
+  if (ride.status === 'crashed' || (ride.crashDeadline && entry.receivedAt >= ride.crashDeadline)) entry.late = true;
+  fs.mkdirSync(rideProgressDir, { recursive: true });
+  saveDataSync(file, { rideId, steps: [...steps, entry] });
+  const player = step.player ? '，游戏内 ' + step.player + 'P' : '';
+  log(`团购进度：匹配席位 ${entry.seat}${player}，${step.label}，发生时间=${new Date(step.at).toISOString()}${entry.late ? '，收证结束后收到' : ''}`,
+    LOG_TYPES.RIDE, { rideId, uid, accountId });
+}
+
+// 启动及清理回执由服务端记录，诊断写入失败不改变发车或重排结果。
+function recordDesktopStep(rideId, uid, cleanup, success, reasonCode) {
+  try {
+    const ride = progressRide(rideId);
+    const seat = ride?.riders.findIndex(rider => String(rider.uid) === String(uid));
+    if (!(seat >= 0)) return;
+    const action = cleanup ? '取消车清理' : '一条龙启动';
+    const label = action + (success ? '已确认' : '失败，' + rideProblem(reasonCode));
+    saveRideStep(ride, seat, { stage: cleanup ? 'cleanup' : 'launch', label, at: Date.now() });
+  } catch (error) { handleError(error, 'recordDesktopStep'); }
+}
+
+function handleRideProgress(message, socket) {
+  const { rideId, uid, stage, at, player, reportId } = message;
+  const reply = (ok, text, retry) => replyReport(socket, reportId, ok, text, retry);
+  try {
+    const sender = requireAuthenticated(socket);
+    if (!sender || sender.isAdmin || sender.connection.isMobile || !reportId || !validReportId(reportId) ||
+        typeof uid !== 'string' || typeof stage !== 'string' || !Object.hasOwn(RIDE_STEPS, stage)) {
+      return reply(false, '团购进度身份或节点无效');
+    }
+    const ride = progressRide(rideId);
+    const seat = ride?.riders.findIndex(rider => rider.accountId === sender.accountId && String(rider.uid) === uid);
+    if (!(seat >= 0) || !isOriginalRideAccount(ride, sender.accountId)) return reply(false, '无法验证团购进度席位');
+    const rule = RIDE_STEPS[stage];
+    if ((rule.role === 'host' && seat !== 0) || (rule.role === 'guest' && seat === 0) ||
+        (rule.player ? ![2, 3, 4].includes(player) : player !== undefined) ||
+        !Number.isSafeInteger(at) || Math.abs(at - ride.createdAt) > 24 * 60 * 60 * 1000) {
+      return reply(false, '团购进度与席位、时间或队伍编号不符');
+    }
+    saveRideStep(ride, seat, { stage, label: rule.label, at, ...(rule.player ? { player } : {}) });
+    reply(true, '团购进度已记录');
+  } catch (error) {
+    handleError(error, 'handleRideProgress');
+    reply(false, '团购进度暂未写入', true);
+  }
+}
+
+function handleGetRideProgress({ rideId, requestId }, socket) {
+  if (!requireAdmin(socket)) return;
+  const reply = { type: 'ride-progress', rideId, requestId };
+  try {
+    if (!progressRide(rideId)) return socket.emit('message', { ...reply, success: false });
+    const { steps } = readRideProgress(rideId);
+    socket.emit('message', { ...reply, success: true, steps });
+  } catch (error) {
+    handleError(error, 'handleGetRideProgress');
+    socket.emit('message', { ...reply, success: false });
+  }
 }
 
 // 回执仅在报告落盘后确认。旧客户端继续接收原有成功/错误消息。
@@ -6946,6 +7084,7 @@ function setupDailyOfflineTask() {
 
     // 清除60天前的日志和发车记录文件
     cleanupOldFiles();
+    cleanupOldRecords(rideProgressDir, 42);
 
     // 遍历所有房间和用户，执行下线操作
     for (const [roomName, room] of roomUsers.entries()) {
@@ -7845,7 +7984,7 @@ async function handleGetRideRecords(data, socket) {
       if (getRideDateString(ride.createdAt) === date) records.set(ride.rideId, ride);
     }
     socket.emit('message', {
-      type: 'ride-records', date,
+      type: 'ride-records', date, supportsRideProgress: true,
       data: Array.from(records.values(), ({ pointEntries, ...record }) => record)
     });
     log(`发送 ${date} 的发车记录给管理员，共 ${records.size} 条`, LOG_TYPES.DEBUG);

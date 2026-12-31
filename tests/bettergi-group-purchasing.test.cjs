@@ -399,6 +399,96 @@ function placeholderScript(options = {}, position = '2') {
     return { ...app, match, commands, steps, state };
 }
 
+function withProgress(options = {}, position = '2') {
+    const app = placeholderScript({placeholderEndOneDragon: '', ...options}, position);
+    const { match, ctx } = app;
+    match.progressChannel = '本车进度通道';
+    const snapshots = [];
+    const write = ctx.file.writeText;
+    ctx.file.writeText = (file, data) => {
+        if (file !== 'ride-progress.json') return write(file, data);
+        snapshots.push(JSON.parse(data));
+        return true;
+    };
+    return { ...app, snapshots, stages: () => snapshots.at(-1).steps.map(step => step.stage) };
+}
+
+test('团购进度与控制文件互不覆盖，匹配二号席实际三号位，首写失败后补全节点', async () => {
+    for (const arrived of [true,false]) {
+        const {ctx, run, commands, snapshots, stages} = withProgress();
+        const signs = [3,3,0,0];
+        ctx.getPlayerSign = () => signs.shift() ?? 0;
+        if (!arrived) ctx.genshin.getPositionFromMap = () => null;
+        const write = ctx.file.writeText;
+        let first = true;
+        ctx.file.writeText = (file, data) => {
+            if (file === 'ride-progress.json' && first) { first = false; return false; }
+            return write(file, data);
+        };
+        await run('runMain()');
+        assert.deepEqual(stages(),['started','joining','entered',arrived?'arrived':'arrivalUnknown','left','finished']);
+        const final = snapshots.at(-1);
+        assert.equal(final.uid,'100000002');
+        assert.equal(final.rideIdentifier,'测试车次');
+        assert.equal(final.channel,'本车进度通道');
+        assert.equal(final.steps[2].player,3);
+        assert.equal(final.steps[3].player,3);
+        assert.deepEqual(commands.map(c=>c.command),['placeholder-declare']);
+        assert.ok(final.steps.every(step=>Number.isSafeInteger(step.at)));
+    }
+});
+
+test('队员超时后识别到自己实际已进场，保留超时和恢复两个节点，不报炸车',async()=>{
+    const {ctx, run, commands, stages} = withProgress();
+    const signs=[0,0,3,0,0];
+    ctx.getPlayerSign=()=>signs.shift() ?? 0;
+    ctx.waitForMainUI=()=>{ctx.sleep(600001);return true;};
+    await run('runMain()');
+    assert.deepEqual(stages(),['started','joining','requested','joinTimeout','lateEntered','arrived','left','finished']);
+    assert.equal(run('crashType'),null);
+    assert.ok(commands.every(c=>c.command!=='report-crash'));
+});
+
+test('队伍编号失配的中断可追溯，控制指令和脚本取消不会被伪造成正常结束',async()=>{
+    const {ctx, run, commands, stages}=withProgress();
+    const signs=[3,0,0,0];
+    ctx.getPlayerSign=()=>signs.shift() ?? 0;
+    await assert.rejects(run('runMain()'),/不记录占位成功/);
+    assert.deepEqual(stages(),['started','joining','entered','playerMismatch','interrupted']);
+    assert.deepEqual(commands.map(c=>c.command),['placeholder-declare']);
+});
+
+test('房主等待入场与到位超时分别留证，原先不触发炸车收证的到位超时仍不触发',async()=>{
+    const {ctx,run,stages,commands}=withProgress({},'1');
+    ctx.getPlayerSign=()=>1;
+    ctx.captureGameRegion=()=>({find:()=>({isExist:()=>true}),dispose:noop});
+    ctx.findTotalNumber=()=>2;
+    ctx.waitForMainUI=()=>ctx.sleep(601000);
+    ctx.collectHostEvidence=()=>({enteredUids:['100000002'],missingUids:['100000003','100000004']});
+    ctx.processArtifacts=ctx.mora=()=>0;
+    ctx.runGroupPurchasing=noop;
+    await run('runMain()');
+    assert.ok(stages().includes('waiting'));
+    assert.ok(stages().includes('waitTimeout'));
+    assert.equal(stages().at(-1),'stopped');
+    assert.equal(run('crashType'),'waitForExpectedPlayers');
+    assert.deepEqual(commands.map(c=>c.command),['placeholder-declare']);
+    run("skipRunning=false;crashType=null");
+    ctx.getPlayerSign=()=>1;
+    ctx.findTotalNumber=()=>4;
+    ctx.captureGameRegion=()=>({find:()=>({isExist:()=>false}),dispose:noop});
+    ctx.genshin.moveMapTo=ctx.genshin.setBigMapZoomLevel=noop;
+    const host=withProgress({},'1');
+    host.run("rideProgress={steps:[]}");
+    Object.assign(host.ctx,{getPlayerSign:ctx.getPlayerSign,findTotalNumber:ctx.findTotalNumber,
+        captureGameRegion:ctx.captureGameRegion,genshin:ctx.genshin});
+    await host.ctx.runGroupPurchasing(false);
+    assert.ok(host.stages().includes('readyTimeout'));
+    assert.equal(host.run('crashType'),'waitForPlayersArrive');
+    await host.ctx.generateReonlineCommand(host.match.onlineInfo,true,'waitForPlayersArrive',true);
+    assert.equal(host.run('commands.length'),0);
+});
+
 test('团购启动先声明本次选项，留空明确关闭，手动模式和旧版发车不写声明', async () => {
     for (const mode of ['留空','手动','旧版','启用','未消费的旧报告']) {
         const { ctx, match, state, commands, run } = placeholderScript();

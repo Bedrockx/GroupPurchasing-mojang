@@ -2147,6 +2147,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
         const consumedSnapshotByPath = new Map();
         let commandAccountSince = 0;
         let supportsReportAck = false;
+        let supportsRideProgress = false;
         function readReportQueue() {
             try { return new Map(JSON.parse(localStorage.getItem('pendingReports:' + accountId) || '[]')); }
             catch (error) { addLog('读取待确认报告失败：' + error.message, 'error'); return new Map(); }
@@ -2368,6 +2369,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                     bindCommandAccount(data.accountId);
                     
                     supportsReportAck = data.supportsReportAck === true;
+                    supportsRideProgress = data.supportsRideProgress === true;
                     retryQueue = readReportQueue();
 
                     // 更新连接管理信息
@@ -2778,6 +2780,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
         function sendQueuedReport(id) {
             const item = retryQueue.get(id);
             if (!item || !socket?.connected || !isLoggedIn) return;
+            if (item.message.type === 'report-ride-progress' && !supportsRideProgress) return;
             try {
                 socket.emit('message', item.message);
                 item.retryCount++;
@@ -3180,6 +3183,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             clearRideProblem();
             cancelStartupUpdate();
             stopPlaceholder(placeholderTask);
+            stopRideProgress();
             loginGeneration++;
             pendingDragonTask = null;
             pendingFileControls.clear();
@@ -5850,6 +5854,70 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             resetScheduleForm();
         }
         
+        // 本车进度文件只读，绝不派发控制指令。未得到回执的节点沿用本账号的持久化报告队列。
+        const scriptSteps = new Set([
+            'started', 'waiting', 'joining', 'requested', 'entered', 'lateEntered', 'playerMismatch',
+            'full', 'fullRechecked', 'waitTimeout', 'joinTimeout', 'arrived', 'arrivalUnknown', 'ready',
+            'readyTimeout', 'kicked', 'cleared', 'clearUnknown', 'left', 'holdTimeout', 'finished', 'stopped', 'interrupted'
+        ]);
+        let progressMonitor = null;
+
+        function stopRideProgress() {
+            if (progressMonitor) clearTimeout(progressMonitor.timer);
+            progressMonitor = null;
+        }
+
+        function queueRideStep(task, stage, player, at = Date.now()) {
+            if (!task.progressChannel || task.owner !== accountId || task.rideId !== currentRideIdentifier) return;
+            const reportId = 'step-' + crypto.randomUUID();
+            const message = { type: 'report-ride-progress', reportId, rideId: task.rideId,
+                uid: String(task.uid), stage, player, at };
+            try {
+                rememberReport(message);
+            } catch {
+                addLog('团购进度未能保存到本机，退出前将继续尝试发送', 'warning');
+            }
+            sendQueuedReport(reportId);
+            startRetryTimer();
+        }
+
+        function startRideProgress(ride) {
+            stopRideProgress();
+            if (!ride.progressChannel || !window.electronAPI?.readRideProgress) return;
+            progressMonitor = { owner: accountId, generation: loginGeneration, rideId: ride.rideId, uid: String(ride.uid),
+                progressChannel: ride.progressChannel, folder: ride.folder, jsFolder: ride.jsFolder, schedule: ride.schedule,
+                seen: new Set(), deadline: Date.now() + 3 * 60 * 60 * 1000 };
+            pollRideProgress(progressMonitor);
+        }
+
+        async function pollRideProgress(task) {
+            const active = () => progressMonitor === task && task.generation === loginGeneration && task.owner === accountId &&
+                task.rideId === currentRideIdentifier && task.folder === getBgiFolderPath() && isScheduleCurrent(task.schedule) &&
+                Date.now() < task.deadline;
+            if (!active()) return;
+            let finished = false;
+            try {
+                const raw = await window.electronAPI.readRideProgress(task.jsFolder);
+                if (!active()) return;
+                const snapshot = raw && JSON.parse(raw);
+                if (snapshot?.channel === task.progressChannel && snapshot.rideIdentifier === task.rideId &&
+                    snapshot.uid === task.uid && Array.isArray(snapshot.steps) && snapshot.steps.length <= 32) {
+                    for (const step of snapshot.steps) {
+                        if (!scriptSteps.has(step?.stage) || !Number.isSafeInteger(step.at) ||
+                            (step.player !== undefined && ![2, 3, 4].includes(step.player))) continue;
+                        const key = step.stage + '-' + (step.player || '');
+                        if (task.seen.has(key)) continue;
+                        task.seen.add(key);
+                        queueRideStep(task, step.stage, step.player, step.at);
+                        if (['finished', 'stopped', 'interrupted'].includes(step.stage)) finished = true;
+                    }
+                }
+            } catch { /* 文件可能正在写入，下次仍读取完整快照。 */ }
+            if (!active()) return;
+            if (finished || task.handedOff) return stopRideProgress();
+            task.timer = setTimeout(() => pollRideProgress(task), 2000);
+        }
+
         // 只监听本次联机启动的 command.json，不添加调度。原有报告和普通指令仍由文件调度处理。
         const PLACEHOLDER_LIMIT = 90 * 60 * 1000;
         const PLACEHOLDER_STORE = 'mojang-placeholder-v1';
@@ -5930,7 +5998,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             if (!ride.channel) return;
             placeholderTask = {
                 owner: accountId, rideId: ride.rideId, uid: String(ride.uid), channel: ride.channel,
-                key: ride.readyReply.placeholderKey, host: ride.host, schedule: ride.schedule,
+                key: ride.readyReply.placeholderKey, host: ride.host, schedule: ride.schedule, progressChannel: ride.progressChannel,
                 folder: ride.folder, jsFolder: ride.jsFolder, stage: 'declaring', created: Date.now(),
                 protectedUntil: dragonProtectedUntil
             };
@@ -6074,6 +6142,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                         return planPlaceholderCheck(task);
                     }
                     task.stage = 'finishing';
+                    if (task.reason === 'timeout') queueRideStep(task, 'holdTimeout', task.player);
                     // 先取走本车操作，再走普通一条龙入口。重复通知、重连和到期只执行一次。
                     savePlaceholder(null);
                     const result = await window.electronAPI.finishPlaceholder(task);
@@ -6081,6 +6150,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                     if (result.recordError) addLog('本车运行记录写入失败', 'warning');
                     addLog(`车次 ${task.rideId} 原 ${task.player}P ${task.reason === 'timeout' ? '占位满90分钟' : '占位结束'}，启动 ${task.dragonName}`, 'info');
                     const started = await addDragonTask(task.dragonName, false, { schedule: task.schedule, placeholder: task });
+                    queueRideStep(task, started ? 'launchAfter' : 'afterFailed', task.player);
                     return stopPlaceholder(task, started);
                 }
                 if (task.stage === 'registering' && now - task.startedAt >= 45000) {
@@ -6103,6 +6173,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                         ? Math.max(0, task.deadline - now) : 750);
                 }
             } catch (error) {
+                if (task.stage === 'finishing' && placeholderCurrent(task)) queueRideStep(task, 'afterFailed', task.player);
                 addLog('占位任务处理失败：' + error.message, 'error');
                 stopPlaceholder(task);
             }
@@ -6130,6 +6201,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             if (data.type === 'placeholder-resume' && !task.host) {
                 if (!['registering', 'taking', 'holding'].includes(task.stage) || task.reason) return;
                 task.reason = 'released';
+                queueRideStep(task, 'released', task.player);
                 task.abnormal = data.abnormal === true;
                 if (task.stage === 'holding') {
                     try { savePlaceholder(task); } catch { addLog('占位结束状态保存失败', 'warning'); }
@@ -6174,6 +6246,9 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                 if (!await window.electronAPI.takePlaceholder(task)) throw new Error('未能关闭本车 BGI');
                 if (!placeholderCurrent(task)) return stopPlaceholder(task);
                 task.stage = 'holding';
+                queueRideStep(task, 'handoff', task.player);
+                // 进程已结束，下一轮读取最后一份占位快照后停止轮询。
+                if (progressMonitor?.rideId === task.rideId) progressMonitor.handedOff = true;
                 try { savePlaceholder(task); } catch { addLog('占位状态保存失败，当前客户端继续等待', 'warning'); }
                 addLog(`车次 ${task.rideId} 原 ${task.player}P 已接管，等待房主通知或占位满90分钟`, 'info');
                 planPlaceholderCheck(task, 0);
@@ -6332,6 +6407,9 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             if (timerType === 'protection') return refuse('PROTECTED');
             const matchedSchedule = setup.schedule;
             const ride = { ...setup, rideId, room: rideInfo.room, images: Promise.resolve(), readyReply: null, launching: false };
+            if (data.progressProtocol === 1 && window.electronAPI?.readRideProgress) {
+                ride.progressChannel = crypto.randomUUID();
+            }
             if (data.placeholderProtocol === 1 && window.electronAPI?.takePlaceholder && window.electronAPI?.finishPlaceholder) {
                 ride.channel = crypto.randomUUID();
                 reply.placeholderKey = crypto.randomUUID();
@@ -6442,6 +6520,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             ride.host = myPosition === '1';
             const matchInfoContent = JSON.stringify({
                 ...(ride.channel ? { placeholderChannel: ride.channel } : {}),
+                ...(ride.progressChannel ? { progressChannel: ride.progressChannel } : {}),
                 myPosition: myPosition,
                 teamMembers: teamMembers,
                 onlineInfo: {
@@ -6577,6 +6656,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                 if (preparedRide !== ride) return;
                 currentRideIdentifier = ride.rideId;
                 ride.launchResult = { ...reply, success: true };
+                startRideProgress(ride);
                 startPlaceholder(ride);
             } catch (error) {
                 if (preparedRide !== ride) return;
@@ -6618,6 +6698,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             const ride = preparedRide;
             if (!ride || ride.rideId !== data.rideId) return;
             if (data.seatUid != null && String(data.seatUid) !== String(ride.uid)) return;
+            if (progressMonitor?.rideId === ride.rideId) stopRideProgress();
             if (placeholderTask?.rideId === ride.rideId) stopPlaceholder(placeholderTask);
             addLog(`车次 ${data.rideId} 已取消，未计分：${data.reason}`, 'warning');
             if (!data.cleanup || !ride.launching || !ride.cancelCleanup) {

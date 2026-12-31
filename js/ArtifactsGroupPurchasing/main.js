@@ -126,6 +126,7 @@ async function reportPlaceholderRelease(player) {
     if (player) {
         if (player !== placeholder.released.length + 2) return;
         placeholder.released.push(player);
+        await recordRideStep('kicked', player);
     }
     const progress = { released: [...placeholder.released], all: !player, abnormal: !!(skipRunning && !runnedEnding) };
     const delivered = await writePlaceholderCommand('placeholder-release', progress);
@@ -157,7 +158,39 @@ async function confirmPlaceholderKick(previousCount) {
     return false;
 }
 
+// 只有支持进度报告的桌面才下发本车标识。累计快照与 command.json 分开，不能覆盖收益、占位或控制指令。
+let rideProgress = null;
+async function recordRideStep(stage, player) {
+    if (!rideProgress || rideProgress.steps.some(step => step.stage === stage && step.player === player)) return;
+    rideProgress.steps.push({ stage, player, at: Date.now() });
+    try {
+        if (await file.writeText('ride-progress.json', JSON.stringify(rideProgress), false) === false) {
+            log.warn('写入团购进度失败，下个节点将一并补写');
+        }
+    } catch (error) {
+        if (error.message === 'A task was canceled.') throw error;
+        log.warn('写入团购进度失败，下个节点将一并补写');
+    }
+}
+
 (async function () {
+    if (settings.groupMode === '使用JSON配置文件') {
+        const { progressChannel, onlineInfo } = readMatchInfo();
+        if (progressChannel && onlineInfo?.rideIdentifier && onlineInfo.uid) {
+            rideProgress = { channel: progressChannel, rideIdentifier: onlineInfo.rideIdentifier,
+                uid: String(onlineInfo.uid), steps: [] };
+            await recordRideStep('started');
+        }
+    }
+    try {
+        await runPurchasing();
+    } catch (error) {
+        if (error.message !== 'A task was canceled.') await recordRideStep('interrupted');
+        throw error;
+    }
+})();
+
+async function runPurchasing() {
     setGameMetrics(1920, 1080, 1);
     dispatcher.AddTrigger(new RealtimeTimer("AutoSkip"));
 
@@ -291,11 +324,13 @@ async function confirmPlaceholderKick(previousCount) {
                 log.info(`将要进入序号${idx}，uid为${settings[`p${idx}UID`]}的世界`);
                 notification.send(`将要进入序号${idx}，uid为${settings[`p${idx}UID`]}，名称为${settings[`p${idx}Name`]}的世界`);
             }
+            await recordRideStep(idx === yourIndex ? 'waiting' : 'joining');
             let enteredPlayer = 0;
             const enterSuccess = await autoEnter(autoEnterSettings, player => { enteredPlayer = player; });
             if (autoEnterSettings.enterMode === "进入他人世界") {
                 // 禁止在进入房主世界后进行任何形式的核验。入场成功后直接占位。
                 if (enterSuccess) {
+                    await recordRideStep('entered', enteredPlayer);
                     notification.send(`已进入${idx}号的世界`);
                 } else if (!crashType) {
                     throw new Error("未能进入目标世界，已停止本次路线");
@@ -327,6 +362,7 @@ async function confirmPlaceholderKick(previousCount) {
 
             // 处理运行记录和重新上线
             await handleOnlineRecordAndReonline(true, crashType);
+            await recordRideStep('stopped');
             return;
         }
 
@@ -369,13 +405,15 @@ async function confirmPlaceholderKick(previousCount) {
 
         // 处理运行记录和重新上线
         await handleOnlineRecordAndReonline(false);
+        await recordRideStep(crashType || skipRunning ? 'stopped' : 'finished');
     } catch (error) {
         log.error(`运行结束部分发生异常: ${error.message}`);
+        await recordRideStep('interrupted');
     } finally {
         // 无论是否发生异常或炸车，都要生成命令文件
         await generateCommandFile();
     }
-})();
+}
 
 // F2 的 1P 至 4P 名片每行高 125 像素。昵称须逐项精确匹配，UID 优先。
 function readCardLines(region, row) {
@@ -499,7 +537,10 @@ async function runGroupPurchasing(runExtra, enteredPlayer = 0) {
             await sleep(500);
             groupNumBer = await getPlayerSign();
         }
-        if (groupNumBer !== enteredPlayer) throw new Error('未能确认入场时的队员编号，不记录占位成功');
+        if (groupNumBer !== enteredPlayer) {
+            await recordRideStep('playerMismatch');
+            throw new Error('未能确认入场时的队员编号，不记录占位成功');
+        }
     }
     if (groupNumBer !== 0) log.info(`在队伍中编号为${groupNumBer}`);
     else log.info(`不处于联机模式或识别异常`);
@@ -508,6 +549,7 @@ async function runGroupPurchasing(runExtra, enteredPlayer = 0) {
     if (groupNumBer > 1 && crashType === "playerTimeoutEnterWorld" && !Number(forceGroupNumber)) {
         skipRunning = false;
         crashType = null;
+        await recordRideStep('lateEntered', groupNumBer);
         log.info("已识别到队员编号，继续占位");
     }
     if (forceGroupNumber != 0) {
@@ -590,7 +632,7 @@ async function runGroupPurchasing(runExtra, enteredPlayer = 0) {
         }
         
         // 最后的踢出所有人操作（强迫症模式触发时也会执行）
-        let kickAttempts = 0;
+        let kickAttempts = 0, cleared = false;
         while (kickAttempts < 10) {
             kickAttempts++;
             await genshin.returnMainUi();
@@ -602,6 +644,8 @@ async function runGroupPurchasing(runExtra, enteredPlayer = 0) {
             await waitForMainUI(true);
             await genshin.returnMainUi();
             if (await getPlayerSign() === 0) {
+                cleared = true;
+                await recordRideStep('cleared');
                 await reportPlaceholderRelease(0);
                 await genshin.returnMainUi();
                 break;
@@ -609,8 +653,10 @@ async function runGroupPurchasing(runExtra, enteredPlayer = 0) {
             await genshin.returnMainUi();
             await sleep(10000);
         }
+        if (!cleared) await recordRideStep('clearUnknown');
     } else if (groupNumBer > 1) {
         const arrived = await goToTarget(groupNumBer);
+        await recordRideStep(arrived ? 'arrived' : 'arrivalUnknown', groupNumBer);
         const start = Date.now();
         if (arrived && placeholder && !placeholder.host && !skipRunning && !crashType) {
             await waitForPlaceholderHandoff(groupNumBer, start);
@@ -644,6 +690,9 @@ async function runGroupPurchasing(runExtra, enteredPlayer = 0) {
         }
         if (Date.now() - start >= placeholderTimeout) {
             log.warn("超时仍未回到主界面，主动退出");
+            await recordRideStep('holdTimeout', groupNumBer);
+        } else {
+            await recordRideStep('left', groupNumBer);
         }
         await leaveCurrentWorld();
     } else if (groupNumBer === 0) {
@@ -691,6 +740,7 @@ async function runGroupPurchasing(runExtra, enteredPlayer = 0) {
                 if (ready) {
                     log.info(`玩家 ${playerIndex}P 已就绪`);
                     readyFlags[i] = true;
+                    await recordRideStep('ready', playerIndex);
                 } else {
                     allReady = false;   // 还有没就绪的
                 }
@@ -706,6 +756,7 @@ async function runGroupPurchasing(runExtra, enteredPlayer = 0) {
             await sleep(500);
         }
 
+        await recordRideStep('readyTimeout');
         log.warn("等待队友就绪超时");
         skipRunning = true;
         crashType = "waitForPlayersArrive"; // 情况2：房主超时未等到所有队员到达预期坐标
@@ -1047,14 +1098,14 @@ async function runGroupPurchasing(runExtra, enteredPlayer = 0) {
             for (const { fullPath } of files) {
                 await runPath(fullPath, 1);
             }
-            if (placeholder && !placeholder.host) pos = await readPosition();
+            pos = placeholder && !placeholder.host ? await readPosition() : null;
         }
         // 与房主就绪检查使用同一套坐标。未到位或无法定位时继续由脚本等待。
         let arrived = false;
-        if (placeholder && !placeholder.host && files.length) {
+        if (((placeholder && !placeholder.host) || (rideProgress && pos)) && files.length) {
             const target = await getPointByPlayer(i);
             arrived = !!(target && pos && Math.hypot(pos.x - target.x, pos.y - target.y) <= 20);
-            if (!arrived) log.warn("未确认到达占位点，本车不接管");
+            if (!arrived && placeholder && !placeholder.host) log.warn("未确认到达占位点，本车不接管");
         }
         log.info(`${folderName} 的全部路线已完成`);
 
@@ -1163,6 +1214,7 @@ async function autoEnter(autoEnterSettings, onEntered) {
             await sleep(500);
             if (!await findAndClick(requestEnterRo)) { await genshin.returnMainUi(); continue; }
 
+            await recordRideStep('requested');
             const memberWaitMs = 3200 + Math.floor(Math.random() * 1001);
             await waitForMainUI(true, memberWaitMs);
 
@@ -1240,6 +1292,7 @@ async function autoEnter(autoEnterSettings, onEntered) {
                     if (totalNumber === maxEnterCount + 1) {
                         notification.send(`已达到预定人数：${maxEnterCount + 1}`);
                         metExpectedCount = true;
+                        await recordRideStep('full');
                         break;
                     } else {
                         // 按实际人数回填计数，上限为 maxEnterCount - 1
@@ -1263,12 +1316,14 @@ async function autoEnter(autoEnterSettings, onEntered) {
             log.warn("队员超时未能进入房主世界");
             notification.error(`队员超时未能进入房主世界`);
             skipRunning = true;
+            await recordRideStep('joinTimeout');
             crashType = "playerTimeoutEnterWorld"; // 情况3：队员超时未能进入房主世界
             doRunExtra = false;
         } else {
             hostEvidence = await collectHostEvidence();
             // 最后放行后的静默期可能跨过截止时间，只有两次完整复核全员到齐才取消超时。
             if (hostEvidence?.missingUids?.length === 0 && hostEvidence.enteredUids?.length === maxEnterCount) {
+                await recordRideStep('fullRechecked');
                 log.info("房主复核确认全员到齐，继续收尾");
                 notification.send(`已达到预定人数：${maxEnterCount + 1}`);
                 return true;
@@ -1276,6 +1331,7 @@ async function autoEnter(autoEnterSettings, onEntered) {
             log.warn("超时未达到预定人数");
             notification.error(`超时未达到预定人数`);
             skipRunning = true;
+            await recordRideStep('waitTimeout');
             crashType = "waitForExpectedPlayers"; // 情况1：房主超时未等到预期人数
             doRunExtra = false;
         }

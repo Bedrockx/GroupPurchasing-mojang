@@ -982,6 +982,82 @@ function cancellationDesktop() {
   return app;
 }
 
+async function progressDesktop() {
+  const {d,rideStart}=cancellationDesktop();
+  const state = {d, raw:null, match:null};
+  d.api.writeFile = (_file, text, done)=>{state.match=JSON.parse(text);done();};
+  d.api.readRideProgress = async folder => {assert.equal(folder,'同一目录'); return state.raw;};
+  d.run("supportsRideProgress = true");
+  await d.run(`handleRideMessage1({rideId:'进度车',seatUid:'1',progressProtocol:1,
+    rideInfo:{host:{uid:'1',username:'甲'},members:[],room:'测试房间'}})`);
+  rideStart.resolve(112);
+  await d.run("departNew('进度车')");
+  state.snapshot = (steps,extra={}) => {
+    state.raw=JSON.stringify({channel:state.match.progressChannel,rideIdentifier:'进度车',uid:'1',
+      steps:steps.map(stage=>({stage,at:d.run('Date.now()')})),...extra});
+  };
+  state.poll=()=>d.run('pollRideProgress(progressMonitor)');
+  state.reports=()=>d.sent.filter(m=>m.type==='report-ride-progress');
+  return state;
+}
+
+test('进度快照校验通道、车次和席位，累积补传，每个节点只入队一次，绝不执行控制指令',async()=>{
+  const s=await progressDesktop();
+  assert.ok(s.match.progressChannel);
+  for(const extra of [{uid:'2'},{channel:'旧通道'},{rideIdentifier:'前车'}]) {
+    s.snapshot(['started'],extra);
+    await s.poll();
+  }
+  s.raw='{"未写完"';
+  await s.poll();
+  assert.deepEqual(s.reports(),[]);
+  s.snapshot(['started','waiting','close-process','report-crash']);
+  await s.poll(); await s.poll();
+  assert.deepEqual(s.reports().map(m=>m.stage),['started','waiting']);
+  assert.ok(s.reports().every(m=>m.rideId==='进度车' && m.uid==='1' && !m.channel && !m.progressChannel));
+  for(const {reportId} of s.reports()) s.d.run('handleReportAck')({reportId,success:true});
+  s.d.run("isLoggedIn=socket.connected=false");
+  s.snapshot(['started','waiting','full','finished']);
+  await s.poll();
+  assert.equal(s.d.run('progressMonitor'),null);
+  assert.equal(s.d.run('retryQueue.size'),2);
+  assert.equal(s.reports().length,2);
+  s.d.run("currentRideIdentifier='下一车';retryQueue=readReportQueue()");
+  s.d.reconnect();
+  assert.deepEqual(s.reports().slice(2).map(m=>[m.rideId,m.stage]),[['进度车','full'],['进度车','finished']]);
+  assert.equal(s.d.sent.some(m=>m.type==='report-crash'),false);
+});
+
+test('取消、切号、换车或调度删除后才回来的进度一律不转发',async()=>{
+  for(const action of ["cancelNew('进度车')","bindCommandAccount('乙')","currentRideIdentifier='另一车'","schedules=[]"]) {
+    const s=await progressDesktop();
+    const wait=deferred();
+    s.d.api.readRideProgress=()=>wait.promise;
+    s.snapshot(['started','finished']);
+    const late=s.poll();
+    await s.d.run(action);
+    wait.resolve(s.raw);
+    await late;
+    assert.deepEqual(s.reports(),[],action);
+  }
+});
+
+test('主进程仅读取已配置团购目录下的固定进度文件，拒绝异常路径和超限内容',()=>{
+  const main=fs.readFileSync(path.join(__dirname,'../client/main.js'),'utf8');
+  const block=main.slice(main.indexOf("ipcMain.handle('read-ride-progress'"),main.indexOf("ipcMain.handle('read-command'"));
+  let read, size=10, regular=true, count=0;
+  vm.runInNewContext(block,{path,validPath:s=>!!s,groupDirectories:()=>['模拟目录'],key:x=>x,
+    ipcMain:{handle:(_,fn)=>{read=fn;}},fs:{lstatSync:()=>({isFile:()=>regular,size}),
+      readFileSync(file){assert.equal(file,path.join('模拟目录','ride-progress.json'));count++;return '\uFEFF{"ok":true}';}}});
+  assert.equal(read(null,'其他目录'),null);
+  assert.equal(read(null,'模拟目录'),'{"ok":true}');
+  size=8193;
+  assert.equal(read(null,'模拟目录'),null);
+  size=10;regular=false;
+  assert.equal(read(null,'模拟目录'),null);
+  assert.equal(count,1);
+});
+
 for (const success of [true, false]) {
   test('启动' + (success ? '成功' : '失败') + '席均清理，保留原保护时间，单房取消不会变成手工下线', async () => {
     const { d, operations, rideStart } = cancellationDesktop();

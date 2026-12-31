@@ -624,6 +624,15 @@ function commandSnapshot(filePath) {
   return { id, modified, content };
 }
 
+// 仅能读取已配置联机脚本目录中的小型进度快照，不扩大通用文件读写范围。
+ipcMain.handle('read-ride-progress', (_event, folder) => {
+  if (!validPath(folder) || !groupDirectories().some(dir => key(dir) === key(folder))) return null;
+  const file = path.join(folder, 'ride-progress.json');
+  const info = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!info?.isFile() || info.size < 2 || info.size > 8192) return null;
+  return fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+});
+
 ipcMain.handle('read-command', (_event, file) => commandSnapshot(file));
 ipcMain.handle('consume-command', (_event, { file, id }) => {
   if (commandSnapshot(file)?.id !== id) return false;

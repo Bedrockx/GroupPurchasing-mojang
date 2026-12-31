@@ -56,6 +56,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   readFile: (file, callback) => ipcRenderer.invoke('read-file', file).then(data => callback(null, data), error => callback(error.message)),
   getFileContent: file => ipcRenderer.invoke('read-file', file),
   consumeKeyword: (file, content, keyword) => ipcRenderer.invoke('consume-keyword', { file, content, keyword }),
+  readRideProgress: folder => ipcRenderer.invoke('read-ride-progress', folder),
   readCommand: file => ipcRenderer.invoke('read-command', file),
   consumeCommand: (file, id) => ipcRenderer.invoke('consume-command', { file, id }),
   writeFile: (filePath, content, callback) => ipcRenderer.invoke('write-file', { filePath, content })
