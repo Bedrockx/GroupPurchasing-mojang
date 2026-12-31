@@ -905,8 +905,8 @@ function placeholderKeyHash(key) {
 function savePlaceholderRides(rides = placeholderRides) {
   const records = Array.from(rides, ([rideId, state]) => ({
     rideId, createdAt: state.createdAt, expiresAt: state.expiresAt, released: [...state.released],
-    seats: state.seats.map(({ uid, accountId, keyHash, player, until, finished, superseded }) =>
-      ({ uid, accountId, keyHash, player, until, finished, superseded }))
+    seats: state.seats.map(({ uid, accountId, keyHash, player, registeredAt, until, finished, superseded }) =>
+      ({ uid, accountId, keyHash, player, registeredAt, until, finished, superseded }))
   }));
   try {
     saveDataSync(PLACEHOLDER_FILE, records);
@@ -966,6 +966,7 @@ async function loadPlaceholderRides() {
     for (const [index, seat] of seats.entries()) {
       if (!isRecordMap(seat) || typeof seat.uid !== 'string' || !seat.uid || !seat.accountId ||
           (seat.keyHash !== null && (typeof seat.keyHash !== 'string' || !/^[a-f0-9]{64}$/.test(seat.keyHash))) ||
+          (seat.registeredAt !== undefined && !Number.isSafeInteger(seat.registeredAt)) ||
           (seat.finished !== undefined && typeof seat.finished !== 'boolean') ||
           (seat.superseded !== undefined && typeof seat.superseded !== 'boolean') ||
           !Number.isInteger(seat.player) || seat.player < 0 || seat.player > seats.length ||
@@ -1172,14 +1173,16 @@ function handlePlaceholder(socket, message) {
       if (!isHost && !state.released.has(player) && placeholderSeatInUse(state, host, host.socketId)) return reply(false);
       const remaining = message.remainingMs;
       if (!isHost && (!Number.isFinite(remaining) || remaining <= 0 || remaining > PLACEHOLDER_MS)) return reply(false);
-      if (!commitProgress({ player, until: isHost ? 0 : Date.now() + remaining })) return;
+      // 登记时间与接管凭据同写，进度副本写入失败时仍能核对收证时限。
+      const registeredAt = Date.now();
+      if (!commitProgress({ player, registeredAt, until: isHost ? 0 : registeredAt + remaining })) return;
       if (!isHost) {
         schedulePlaceholderTimeout(seat);
         // 旧版桌面也能登记占位，服务端保留其确认时间，不能只依赖新版脚本。
         try {
           const ride = progressRide(rideId);
           const index = ride?.riders.findIndex(r => r.accountId === seat.accountId && String(r.uid) === String(uid));
-          if (index > 0) saveRideStep(ride, index, { stage: 'registered', player, label: '服务端已登记占位', at: Date.now() });
+          if (index > 0) saveRideStep(ride, index, { stage: 'registered', player, label: '服务端已登记占位', at: registeredAt });
         } catch (error) { handleError(error, 'recordPlaceholderStep'); }
       }
       log(isHost ? '房主已声明支持占位通知' : `已登记游戏内 ${player}P 占位`, LOG_TYPES.RIDE, context);
@@ -5965,11 +5968,12 @@ function readRideProgress(rideId) {
 function saveRideStep(ride, seat, step) {
   const { rideId } = ride;
   const { uid, accountId } = ride.riders[seat];
+  const receivedAt = step.stage === 'registered' ? step.at : Date.now();
   const { file, steps } = readRideProgress(rideId);
   // 同席的同一节点只认第一次。房主可逐个确认多个不同 P 位。
   if (steps.some(item => item.seat === seat + 1 && item.stage === step.stage &&
       (!['ready', 'kicked'].includes(step.stage) || item.player === step.player))) return;
-  const entry = { seat: seat + 1, uid: String(uid), ...step, receivedAt: Date.now() };
+  const entry = { seat: seat + 1, uid: String(uid), ...step, receivedAt };
   if (ride.status === 'crashed' || (ride.crashDeadline && entry.receivedAt >= ride.crashDeadline)) entry.late = true;
   fs.mkdirSync(rideProgressDir, { recursive: true });
   saveDataSync(file, { rideId, steps: [...steps, entry] });
@@ -6189,6 +6193,18 @@ function isOriginalRideAccount(ride, accountId) {
   return account && (!account.registeredAt || account.registeredAt <= ride.createdAt);
 }
 
+// 只认本车、本人且在收证截止前收到的入场或占位确认。游戏 P 位不能反推匹配席位。
+function hasConfirmedEntry(ride, index) {
+  const { uid, accountId } = ride.riders[index];
+  const registered = placeholderRides.get(ride.rideId)?.seats[index];
+  if (registered?.uid === String(uid) && registered.accountId === accountId && registered.player > 1 &&
+      registered.registeredAt < ride.crashDeadline) return true;
+  const { steps } = readRideProgress(ride.rideId);
+  return steps.some(step => step.seat === index + 1 && step.uid === String(uid) &&
+    !step.late && step.receivedAt < ride.crashDeadline &&
+    ['entered', 'lateEntered', 'arrived', 'registered', 'handoff'].includes(step.stage));
+}
+
 function determineFaultUids(ride, reports) {
   const [host, ...guests] = ride.riders;
   const hostReport = reports.find(report => String(report.uid) === String(host.uid));
@@ -6196,7 +6212,15 @@ function determineFaultUids(ride, reports) {
   // 房主未能确认缺席名单时，已核实入场的席位排除；其余使用队员各自的入场失败报告。
   const entered = new Set((hostReport?.enteredUids || []).map(String));
   const failed = new Set(reports.filter(r => r.crashType === 'playerTimeoutEnterWorld' && !entered.has(String(r.uid))).map(r => String(r.uid)));
-  return guests.length && guests.every(seat => failed.has(String(seat.uid))) ? new Set([String(host.uid)]) : failed;
+  if (guests.length && guests.every(seat => failed.has(String(seat.uid)))) return new Set([String(host.uid)]);
+  if (!hostReport && guests.length === 3 && failed.size === 2) {
+    const silent = guests.filter(seat => !failed.has(String(seat.uid)));
+    if (silent.length === 1 && !reports.some(report => String(report.uid) === String(silent[0].uid)) &&
+        !hasConfirmedEntry(ride, ride.riders.indexOf(silent[0]))) {
+      return new Set([String(host.uid), String(silent[0].uid)]);
+    }
+  }
+  return failed;
 }
 
 /**
@@ -6219,8 +6243,9 @@ function processCrashReports(rideKey) {
       const host = ride.riders[0];
       const hostReport = rideReports.find(report => String(report.uid) === String(host.uid));
       if (Array.isArray(hostReport?.missingUids)) crashVerdict.reason = 'verified-missing';
-      else if (atFaultUids.has(String(host.uid))) crashVerdict.reason = 'all-guests-failed';
-      else crashVerdict.reason = 'reported-failures';
+      else if (atFaultUids.has(String(host.uid))) {
+        crashVerdict.reason = atFaultUids.size === 2 ? 'host-and-unreported-guest' : 'all-guests-failed';
+      } else crashVerdict.reason = 'reported-failures';
     }
 
     // 记录炸车信息日志
@@ -6286,14 +6311,9 @@ function processCrashReports(rideKey) {
     }
 
     // 判责结论、积分和自动冻结一起落盘。写入失败时保留待判车次，重试不会重复计数或扣分。
-    try {
-      commitRidePoints(ride, { status: 'crashed', crashReports: rideReports, crashVerdict,
-        pointEntries: [...(ride.pointEntries || []), ...pointChanges],
-        pendingCrashReports: [], crashDeadline: null }, updatedAccounts);
-    } catch (error) {
-      pending.timeoutId = timerManager.setTimeout(() => processCrashReports(rideKey), 2 * 60 * 1000);
-      throw error;
-    }
+    commitRidePoints(ride, { status: 'crashed', crashReports: rideReports, crashVerdict,
+      pointEntries: [...(ride.pointEntries || []), ...pointChanges],
+      pendingCrashReports: [], crashDeadline: null }, updatedAccounts);
     for (const [account, state] of countsToCommit) {
       crashFreezeState.set(account, state);
     }
@@ -6316,6 +6336,11 @@ function processCrashReports(rideKey) {
       offlineFrozenAccount(accountId);
     }
   } catch (error) {
+    // 进度损坏或暂时不可读不能按缺报处理。沿用原收证截止时间，重试只保留一个定时器。
+    if (pendingCrashRides.get(rideKey) === pending && ride.status !== 'crashed') {
+      timerManager.clearTimeout(pending.timeoutId);
+      pending.timeoutId = timerManager.setTimeout(() => processCrashReports(rideKey), 2 * 60 * 1000);
+    }
     handleError(error, 'processCrashReports');
   }
 }

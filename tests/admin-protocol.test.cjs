@@ -721,6 +721,16 @@ test('管理端单车进度仅展开时加载，区分匹配席位和游戏位�
     assert.doesNotMatch(browser.element('ride-records-container').children[0].innerHTML,/单车进度/);
 });
 
+test('管理端明确显示房主与未报告队员共同判责的条件和两个责任席位', () => {
+    const html = renderCrashRide(crashRideRecord({
+        crashReports: ['100000002','100000003'].map(uid => ({ uid, crashType: 'playerTimeoutEnterWorld' })),
+        crashVerdict: { status: 'attributed', atFaultUids: ['100000001','100000004'], reason: 'host-and-unreported-guest' }
+    }));
+    assert.match(html, /最终过错方:<\/strong> 房主 .*位置: 1.*丁 .*位置: 4/);
+    assert.match(html, /归责依据:<\/strong> 两名队员报告入场失败.*未报炸车.*无入场或到位确认.*共同负责/);
+    assert.ok(html.indexOf('共同负责') < html.indexOf('报告人:'));
+});
+
 test('管理端按本车 UID 还原炸车人员，直接显示服务端保存的过错方及依据', () => {
     const record = crashRideRecord({
         crashVerdict: { status: 'attributed', atFaultUids: ['100000003'], reason: 'verified-missing', decidedAt: 2 }

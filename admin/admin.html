@@ -4373,6 +4373,7 @@ mHnMmWdQ01asVLBAy7bInh0C9Y8BDB2aYGZI5MhciqSGPVsBntOCN5q5sW5hYLPDFg85EBm9UIlLnVVE
                     const reasonMap = {
                         'verified-missing': '房主确认的缺席席位',
                         'all-guests-failed': '全部队员均报告入场失败',
+                        'host-and-unreported-guest': '两名队员报告入场失败，房主和另一名队员均未报炸车，且该队员无入场或到位确认，两人共同负责',
                         'reported-failures': '队员报告入场失败'
                     };
                     const reason = Object.hasOwn(reasonMap, verdict.reason) ? reasonMap[verdict.reason] : '';
@@ -4533,7 +4534,7 @@ mHnMmWdQ01asVLBAy7bInh0C9Y8BDB2aYGZI5MhciqSGPVsBntOCN5q5sW5hYLPDFg85EBm9UIlLnVVE
             const steps = data.steps.filter(step => Number.isSafeInteger(step?.seat) && step.seat > 0 &&
                 String(riders[step.seat - 1]?.uid) === step.uid && Number.isFinite(step.at) && Number.isFinite(step.receivedAt));
             if (!steps.length) {
-                body.textContent = '本车暂无进度报告，缺少记录不代表缺席。';
+                body.textContent = '本车暂无进度报告，归责请查看本车最终结论。';
                 return;
             }
             const formatTime = ms => {

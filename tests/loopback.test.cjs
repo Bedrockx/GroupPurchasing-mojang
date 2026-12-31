@@ -494,6 +494,54 @@ test('四人实连发车、乱序炸车上报和重复回执，管理端读回�
   assert.deepEqual([points.A.points, points.B.points, points.C.points, points.D.points], [22, 23, 15, 23]);
 });
 
+for (const timely of [false,true]) {
+  test('四人实连共同判责与断线补传，第三名队员' + (timely ? '收证期已入场' : '结案后才补报'), async t => {
+    const app = await start(t);
+    const { team: [a,b,c,d], rideId } = await launch(app);
+    const admin = await app.login('admin', { isAdminLogin:true });
+    const ack = async (client, message) => {
+      const reportId=randomUUID();
+      client.send({...message,reportId});
+      assert.equal((await client.next('report-ack',m=>m.reportId===reportId)).success,true);
+    };
+    const report = client => ack(client, {type:'report-crash',rideIdentifier:rideId,
+      crashInfo:{reporter:{uid:client.uid},crashType:'playerTimeoutEnterWorld'}});
+    const at=Date.now();
+    await d.close();
+    await report(c);
+    await report(c);
+    await report(b);
+    const back=await app.login('D');
+    const step = () => ack(back,{type:'report-ride-progress',rideId,uid:d.uid,stage:'entered',at,player:2});
+    if (timely) await step();
+    const pending=app.get('pendingCrashRides').get(rideId);
+    assert.equal(pending.reports.length,2);
+    if (process.env.MOJANG_REAL_CLOCK === '1') {
+      await new Promise(resolve=>setTimeout(resolve,pending.ride.crashDeadline-Date.now()+500));
+    } else app.get('processCrashReports')(rideId);
+    await step();
+    await report(back);
+    await report(c);
+    admin.send({type:'get-ride-records',date:rideId.slice(0,10)});
+    const ride=(await admin.next('ride-records')).data.find(r=>r.rideId===rideId);
+    assert.equal(ride.steps,undefined);
+    assert.equal(ride.crashReports.length,2);
+    assert.equal(ride.crashVerdict.reason,timely ? 'reported-failures' : 'host-and-unreported-guest');
+    assert.deepEqual(Array.from(ride.crashVerdict.atFaultUids),timely ? [c.uid,b.uid] : [a.uid,d.uid]);
+    admin.send({type:'get-ride-progress',rideId,requestId:72});
+    const reply=await admin.next('ride-progress',m=>m.requestId===72);
+    assert.equal(reply.steps.filter(s=>s.stage==='launch').length,4);
+    const entries=reply.steps.filter(s=>s.stage==='entered');
+    assert.deepEqual(Array.from(entries,s=>[s.seat,s.player,s.uid,!!s.late]),[[4,2,d.uid,!timely]]);
+    const points=app.get('userAccounts');
+    const ids=['A','B','C','D'];
+    assert.deepEqual(ids.map(k=>points[k].points),timely ? [22,15,15,23] : [14,23,23,15]);
+    const counts=app.get('crashFreezeState');
+    assert.deepEqual(ids.map(k=>counts.get(points[k])?.count || 0),timely ? [0,1,1,0] : [1,0,0,1]);
+    assert.equal(app.get('pendingCrashRides').size,0);
+  });
+}
+
 test('同一桌面多 UID 不能占用两席，不同桌面即使同账号也能一起发车', async t => {
   const app = await start(t);
   const a = await app.login('A');

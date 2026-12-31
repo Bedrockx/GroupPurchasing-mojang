@@ -416,7 +416,185 @@ test('取消车单车进度保留启动与清理原因，迟到的脚本进度�
   assert.equal(app.get('rideRecords')[0].charged,false);
 });
 
-test('BC 失败判 BC，全队 BCD 失败判 A，未确证的房主报告不覆盖队员自报', async t => {
+test('四人车共同判责按 UID 确认两名队员，积分、责任和冻结按账号每车一次',async t=>{
+  const app=await boot(temporaryData(t));
+  const accounts=app.get('userAccounts');
+  const counts=app.get('crashFreezeState');
+  const ids=['A','B','D'];
+  const rides=[];
+  for (const round of [1,2]) {
+    const id=await app.openRide();
+    rides.push(id);
+    await prepare(app,id,[]);
+    app.report('C',id);
+    app.report('C',id);
+    app.report('B',id);
+    const window=app.get('pendingCrashRides').get(id);
+    assert.equal(window.reports.length,2);
+    app.clock.now=window.ride.crashDeadline;
+    app.get('processCrashReports')(id);
+    const ride=window.ride;
+    assert.equal(ride.crashVerdict.reason,'host-and-unreported-guest');
+    assert.deepEqual([...ride.crashVerdict.atFaultUids],['A','D']);
+    assert.deepEqual(ids.map(k=>accounts[k].points),round===1 ? [14,23,15] : [8,25,9]);
+    assert.deepEqual(ids.map(k=>counts.get(accounts[k])?.count || 0),[round,0,round]);
+    assert.deepEqual(ids.map(k=>!!accounts[k].isFrozen),[round===2,false,round===2]);
+    assert.equal(ride.pointEntries.filter(item=>item.kind==='penalty').length,2);
+    assert.equal(ride.pointEntries.filter(item=>item.kind==='compensation').length,1);
+    const unchanged=JSON.stringify(accounts);
+    app.report('D',id);
+    app.get('processCrashReports')(id);
+    assert.equal(JSON.stringify(accounts),unchanged);
+    if(round===2) for(const k of ['A','D']) assert.deepEqual(Array.from(accounts[k].autoFreeze.rides,r=>r.rideId),rides);
+  }
+});
+
+test('共同判责中已报告的同账号另一 UID 不替代缺报席位，也不多结算一次',async t=>{
+  const app=await boot(temporaryData(t));
+  const id=await app.openRide();
+  await prepare(app,id,[]);
+  app.report('B',id);
+  app.report('D',id);
+  assert.equal((await sendStep(app,'B',id,'entered',3)).success,true);
+  const ride=app.get('pendingCrashRides').get(id).ride;
+  app.get('processCrashReports')(id);
+  assert.deepEqual([...ride.crashVerdict.atFaultUids],['A','C']);
+  assert.deepEqual(['A','B','D'].map(k=>app.get('userAccounts')[k].points),[14,15,23]);
+  assert.equal(app.get('crashFreezeState').get(app.get('userAccounts').B).count,1);
+});
+
+test('仅四人车两名不同队员失败且房主和另一席都未报才共同判责，重复、非四人和房主报告走旧规则',async t=>{
+  const app=await boot(temporaryData(t));
+  const id=await app.openRide();
+  await prepare(app,id,[]);
+  app.report('B',id);
+  app.report('B',id);
+  const window=app.get('pendingCrashRides').get(id);
+  const faults=(riders,reports)=>[...app.get('determineFaultUids')({...window.ride,riders},reports)];
+  assert.equal(window.reports.length,1);
+  assert.deepEqual(faults(seats,[...window.reports,...window.reports]),['B']);
+  app.report('C',id);
+  assert.deepEqual(faults(seats.slice(0,3),window.reports),['A']);
+  assert.deepEqual(faults([...seats,{uid:'E'}],window.reports),['B','C']);
+  assert.deepEqual(faults(seats,[...window.reports,{uid:'D',crashType:'旧类型'}]),['B','C']);
+  assert.deepEqual(faults(seats,window.reports),['A','D']);
+  app.report('A',id);
+  assert.deepEqual(faults(seats,window.reports),['B','C']);
+  app.report('D',id);
+  assert.deepEqual(faults(seats,window.reports),['A']);
+});
+
+test('已确认进场或占位免用共同判责，申请、其他车、其他席位和房主的 P 位不能代替本人', async t=>{
+  for (const [stage,player,confirmed] of [
+    ['entered',2,true],['lateEntered',3,true],['arrived',2,true],['handoff',3,true],
+    ['started'],['joining'],['requested'],['joinTimeout'],['arrivalUnknown',3],['finished']
+  ]) {
+    const app=await boot(temporaryData(t));
+    const old=await app.openRide();
+    await prepare(app,old,[]);
+    const id=await app.openRide();
+    await prepare(app,id,[]);
+    app.report('C',id);
+    app.report('B',id);
+    const ride=app.get('pendingCrashRides').get(id).ride;
+    assert.equal((await sendStep(app,'D',old,'entered',2)).success,true);
+    assert.equal((await sendStep(app,'A',id,'ready',4)).success,true);
+    assert.equal((await sendStep(app,'C',id,'arrived',4)).success,true);
+    app.clock.now=ride.crashDeadline-1;
+    assert.equal((await sendStep(app,'D',id,stage,player)).success,true);
+    app.clock.now++;
+    app.get('processCrashReports')(id);
+    assert.deepEqual([...ride.crashVerdict.atFaultUids],confirmed ? ['C','B'] : ['A','D'],stage);
+    assert.equal(ride.crashVerdict.reason,confirmed ? 'reported-failures' : 'host-and-unreported-guest');
+  }
+});
+
+test('未报告队员恰在收证截止或结案后补报，按服务端收到时刻标注，旧时间和迟报不能重新判责',async t=>{
+  for(const settled of [true,false]){
+    const app=await boot(temporaryData(t));
+    const id=await app.openRide();
+    await prepare(app,id,[]);
+    app.report('B',id);
+    app.report('C',id);
+    const ride=app.get('pendingCrashRides').get(id).ride;
+    const at=app.clock.now;
+    app.clock.now=ride.crashDeadline;
+    if(settled) app.get('processCrashReports')(id);
+    const late=()=>sendStep(app,'D',id,'entered',3,{at,receivedAt:at,late:false});
+    assert.equal((await late()).success,true);
+    app.report('D',id);
+    app.get('processCrashReports')(id);
+    assert.deepEqual([...ride.crashVerdict.atFaultUids],['A','D']);
+    const balance=JSON.stringify(app.get('userAccounts'));
+    await late();
+    app.get('processCrashReports')(id);
+    const steps=(await getProgress(app,id)).filter(s=>s.stage==='entered');
+    assert.equal(steps.length,1);
+    assert.equal(steps[0].late,true);
+    assert.equal(steps[0].receivedAt,at+120000);
+    assert.equal(JSON.stringify(app.get('userAccounts')),balance);
+  }
+});
+
+test('进度副本失败时保留旧版占位的登记时间，重启不丢证也不使用迟到登记',async t=>{
+  for (const timely of [true,false]) {
+    const app=await startPlaceholderRide(t);
+    const id=app.rideId;
+    await app.enter('A',1);
+    app.report('B',id);
+    app.report('C',id);
+    const deadline=app.get('pendingCrashRides').get(id).ride.crashDeadline;
+    app.clock.now=deadline-Number(timely);
+    const move=app.disk.renameSync;
+    app.disk.renameSync=(from,to)=>{
+      if (path.dirname(to)===app.get('rideProgressDir')) throw Error('模拟进度副本写入失败');
+      move(from,to);
+    };
+    await app.enter('D',2);
+    app.disk.renameSync=move;
+    assert.equal(app.get('placeholderRides').get(id).seats[3].registeredAt,app.clock.now);
+    assert.ok(!(await getProgress(app,id)).some(s=>s.stage==='registered'));
+    const next=await restartPlaceholderRide(app,1000);
+    const ride=next.get('pendingCrashRides').get(id).ride;
+    next.get('processCrashReports')(id);
+    assert.deepEqual([...ride.crashVerdict.atFaultUids],timely ? ['B','C'] : ['A','D']);
+  }
+});
+
+test('进度损坏时暂停判责，仅保留一次重试，恢复后按原截止时间核对且不重复扣分', async t=>{
+  const app=await boot(temporaryData(t));
+  const id=await app.openRide();
+  await prepare(app,id,[]);
+  app.report('B',id);
+  app.report('C',id);
+  await sendStep(app,'D',id,'arrived',2);
+  const pending=app.get('pendingCrashRides').get(id);
+  const deadline=pending.ride.crashDeadline;
+  const {file}=app.get('readRideProgress')(id);
+  const raw=fs.readFileSync(file);
+  const before=JSON.stringify(app.get('userAccounts'));
+  app.clock.now=deadline;
+  for(const bad of ['{',JSON.stringify({rideId:'其他车',steps:[]})]){
+    fs.writeFileSync(file,bad);
+    const old=pending.timeoutId;
+    app.get('processCrashReports')(id);
+    assert.notEqual(pending.timeoutId,old);
+    assert.equal(app.get('timerManager').timers.has(old),false);
+    assert.equal(pending.ride.crashDeadline,deadline);
+    assert.equal(pending.ride.crashVerdict,undefined);
+    assert.equal(JSON.stringify(app.get('userAccounts')),before);
+  }
+  fs.writeFileSync(file,raw);
+  app.clock.now+=120000;
+  app.get('processCrashReports')(id);
+  assert.deepEqual([...pending.ride.crashVerdict.atFaultUids],['B','C']);
+  assert.equal(app.get('userAccounts').B.points,15);
+  assert.equal(app.get('crashFreezeState').get(app.get('userAccounts').B).count,1);
+  app.get('processCrashReports')(id);
+  assert.equal(app.get('userAccounts').B.points,15);
+});
+
+test('房主已报但未确认名单时 BC 失败判 BC，全队 BCD 失败判 A，房主已确认的在场席位排除', async t => {
   const app = await boot(temporaryData(t));
   const cases = [
     { failed: ['B', 'C'], expected: ['B', 'C'], host: { evidenceVersion: 2, enteredUids: [] } },
@@ -446,7 +624,7 @@ test('实际双层报告的归责结论随车次持久化，重启后保留原�
     { name: '房主确认 C 缺席', reports: [['A', {
       evidenceVersion: 2, enteredUids: ['B', 'D'], missingUids: ['C']
     }]], expected: ['C'], reason: 'verified-missing' },
-    { name: 'B/C 自报失败', reports: [['B'], ['C']], expected: ['B', 'C'], reason: 'reported-failures' },
+    { name: 'B/C 自报失败，房主与 D 未报', reports: [['B'], ['C']], expected: ['A', 'D'], reason: 'host-and-unreported-guest' },
     { name: '全部队员自报失败', reports: [['B'], ['C'], ['D']], expected: ['A'], reason: 'all-guests-failed' },
     { name: '只有房主超时报告', reports: [['A']], expected: [], reason: 'insufficient-evidence' },
     { name: '已入场证据排除失败自报', reports: [
