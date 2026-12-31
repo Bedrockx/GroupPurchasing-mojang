@@ -642,6 +642,8 @@ ipcMain.handle('consume-command', (_event, { file, id }) => {
 
 // 只关闭本次发车启动的子进程，不按进程名或 PID 查找。
 let activeBgi = null;
+// 取消按顺序先关 BGI 再关原神。BGI 退出后仍需核对本次启动的 PID 和时间下界。
+let lastDragonStart = null;
 function launchDragon(name, folder, channel = '') {
   if (!name || !validPath(folder) || key(folder) !== key(desktopConfig.bgiFolder || '.')) throw new Error('BetterGI 配置无效');
   return new Promise((resolve, reject) => {
@@ -651,6 +653,7 @@ function launchDragon(name, folder, channel = '') {
     child.once('error', reject);
     child.once('spawn', () => {
       activeBgi = { child, channel, folder };
+      lastDragonStart = { pid: child.pid, at: Date.now() };
       child.once('exit', () => { if (activeBgi?.child === child) activeBgi = null; });
       child.unref();
       resolve(child.pid);
@@ -888,7 +891,7 @@ function processSnapshot(output, both) {
   return found.size === Number(match[2]) ? found : null;
 }
 
-async function closeLocalProcess(name, verifyOnly = false, expectedPid, requestedAt, validate, both = false) {
+async function closeLocalProcess(name, verifyOnly = false, expectedPid, requestedAt, validate, both = false, sourceBgiPid) {
   if (!['BetterGI.exe', 'YuanShen.exe'].includes(name)) throw new Error('进程名无效');
   if (!process.env.USERNAME) throw new Error('无法确认当前 Windows 用户');
   const filter = 'USERNAME eq ' + process.env.USERNAME;
@@ -941,6 +944,8 @@ async function closeLocalProcess(name, verifyOnly = false, expectedPid, requeste
   }
   // 未拿到启动 PID 时调用方会传 0，只准确认已退出。补查也不得认领请求发出之后启动的进程。
   const replaced = current => Array.from(current).some(([pid, started]) =>
+    // 取消已启动的车次时，不认领本车 BGI 启动前已存在或启动时刻无法区分的原神。
+    (sourceBgiPid != null && (lastDragonStart?.pid !== sourceBgiPid || started <= lastDragonStart.at)) ||
     started >= cutoff || (expectedPid != null && (pid !== expectedPid || activeBgi?.child.pid !== pid)) ||
     pending.get(pid) !== started);
   if (replaced(pending)) return changed();
@@ -1020,11 +1025,11 @@ ipcMain.handle('confirm-process-close', (event, token, requestId, name, allowed)
 
 // 重复点击和一条龙启动同时关闭同一程序时，等待同一份核验结果。
 const closingProcesses = new Map();
-ipcMain.handle('close-process', (event, name, verifyOnly, expectedPid, requestedAt, requestId, both) => {
+ipcMain.handle('close-process', (event, name, verifyOnly, expectedPid, requestedAt, requestId, both, sourceBgiPid) => {
   const verify = verifyOnly === true;
   if (!verify && closingProcesses.has(name)) return closingProcesses.get(name);
   const guard = requestId ? guardCloseRequest(event, requestId, name) : null;
-  const result = closeLocalProcess(name, verify, expectedPid, requestedAt, guard?.check, verify && both === true)
+  const result = closeLocalProcess(name, verify, expectedPid, requestedAt, guard?.check, verify && both === true, sourceBgiPid)
     .finally(() => {
       guard?.dispose();
       if (!verify) closingProcesses.delete(name);

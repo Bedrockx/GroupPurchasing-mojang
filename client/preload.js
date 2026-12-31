@@ -10,7 +10,7 @@ window.addEventListener('change', event => {
 // 渲染层持有账号、调度和队列的最新状态。只回传本次关闭是否仍有效，不跨 IPC 传递函数。
 let pageActive = true;
 window.addEventListener('pagehide', () => { pageActive = false; });
-async function closeProcess(name, verifyOnly = false, expectedPid, requestedAt, validate, both = false) {
+async function closeProcess(name, verifyOnly = false, expectedPid, requestedAt, validate, both = false, sourceBgiPid) {
   // 同一窗口重新加载后不能复用旧页面的请求编号。
   const id = crypto.randomUUID();
   const confirm = (_event, requestId, token, target, retrying) => {
@@ -20,7 +20,7 @@ async function closeProcess(name, verifyOnly = false, expectedPid, requestedAt, 
     ipcRenderer.invoke('confirm-process-close', token, id, target, allowed).catch(() => {});
   };
   ipcRenderer.on('check-process-close', confirm);
-  try { return await ipcRenderer.invoke('close-process', name, verifyOnly, expectedPid, requestedAt, id, both); }
+  try { return await ipcRenderer.invoke('close-process', name, verifyOnly, expectedPid, requestedAt, id, both, sourceBgiPid); }
   finally { ipcRenderer.removeListener('check-process-close', confirm); }
 }
 

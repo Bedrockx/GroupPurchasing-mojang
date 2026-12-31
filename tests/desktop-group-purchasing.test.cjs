@@ -1142,7 +1142,7 @@ function processHandoffDesktop() {
   const main = fs.readFileSync(path.join(__dirname,'../client/main.js'),'utf8');
   const preload = fs.readFileSync(path.join(__dirname,'../client/preload.js'),'utf8');
   const handlers = new Map();
-  const state = {d, actions:[], pids:new Map([['BetterGI.exe','201'],['YuanShen.exe','301']])};
+  const state = {d, actions:[], started:new Map(), pids:new Map([['BetterGI.exe','201'],['YuanShen.exe','301']])};
   const rendererEvents = new (require('node:events').EventEmitter)();
   const sender = Object.assign(new (require('node:events').EventEmitter)(), {
     isDestroyed:()=>false, send:(type,...args)=>rendererEvents.emit(type,{},...args)
@@ -1153,7 +1153,7 @@ function processHandoffDesktop() {
   const source = main.slice(main.indexOf('let activeBgi ='),main.indexOf('function readLocalJson(')) +
     main.slice(main.indexOf('// 关闭进程。'),main.indexOf('// 日志功能'));
   vm.runInNewContext(source,{
-    path, process:{pid:101,env:{USERNAME:'模拟用户'}}, TextDecoder, writeClientLog(){}, setTimeout, clearTimeout,
+    path, process:{pid:101,env:{USERNAME:'模拟用户'}}, Date:d.run('Date'), performance, TextDecoder, writeClientLog(){}, setTimeout, clearTimeout,
     ipcMain:{handle:(name,fn)=>handlers.set(name,fn)}, desktopConfig:{bgiFolder:'测试BGI'}, validPath:()=>true, key:x=>x,
     spawn(file) {
       assert.equal(path.basename(file),'BetterGI.exe');
@@ -1177,7 +1177,7 @@ function processHandoffDesktop() {
           if (pair) return done(null,Buffer.from('PAIR:101:' + Number(state.pids.has('BetterGI.exe')) +
             ':' + Number(state.pids.has('YuanShen.exe'))));
           const pid = state.pids.get(name);
-          const row = pid ? '1:' + pid + ':' + (state.born || 1) : '0:';
+          const row = pid ? '1:' + pid + ':' + (state.started.get(pid) || state.born || 1) : '0:';
           done(null,Buffer.from('OK:101:' + row));
         };
         if (state.onQuery) {
@@ -1706,6 +1706,133 @@ test('晚加入共享 BGI 关闭时不沿用加入前的空表，独立原神关
       }
       if (cleanup) assert.equal(d.run('launchRecovery.rooms.length'),reopened ? 0 : 2,tag);
     }
+  }
+});
+
+test('发车前的独立关闭不因启动新 BGI 丢失保护，取消只清理本车启动后出现的原神',async()=>{
+  for(const source of ['手机','桌面','文件']) for(const phase of ['就绪后','关闭中']) {
+    for(const failed of [false,true]) for(const timing of ['车前','车后','未重开','取消不勾选']) {
+      const mock=processHandoffDesktop();
+      const {d}=mock;
+      const box=d.run("document.getElementById('close-genshin-checkbox')");
+      await d.run("prepare('新车')");
+      let launching;
+      if(phase==='关闭中') {
+        mock.delayKill='BetterGI.exe';
+        launching=d.run("departNew('新车')");
+        await new Promise(setImmediate);
+      }
+      const bgiDone=mock.finish;
+      d.advance(100);
+      mock.delayKill='YuanShen.exe';
+      if(source==='手机') await d.run("handleMobileControlCommand('close-game',{targetSocketId:'手机'},'测试')");
+      else if(source==='桌面') d.run("closeGenshin(true)");
+      else {
+        box.checked=true;
+        d.snapshot('关闭原神');
+        d.run("snapshot.content=JSON.stringify({'mojiang-command':true,command:'close-process',params:{process:'原神'}})");
+        assert.equal(await d.consume(),true);
+        box.checked=false;
+      }
+      await new Promise(setImmediate);
+      if(failed) mock.failList=true;
+      mock.finish();
+      await new Promise(setImmediate);
+      assert.equal(d.run('preparedRide.gameClosed'),!failed);
+      const open=()=>{mock.pids.set('YuanShen.exe','303');mock.started.set('303',d.run('Date.now()'));};
+      if(timing==='车前' || timing==='取消不勾选') open();
+      d.advance(300);
+      if(bgiDone) bgiDone();
+      await (launching || d.run("departNew('新车')"));
+      assert.equal(d.sent.at(-1).success,true);
+      d.advance(200);
+      if(timing==='车后') open();
+      box.checked=timing!=='取消不勾选';
+      d.advance(850);
+      await d.run('cancelNew()');
+      const tag=[source,phase,failed,timing].join('/');
+      assert.equal(mock.actions.includes('关303'),timing==='车后',tag);
+      assert.equal(mock.pids.has('YuanShen.exe'),timing==='车前' || timing==='取消不勾选',tag);
+      assert.equal(d.sent.at(-1).success,timing!=='车前',tag);
+      if(timing==='车前') assert.equal(d.sent.at(-1).reasonCode,'GAME_CHANGED');
+      assert.equal(d.run('launchRecovery.rooms.length'),timing==='车前' ? 0 : 2,tag);
+    }
+  }
+});
+
+test('已知必关目标更换时联机不能先关另一目标，未勾选原神时独立变化不阻止发车',async()=>{
+  for (const source of ['手机','桌面','文件']) for (const required of [true,false]) {
+    const mock=processHandoffDesktop();
+    const {d}=mock;
+    const box=d.run("document.getElementById('close-genshin-checkbox')");
+    box.checked=true;
+    await d.run("prepare('新车')");
+    mock.delayKill='YuanShen.exe';
+    if (source==='手机') await d.run("handleMobileControlCommand('close-game',{targetSocketId:'手机'},'测试')");
+    else if(source==='桌面') d.run("closeGenshin(true)");
+    else {
+      d.snapshot('关闭原神');
+      d.run("snapshot.content=JSON.stringify({'mojiang-command':true,command:'close-process',params:{process:'原神'}})");
+      assert.equal(await d.consume(),true);
+    }
+    await new Promise(setImmediate);
+    mock.pids.set('YuanShen.exe','303');
+    mock.finish();
+    await new Promise(setImmediate);
+    box.checked=required;
+    mock.pids.set('BetterGI.exe','409');
+    d.advance(500);
+    await d.run("departNew('新车')");
+    assert.equal(d.sent.at(-1).success,!required);
+    if(required) assert.equal(d.sent.at(-1).reasonCode,'GAME_CHANGED');
+    assert.deepEqual(mock.actions,required ? ['关301'] : ['关301','关409','开202']);
+    assert.equal(mock.pids.get('YuanShen.exe'),'303');
+  }
+});
+
+test('原神查询途中取消并改为保留，不再下发关闭，明确的手动关闭仍可执行',async()=>{
+  for(const manual of [false,true]) {
+    const mock=processHandoffDesktop();
+    const { d }=mock;
+    d.run("document.getElementById('close-genshin-checkbox').checked=true");
+    mock.onQuery = name => name==='YuanShen.exe' ? '等待' : null;
+    await d.run("prepare('新车')");
+    const launching=d.run("departNew('新车')");
+    await new Promise(setImmediate);
+    mock.onQuery=null;
+    d.run("document.getElementById('close-genshin-checkbox').checked=false");
+    const authorize=manual && d.run('closeGenshin(true)');
+    const cleanup=d.run('cancelNew()');
+    mock.sample();
+    await Promise.all([launching,cleanup,authorize]);
+    assert.deepEqual(mock.actions,manual ? ['关201','关301'] : ['关201']);
+    assert.equal(d.sent.at(-1).success,true);
+    assert.equal(d.run('launchRecovery.rooms.length'),2);
+  }
+});
+
+test('取消已启动的车，原神早于或同刻启动、取消后新开及不属于该 BGI 的请求均不关闭',async()=>{
+  for(const when of ['之前','同时','之后','取消时','其他启动']) {
+    const mock=processHandoffDesktop();
+    const {d}=mock;
+    d.run("document.getElementById('close-genshin-checkbox').checked=true");
+    await d.run("prepare('新车')");
+    await d.run("departNew('新车')");
+    const start=d.run('Date.now()');
+    mock.pids.set('YuanShen.exe','305');
+    mock.started.set('305',start+({'之前':-1,'同时':0,'之后':1,'取消时':500,'其他启动':100})[when]);
+    d.advance(500);
+    if(when==='其他启动') {
+      const result=await d.api.closeProcess('YuanShen.exe',false,undefined,d.run('Date.now()'),undefined,false,999);
+      assert.equal(result.reasonCode,'GAME_CHANGED');
+      assert.equal(mock.pids.get('YuanShen.exe'),'305');
+      continue;
+    }
+    await d.run("cancelNew()");
+    assert.equal(mock.actions.includes('关305'),when==='之后',when);
+    assert.equal(d.sent.at(-1).success,when==='之后');
+    if(when!=='之后') assert.equal(d.sent.at(-1).reasonCode,'GAME_CHANGED');
+    assert.equal(d.run("launchRecovery.rooms.length"),when==='之后' ? 2 : 0);
   }
 });
 
