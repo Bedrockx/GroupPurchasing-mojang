@@ -60,7 +60,7 @@ test('只读查询组件在临时目录核对同用户、不同用户、空表�
     // 只查询临时程序自身。另一用户使用人工 SID 比对，不操作用户现场。
     const source = fs.readFileSync(path.join(client,'ProcessSnapshot.cs'),'utf8')
         .replace('BetterGI.exe',helper).replace('YuanShen.exe',absent)
-        .replace('if (!Owns(current, row.UserSid))', 'if (!Owns(Environment.GetEnvironmentVariable("MOJANG_TEST_OTHER") == "1" ? new SecurityIdentifier(WellKnownSidType.NullSid, null) : current, row.UserSid))');
+        .replace('if (!Owns(current, process)) continue;', 'if (!Owns(Environment.GetEnvironmentVariable("MOJANG_TEST_OTHER") == "1" ? new SecurityIdentifier(WellKnownSidType.NullSid, null) : current, process)) continue;');
     assert.doesNotMatch(source,/BetterGI\.exe|YuanShen\.exe/);
     fs.writeFileSync(path.join(src,'ProcessSnapshot.cs'),source);
     fs.copyFileSync(path.join(client,hook),path.join(src,hook));
