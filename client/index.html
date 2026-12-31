@@ -2148,20 +2148,52 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
         let commandAccountSince = 0;
         let supportsReportAck = false;
         let supportsRideProgress = false;
+        // 同一账号断线重连仍共用内存队列。首次读取失败时保留旧文件，恢复后再合并本次新增项。
+        const accountReports = new Map();
         function readReportQueue() {
-            try { return new Map(JSON.parse(localStorage.getItem('pendingReports:' + accountId) || '[]')); }
-            catch (error) { addLog('读取待确认报告失败：' + error.message, 'error'); return new Map(); }
+            let state = accountReports.get(accountId);
+            if (!state) {
+                state = { items: new Map(), loaded: false, dirty: false, confirmed: new Set() };
+                accountReports.set(accountId, state);
+            }
+            if (!state.loaded) {
+                try {
+                    const saved = new Map(JSON.parse(localStorage.getItem('pendingReports:' + accountId) || '[]'));
+                    for (const [id, item] of saved) {
+                        if (!state.items.has(id) && !state.confirmed.has(id)) state.items.set(id, item);
+                    }
+                    state.loaded = true;
+                    state.confirmed.clear();
+                } catch (error) { addLog('读取待确认报告失败：' + error.message, 'error'); }
+            }
+            return state.items;
         }
         function persistReportQueue() {
+            const state = accountReports.get(accountId);
+            if (!state || state.items !== retryQueue) throw new Error('报告账号已变更');
+            state.dirty = true;
+            if (!state.loaded) readReportQueue();
+            if (!state.loaded) throw new Error('旧报告尚未读出，暂不覆盖');
             localStorage.setItem('pendingReports:' + accountId, JSON.stringify(Array.from(retryQueue)));
+            state.dirty = false;
+        }
+        function reportsNeedSync() {
+            const state = accountReports.get(accountId);
+            return state && (!state.loaded || state.dirty);
+        }
+        function syncReportQueue() {
+            try { persistReportQueue(); }
+            catch (error) { addLog('待确认报告暂未写入本机：' + error.message, 'warning'); }
         }
         function handleReportAck(data) {
             if (!retryQueue.has(data.reportId) || (!data.success && data.retryable)) return;
             retryQueue.delete(data.reportId);
-            persistReportQueue();
+            const state = accountReports.get(accountId);
+            if (state && !state.loaded) state.confirmed.add(data.reportId);
+            syncReportQueue();
             if (!data.success) addLog('报告被拒绝：' + (data.message || data.reportId), 'error');
         }
-        
+
         // 显示版本号
         function displayVersion() {
             // 更新主界面的版本号
@@ -2370,7 +2402,6 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                     
                     supportsReportAck = data.supportsReportAck === true;
                     supportsRideProgress = data.supportsRideProgress === true;
-                    retryQueue = readReportQueue();
 
                     // 更新连接管理信息
                     socketId = socket.id;
@@ -2790,7 +2821,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
         }
 
         function startRetryTimer() {
-            if (retryTimer || (!retryQueue.size && !pendingFileControls.size && !pendingPlaceholderEnds.size)) return;
+            if (retryTimer || (!retryQueue.size && !reportsNeedSync() && !pendingFileControls.size && !pendingPlaceholderEnds.size)) return;
             retryTimer = setTimeout(() => {
                 retryTimer = null;
                 processRetryQueue();
@@ -2798,6 +2829,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
         }
 
         function processRetryQueue() {
+            if (reportsNeedSync()) syncReportQueue();
             retryPlaceholderEnds();
             for (const id of retryQueue.keys()) sendQueuedReport(id);
             drainFileControls();
@@ -3213,6 +3245,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                 commandAccountSince = Date.now();
             }
             accountId = nextAccount;
+            retryQueue = readReportQueue();
             saveCommandOwner(nextAccount);
         }
 

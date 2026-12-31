@@ -1028,6 +1028,53 @@ test('进度快照校验通道、车次和席位，累积补传，每个节点�
   assert.equal(s.d.sent.some(m=>m.type==='report-crash'),false);
 });
 
+test('同账号断网时读写失败，重连合并未确认进度，切换账号不串发且已确认的不再重发',async()=>{
+  for (const failure of ['写入','读取','部分写入']) {
+    const s=await progressDesktop();
+    const { d }=s;
+    d.run("isLoggedIn=socket.connected=false; const get=localStorage.getItem, put=localStorage.setItem;");
+    const stages=['started','waiting','full','cleared','finished'];
+    if(failure==='部分写入') {s.snapshot(stages.slice(0,2));await s.poll();}
+    if(failure!=='读取') d.run("localStorage.setItem=(key,value)=>{if(key.startsWith('pendingReports:'))throw Error('暂时不可写');put(key,value);}");
+    s.snapshot(stages);
+    await s.poll();
+    assert.equal(d.run('progressMonitor'),null);
+    assert.equal(d.run('retryQueue.size'),5);
+    if(failure==='读取') d.run("localStorage.getItem=key=>{if(key.startsWith('pendingReports:'))throw Error('暂时不可读');return get(key);}");
+    d.run("bindCommandAccount('乙');retryQueue=readReportQueue()");
+    d.reconnect();
+    assert.equal(s.reports().length,0);
+    d.run("bindCommandAccount('甲');retryQueue=readReportQueue()");
+    d.reconnect();
+    assert.deepEqual(s.reports().map(m=>m.stage),stages);
+    const first=s.reports()[0].reportId;
+    d.run("handleReportAck")({reportId:first,success:true});
+    d.run("localStorage.getItem=get;localStorage.setItem=put;bindCommandAccount('甲');retryQueue=readReportQueue()");
+    d.reconnect();
+    assert.deepEqual(s.reports().slice(5).map(m=>m.stage),stages.slice(1));
+    assert.equal(d.run("JSON.parse(get('pendingReports:甲')).length"),4);
+    for (const m of s.reports().slice(5)) d.run("handleReportAck")({reportId:m.reportId,success:true});
+    d.run("retryQueue=readReportQueue()");
+    d.reconnect();
+    assert.equal(s.reports().length,9);
+    assert.equal(d.run('retryQueue.size'),0);
+  }
+});
+
+test('登录首次读队列失败不让新记录覆盖磁盘报告，读取恢复后按编号合并仅发送本账号',()=>{
+  const history = [['先前报告',{message:{type:'report-ride-progress',reportId:'先前报告',rideId:'上一车',stage:'entered',uid:'1'}}]];
+  const storage=new Map([['pendingReports:甲',JSON.stringify(history)]]);
+  const read=storage.get.bind(storage);
+  storage.get=key=>{if(key==='pendingReports:甲')throw Error('暂时不可读');return read(key);};
+  const d=desktop(storage);
+  d.run("supportsRideProgress=true;queueRideStep({owner:'甲',rideId:'车一',uid:'1',progressChannel:'通道'},'started')");
+  assert.deepEqual(JSON.parse(read('pendingReports:甲')),history);
+  storage.get=read;
+  d.reconnect();
+  assert.deepEqual(d.sent.map(m=>m.stage).sort(),['entered','started']);
+  assert.equal(JSON.parse(read('pendingReports:甲')).length,2);
+});
+
 test('取消、切号、换车或调度删除后才回来的进度一律不转发',async()=>{
   for(const action of ["cancelNew('进度车')","bindCommandAccount('乙')","currentRideIdentifier='另一车'","schedules=[]"]) {
     const s=await progressDesktop();
