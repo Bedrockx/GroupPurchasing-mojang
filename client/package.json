@@ -5,6 +5,7 @@
   "author": "mno",
   "main": "main.js",
   "scripts": {
+    "prestart": "node build-process-snapshot.cjs",
     "start": "electron .",
     "build": "electron-builder",
     "build:release": "electron-builder && node copy-release-files.js"
@@ -12,6 +13,7 @@
   "build": {
     "appId": "com.mojang.app",
     "productName": "mojang",
+    "afterPack": "./build-process-snapshot.cjs",
     "icon": "icon.ico",
     "win": {
       "target": [

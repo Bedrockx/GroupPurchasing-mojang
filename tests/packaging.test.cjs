@@ -37,7 +37,7 @@ for (const script of ['build','package-full','package-update']) {
         const stale = put(src,script==='build'?'dist/stale.txt':'mojang/stale.txt');
         fs.writeFileSync(path.join(src,'npm.cmd'),'@echo off\r\necho ok>built.txt\r\nexit /b 0\r\n');
         for (const file of ['dist/win-unpacked/mojang.exe','dist/win-unpacked/resources/app.asar',
-            'updater.ps1','modelUser/sample.json']) put(src,file);
+            'dist/win-unpacked/resources/mojang-process-query.exe','updater.ps1','modelUser/sample.json']) put(src,file);
         // 只运行临时副本，npm 由同目录的替身处理，不启动真实构建或安装。
         const result = spawnSync('cmd.exe',['/d','/c','call "'+path.join(src,script+'.bat')+'"'],{
             cwd:other, windowsHide:true, windowsVerbatimArguments:true, input:'\r\n', timeout:15000
@@ -48,8 +48,64 @@ for (const script of ['build','package-full','package-update']) {
         assert.equal(fs.existsSync(stale),false);
         const expected = script==='build' ? 'built.txt' : 'mojang/resources/app.asar';
         assert.ok(fs.existsSync(path.join(src,expected)));
+        if (script !== 'build') assert.ok(fs.existsSync(path.join(src,'mojang/resources/mojang-process-query.exe')));
     });
 }
+
+test('只读查询组件在临时目录核对同用户、不同用户、空表和双目标', {skip:process.platform!=='win32'}, t => {
+    const {src,other}=fixture(t);
+    const hook = require(path.join(client,'package.json')).build.afterPack;
+    const helper = 'mojang-process-query.exe';
+    const absent = 'mojang-absent-' + process.pid + '.exe';
+    // 只查询临时程序自身。另一用户使用人工 SID 比对，不操作用户现场。
+    const source = fs.readFileSync(path.join(client,'ProcessSnapshot.cs'),'utf8')
+        .replace('BetterGI.exe',helper).replace('YuanShen.exe',absent)
+        .replace('if (!Owns(current, row.UserSid))', 'if (!Owns(Environment.GetEnvironmentVariable("MOJANG_TEST_OTHER") == "1" ? new SecurityIdentifier(WellKnownSidType.NullSid, null) : current, row.UserSid))');
+    assert.doesNotMatch(source,/BetterGI\.exe|YuanShen\.exe/);
+    fs.writeFileSync(path.join(src,'ProcessSnapshot.cs'),source);
+    fs.copyFileSync(path.join(client,hook),path.join(src,hook));
+    require(path.join(src,hook))({appOutDir:other});
+    const file = path.join(other,'resources',helper);
+    const run = (mode,foreign=false,caller=process.pid) => {
+        const r=spawnSync(file,[String(caller),mode],{windowsHide:true,encoding:'utf8',timeout:5000,
+            env:{...process.env,MOJANG_TEST_OTHER:foreign?'1':'0'}});
+        assert.ifError(r.error);
+        return {pid:r.pid,code:r.status,out:r.stdout.trim()};
+    };
+    const own=run(helper);
+    assert.equal(own.code,0);
+    assert.match(own.out,new RegExp('^OK:'+process.pid+':1:'+own.pid+':\\d{13}$'));
+    assert.equal(run('both').out,'PAIR:'+process.pid+':1:0');
+    assert.equal(run(absent).out,'OK:'+process.pid+':0:');
+    assert.equal(run(helper,true).out,'OK:'+process.pid+':0:');
+    assert.equal(run('both',true).out,'PAIR:'+process.pid+':0:0');
+    const invalid=run(absent,false,2147483647);
+    assert.notEqual(invalid.code,0);
+    assert.equal(invalid.out,'');
+    assert.notEqual(run('任意程序.exe').code,0);
+});
+
+test('正式构建复制同一个查询组件到更新目录，缺少组件时停止', t => {
+    const {src,other,put}=fixture(t);
+    const vm=require('node:vm');
+    const pack=fs.readFileSync(path.join(client,'../packaging/pack.cjs'),'utf8');
+    // 只演练目录复制。替代构建、读取 Git 和生成 ZIP 的操作。
+    const fromClient = () => ({});
+    fromClient.resolve = () => '模拟构建器';
+    const build = vm.runInNewContext(pack.slice(pack.indexOf('function copy('),pack.indexOf('function publishPackages(')) + '\nbuildPackages',
+        {fs,path,process,repo:src,client:src,group:'模拟团购',fromClient,execFileSync(){},makeZip(){},
+            trackedFiles:first=>first==='client/updater.ps1'?['client/updater.ps1','client/modelUser/a.json']:
+                first==='模拟团购/manifest.json'?['模拟团购/manifest.json','模拟团购/main.js','模拟团购/settings.json','模拟团购/README.md','模拟团购/assets/a.json']:[]});
+    for(const file of ['client/updater.ps1','client/modelUser/a.json','模拟团购/main.js','模拟团购/settings.json','模拟团购/README.md','模拟团购/assets/a.json']) put(src,file);
+    fs.writeFileSync(put(src,'模拟团购/manifest.json'),JSON.stringify({main:'main.js',settings_ui:'settings.json',version:'测试'}));
+    put(other,'build/win-unpacked/mojang.exe');
+    put(other,'build/win-unpacked/resources/app.asar');
+    const run = () => build(other,path.join(other,'ready'),'');
+    assert.throws(run,/mojang-process-query/);
+    put(other,'build/win-unpacked/resources/mojang-process-query.exe');
+    assert.equal(run(),'测试');
+    assert.equal(fs.readFileSync(path.join(other,'desktop-update/resources/mojang-process-query.exe'),'utf8'),'模拟文件');
+});
 
 test('构建输入缺失、输出是链接或类型非法时保留目录内容',t=>{
     const {src,other,put} = fixture(t);
@@ -93,6 +149,7 @@ test('缺更新器、缺模板、模板为空或含目录链接时保留旧包',
             assert.equal(fs.readFileSync(old,'utf8'),'模拟文件');
         }
     };
+    put(src,'dist/win-unpacked/resources/mojang-process-query.exe');
     put(src,'updater.ps1');
     expectFailure();
     fs.mkdirSync(path.join(src,'modelUser'));

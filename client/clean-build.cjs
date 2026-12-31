@@ -34,6 +34,7 @@ inputPath('package.json');
 if (mode !== 'build') {
     inputPath('updater.ps1');
     inputPath('dist/win-unpacked/resources/app.asar');
+    inputPath('dist/win-unpacked/resources/mojang-process-query.exe');
     if (!checkTree(inputPath('modelUser', true))) throw new Error('模板目录为空，原输出已保留');
     if (mode === 'full') {
         inputPath('dist/win-unpacked/mojang.exe');

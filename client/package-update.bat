@@ -9,7 +9,7 @@ exit /b %result%
 
 :run
 echo Starting UPDATE packaging process...
-echo This will create a minimal package with app.asar, updater.ps1 and modelUser
+echo This will create a minimal package with app.asar, the process query helper, updater.ps1 and modelUser
 echo.
 echo Step 1: Clearing mojang directory...
 node ".\clean-build.cjs" update
@@ -56,6 +56,10 @@ if exist "dist\win-unpacked\resources\app.asar" (
     pause
     exit /b 1
 )
+echo.
+echo Copying process query helper...
+copy /y "dist\win-unpacked\resources\mojang-process-query.exe" "mojang\resources\" >nul
+if errorlevel 1 exit /b 1
 echo.
 echo Step 5: Copying modelUser folder...
 if exist "modelUser" (
