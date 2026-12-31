@@ -1188,6 +1188,19 @@ async function openCancellingLaunch(t, legacy = []) {
   return { app, scheduled, rideId, manager, ack, cancel, until, fire, other };
 }
 
+test('进程首查、关闭和复核异常按固定原因记录，不采信桌面原始输出',async t=>{
+  const { app, rideId, manager } = await openCancellingLaunch(t);
+  await app.send('D', { type:'ride-started',uid:'D',rideId,success:false,reasonCode:'BGI_QUERY_TIMEOUT',message:'私有清单' });
+  for (const [uid,reasonCode] of [['A','BGI_VERIFY_TIMEOUT'],['B','GAME_CLOSE_FAILED'],['C','GAME_QUERY_FAILED'],['D','GAME_VERIFY_FAILED']]) {
+    await app.send(uid, {type:'ride-cleaned',uid,rideId,success:false,reasonCode,message:'私有清单'});
+  }
+  assert.equal(manager.launchRecoveries.size,0);
+  for(const part of ['BGI 进程查询超时','BGI 退出复核超时','原神关闭后仍未确认退出','原神进程查询失败','原神退出复核失败']) {
+    assert.ok(app.logs.some(line=>line.includes(part)),part);
+  }
+  assert.ok(app.logs.every(line=>!line.includes('私有清单')));
+});
+
 test('第 15 车混合版本回放，旧端不补排，已确认清理的席位仅在保护到期恢复原房', async t => {
   const { app, rideId, manager, ack, until, fire, other } = await openCancellingLaunch(t, ['B']);
   app.clock.now += 51;

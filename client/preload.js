@@ -34,7 +34,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   checkRideSetup: task => ipcRenderer.invoke('check-ride-setup', task),
   takePlaceholder: task => ipcRenderer.invoke('take-placeholder', task),
   finishPlaceholder: task => ipcRenderer.invoke('finish-placeholder', task),
-  closeProcess: (name, verifyOnly = false, expectedPid) => ipcRenderer.invoke('close-process', name, verifyOnly, expectedPid),
+  closeProcess: (name, verifyOnly = false, expectedPid, requestedAt) => ipcRenderer.invoke('close-process', name, verifyOnly, expectedPid, requestedAt),
   writeLog: (level, message) => ipcRenderer.invoke('write-log', { level, message }),
   readFile: (file, callback) => ipcRenderer.invoke('read-file', file).then(data => callback(null, data), error => callback(error.message)),
   getFileContent: file => ipcRenderer.invoke('read-file', file),

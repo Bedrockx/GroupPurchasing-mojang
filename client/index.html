@@ -2017,7 +2017,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
         const rememberVisibleLists = followViewport();
 
         // 注意：更新用户端版本号时需要同步更新 package.json 中的版本号
-        const VERSION = '2.3.3';
+        const VERSION = '2.3.4';
         let socket;
         let isLoggedIn = false;
         let isLoggingIn = false; // 登录状态标志，防止重复登录
@@ -4129,8 +4129,9 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                 if (result?.reasonCode === 'BGI_CHANGED' || result?.reasonCode === 'GAME_CHANGED') {
                     ride.cleanupBlocker = result.reasonCode;
                 }
-                if (name === 'BetterGI.exe') ride.bgiClosed = result === true;
-                else ride.gameClosed = result === true;
+                const key = name === 'BetterGI.exe' ? 'bgi' : 'game';
+                ride[key + 'Closed'] = result === true;
+                ride[key + 'CloseReason'] = Object.hasOwn(RIDE_PROBLEMS, result?.reasonCode) ? result.reasonCode : null;
             }
             return result === true;
         }
@@ -4139,8 +4140,11 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             if (ride?.cleanupBlocker) return false;
             const bgi = name === 'BetterGI.exe';
             const label = bgi ? 'BGI' : '原神';
-            const verifyOnly = (bgi ? ride?.bgiClosed : ride?.gameClosed) !== undefined;
-            const expectedPid = bgi ? ride?.bgiPid : undefined;
+            // 启动调用已交出但没有子进程 PID 时，无法认领之后出现的 BGI 或原神。
+            const noPid = ride?.startRequested && !ride.bgiPid;
+            const verifyOnly = noPid || (bgi ? ride?.bgiClosed : ride?.gameClosed) !== undefined;
+            const expectedPid = noPid ? 0 : bgi ? ride?.bgiPid : undefined;
+            if (!ride) dragonRetryEpoch++;
             if (!window.electronAPI?.closeProcess) {
                 addLog(label + '关闭功能仅在Electron环境中可用', 'warning');
                 return rememberCloseResult(ride, name, false);
@@ -4148,7 +4152,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             if (verifyOnly) {
                 addLog('重新确认' + label + '是否已退出', 'info');
                 try {
-                    const result = await window.electronAPI.closeProcess(name, true, expectedPid);
+                    const result = await window.electronAPI.closeProcess(name, true, expectedPid, ride.closeRequestedAt);
                     if (result?.reasonCode) addLog(result.message || '进程已更换，停止关闭', 'error');
                     return rememberCloseResult(ride, name, result);
                 } catch (error) {
@@ -4158,7 +4162,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             }
             if (!pendingProgramCloses.has(name)) {
                 addLog('正在关闭' + label + '...', 'info');
-                const closing = Promise.resolve(window.electronAPI.closeProcess(name, false, expectedPid))
+                const closing = Promise.resolve(window.electronAPI.closeProcess(name, false, expectedPid, ride?.closeRequestedAt))
                     .then(result => {
                         if (result?.reasonCode) addLog(result.message || '进程已更换，停止关闭', 'error');
                         return result;
@@ -4409,6 +4413,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
         }
 
         // 一条龙任务管理机制
+        let dragonRetryEpoch = 0; // 新车或独立关闭使旧任务的延迟补试失效
         let activeDragonLaunch = null; // 当前关闭旧进程并启动新配置的操作
         let pendingDragonTask = null; // 待执行的一条龙任务（单任务位）
         let dragonTimer = null; // 当前运行的计时器
@@ -4508,39 +4513,68 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
         }
 
         // 实际执行一条龙启动
-        async function executeDragonLaunch({ configName, closeGame, ride, schedule, placeholder }) {
+        async function executeDragonLaunch({ configName, closeGame, ride, schedule, placeholder, isRideTask }) {
             const generation = loginGeneration;
+            const retryEpoch = dragonRetryEpoch;
+            const sourceRide = currentRideIdentifier;
+            const bgiFolder = getBgiFolderPath();
+            const state = ride || {};
+            state.closeRequestedAt = Date.now();
+            let retried = false;
             const checkActive = () => {
                 if (ride && preparedRide !== ride) throw new Error('发车已取消');
-                if (ride && ride.folder !== getBgiFolderPath()) throw Object.assign(new Error('BGI 主目录已变更'), { reasonCode: 'CONFIG_CHANGED' });
+                if ((ride?.folder ?? bgiFolder) !== getBgiFolderPath()) throw Object.assign(new Error('BGI 主目录已变更'), { reasonCode: 'CONFIG_CHANGED' });
                 if (generation !== loginGeneration || !isScheduleCurrent(ride?.schedule || schedule) ||
                     (placeholder && !placeholderCurrent(placeholder))) throw Object.assign(new Error('账号或调度已变更'), { reasonCode: 'CONFIG_CHANGED' });
+                if (retried && (retryEpoch !== dragonRetryEpoch || pendingDragonTask || preparedRide || launchRecovery ||
+                    timerType === 'protection' || sourceRide !== currentRideIdentifier || Date.now() - state.closeRequestedAt > 30000)) {
+                    throw new Error('任务已被取消、替换或过期，停止补试');
+                }
             };
             checkActive();
-            const bgiFolder = getBgiFolderPath();
             if (!bgiFolder) throw new Error('请先选择 BetterGI 文件夹');
             const closeFailed = name => {
-                const reasonCode = ride?.cleanupBlocker || (name === 'BetterGI.exe' ? 'CLOSE_BGI' : 'CLOSE_GAME');
+                const bgi = name === 'BetterGI.exe';
+                const reasonCode = state.cleanupBlocker || (bgi ? state.bgiCloseReason || 'CLOSE_BGI' : state.gameCloseReason || 'CLOSE_GAME');
                 return Object.assign(new Error(RIDE_PROBLEMS[reasonCode]), { reasonCode });
             };
-            if (!await closeBGI(ride)) throw closeFailed('BetterGI.exe');
+            const closeBeforeLaunch = async name => {
+                const bgi = name === 'BetterGI.exe';
+                const close = () => bgi ? closeBGI(state) : closeGenshin(true, state);
+                if (await close()) return;
+                const error = closeFailed(name);
+                if (ride || isRideTask || retried || !/_(QUERY|VERIFY)_TIMEOUT$/.test(error.reasonCode)) throw error;
+                // 保留当前启动步骤，不重放已消费的文件和同批报告。首查超时尚未执行关闭，沿用原时间边界。
+                retried = true;
+                checkActive();
+                addLog(error.message + '，1 秒后补试本次一条龙启动一次', 'warning');
+                await new Promise(resolve => setTimeout(resolve, 1000));
+                checkActive();
+                if (error.reasonCode.endsWith('_QUERY_TIMEOUT')) delete state[bgi ? 'bgiClosed' : 'gameClosed'];
+                if (!await close()) throw closeFailed(name);
+                checkActive();
+                // 等原神补查期间 BGI 可能已经另开，只复核，不再关闭。
+                if (!bgi && !await closeBGI(state)) throw closeFailed('BetterGI.exe');
+            };
+            await closeBeforeLaunch('BetterGI.exe');
             checkActive();
             if (closeGame) {
-                if (!await closeGenshin(true, ride)) throw closeFailed('YuanShen.exe');
+                await closeBeforeLaunch('YuanShen.exe');
                 checkActive();
             }
             // 等待原神退出时，文件指令仍可能再次要求关闭 BGI。等候期间收到取消就不提交启动。
             while (pendingProgramCloses.size) {
                 const [name, pending] = pendingProgramCloses.entries().next().value;
-                const closed = rememberCloseResult(ride, name, await pending);
+                const closed = rememberCloseResult(state, name, await pending);
                 checkActive();
                 if (!closed) throw closeFailed(name);
             }
-            if (ride?.cleanupBlocker || ride?.bgiClosed === false) throw closeFailed('BetterGI.exe');
-            if (ride?.gameClosed === false) throw closeFailed('YuanShen.exe');
+            if (state.cleanupBlocker || state.bgiClosed === false) throw closeFailed('BetterGI.exe');
+            if (state.gameClosed === false) throw closeFailed('YuanShen.exe');
             // 一旦启动交给主进程，即使调用报错也不能再沿用之前的关闭结果。
             if (ride) {
                 ride.startRequested = true;
+                delete ride.closeRequestedAt;
                 // 启动前后是不同的进程。取消时仅能沿用同一阶段的关闭确认。
                 delete ride.bgiClosed;
                 delete ride.gameClosed;
@@ -4553,7 +4587,10 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                 }
                 throw Object.assign(new Error(RIDE_PROBLEMS[pid.reasonCode]), { reasonCode: pid.reasonCode });
             }
-            if (ride && Number.isSafeInteger(pid) && pid > 0) ride.bgiPid = pid;
+            if (ride) {
+                if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('启动未返回有效的 BGI 进程 ID');
+                ride.bgiPid = pid;
+            }
             addLog('一条龙启动成功，进程 ID：' + pid, 'success');
         }
 
@@ -6158,6 +6195,16 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             CLOSE_BGI: '未能确认 BGI 已关闭',
             CLOSE_GAME: '未能确认原神已关闭',
             CLOSE_BOTH: '未能确认 BGI 和原神已关闭',
+            BGI_QUERY_TIMEOUT: 'BGI 进程查询超时',
+            BGI_QUERY_FAILED: 'BGI 进程查询失败',
+            BGI_CLOSE_FAILED: 'BGI 关闭后仍未确认退出',
+            BGI_VERIFY_TIMEOUT: 'BGI 退出复核超时',
+            BGI_VERIFY_FAILED: 'BGI 退出复核失败',
+            GAME_QUERY_TIMEOUT: '原神进程查询超时',
+            GAME_QUERY_FAILED: '原神进程查询失败',
+            GAME_CLOSE_FAILED: '原神关闭后仍未确认退出',
+            GAME_VERIFY_TIMEOUT: '原神退出复核超时',
+            GAME_VERIFY_FAILED: '原神退出复核失败',
             CLOSE_PENDING: '另有关闭操作尚未结束，本次未启动，请核对本机状态',
             BGI_CHANGED: '关闭期间 BGI 进程已更换，已停止清理，请核对本机状态',
             GAME_CHANGED: '关闭期间原神进程已更换，已停止清理，请核对本机状态',
@@ -6267,6 +6314,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                 ride.channel = crypto.randomUUID();
                 reply.placeholderKey = crypto.randomUUID();
             }
+            dragonRetryEpoch++;
             preparedRide = ride;
             ride.timeout = setTimeout(() => { if (preparedRide === ride) resetPreparedRide(); }, 120000);
             let failure = 'CHECK_FAILED';
@@ -6561,6 +6609,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             const recovery = { rideId, uid, username, generation: loginGeneration, socket, cleanupRide: ride,
                 rooms: Array.isArray(data.originalRooms) ? data.originalRooms : [], until: Date.now() + delay, finished: false };
             launchRecovery = recovery;
+            if (ride.startRequested || !ride.closeRequestedAt) ride.closeRequestedAt = Date.now();
             pendingDragonTask = null;
             resetPreparedRide();
             currentRideIdentifier = '';
@@ -6602,7 +6651,8 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                 const bgiClosed = ride.bgiClosed === true;
                 const gameClosed = !closeGame || ride.gameClosed === true;
                 success = !ride.cleanupBlocker && bgiClosed && gameClosed;
-                if (!success) reasonCode = ride.cleanupBlocker || (!bgiClosed && !gameClosed ? 'CLOSE_BOTH' : !bgiClosed ? 'CLOSE_BGI' : 'CLOSE_GAME');
+                if (!success) reasonCode = ride.cleanupBlocker || (!bgiClosed && ride.bgiCloseReason) ||
+                    (!gameClosed && ride.gameCloseReason) || (!bgiClosed && !gameClosed ? 'CLOSE_BOTH' : !bgiClosed ? 'CLOSE_BGI' : 'CLOSE_GAME');
             } catch (error) {
                 addLog('取消车进程清理出错：' + error.message, 'error');
             } finally {

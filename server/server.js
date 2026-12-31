@@ -16,7 +16,7 @@ const gunzipLog = require('util').promisify(require('zlib').gunzip);
 
 // ==================== 2. 常量定义 ====================
 // 服务端版本号
-const SERVER_VERSION = '1.5.3';
+const SERVER_VERSION = '1.5.4';
 
 // 错误类型枚举
 const ErrorType = {
@@ -3400,6 +3400,16 @@ const RIDE_PROBLEMS = Object.freeze({
   CLOSE_BGI: '未能确认 BGI 已关闭',
   CLOSE_GAME: '未能确认原神已关闭',
   CLOSE_BOTH: '未能确认 BGI 和原神已关闭',
+  BGI_QUERY_TIMEOUT: 'BGI 进程查询超时',
+  BGI_QUERY_FAILED: 'BGI 进程查询失败',
+  BGI_CLOSE_FAILED: 'BGI 关闭后仍未确认退出',
+  BGI_VERIFY_TIMEOUT: 'BGI 退出复核超时',
+  BGI_VERIFY_FAILED: 'BGI 退出复核失败',
+  GAME_QUERY_TIMEOUT: '原神进程查询超时',
+  GAME_QUERY_FAILED: '原神进程查询失败',
+  GAME_CLOSE_FAILED: '原神关闭后仍未确认退出',
+  GAME_VERIFY_TIMEOUT: '原神退出复核超时',
+  GAME_VERIFY_FAILED: '原神退出复核失败',
   CLOSE_PENDING: '另有关闭操作尚未结束，本次未启动，请核对本机状态',
   BGI_CHANGED: '关闭期间 BGI 进程已更换，已停止清理，请核对本机状态',
   GAME_CHANGED: '关闭期间原神进程已更换，已停止清理，请核对本机状态',
