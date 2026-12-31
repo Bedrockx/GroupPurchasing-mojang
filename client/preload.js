@@ -7,6 +7,23 @@ window.addEventListener('change', event => {
   }
 }, true);
 
+// 渲染层持有账号、调度和队列的最新状态。只回传本次关闭是否仍有效，不跨 IPC 传递函数。
+let pageActive = true;
+window.addEventListener('pagehide', () => { pageActive = false; });
+async function closeProcess(name, verifyOnly = false, expectedPid, requestedAt, validate, both = false, sourceBgiPid) {
+  // 同一窗口重新加载后不能复用旧页面的请求编号。
+  const id = crypto.randomUUID();
+  const confirm = (_event, requestId, token, target, retrying) => {
+    if (id !== requestId || name !== target) return;
+    let allowed = false;
+    try { allowed = pageActive && (!validate || validate(retrying) === true); } catch { /* 页面失效时不继续。 */ }
+    ipcRenderer.invoke('confirm-process-close', token, id, target, allowed).catch(() => {});
+  };
+  ipcRenderer.on('check-process-close', confirm);
+  try { return await ipcRenderer.invoke('close-process', name, verifyOnly, expectedPid, requestedAt, id, both, sourceBgiPid); }
+  finally { ipcRenderer.removeListener('check-process-close', confirm); }
+}
+
 // 渲染层只能调用客户端实际使用的操作；请求与响应由 invoke 一一对应。
 contextBridge.exposeInMainWorld('electronAPI', {
   waitForClientStartup: () => ipcRenderer.invoke('wait-client-startup'),
@@ -34,11 +51,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   checkRideSetup: task => ipcRenderer.invoke('check-ride-setup', task),
   takePlaceholder: task => ipcRenderer.invoke('take-placeholder', task),
   finishPlaceholder: task => ipcRenderer.invoke('finish-placeholder', task),
-  closeProcess: (name, verifyOnly = false, expectedPid) => ipcRenderer.invoke('close-process', name, verifyOnly, expectedPid),
+  closeProcess,
   writeLog: (level, message) => ipcRenderer.invoke('write-log', { level, message }),
   readFile: (file, callback) => ipcRenderer.invoke('read-file', file).then(data => callback(null, data), error => callback(error.message)),
   getFileContent: file => ipcRenderer.invoke('read-file', file),
   consumeKeyword: (file, content, keyword) => ipcRenderer.invoke('consume-keyword', { file, content, keyword }),
+  readRideProgress: folder => ipcRenderer.invoke('read-ride-progress', folder),
   readCommand: file => ipcRenderer.invoke('read-command', file),
   consumeCommand: (file, id) => ipcRenderer.invoke('consume-command', { file, id }),
   writeFile: (filePath, content, callback) => ipcRenderer.invoke('write-file', { filePath, content })

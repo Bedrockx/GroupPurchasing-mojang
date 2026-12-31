@@ -624,6 +624,15 @@ function commandSnapshot(filePath) {
   return { id, modified, content };
 }
 
+// 仅能读取已配置联机脚本目录中的小型进度快照，不扩大通用文件读写范围。
+ipcMain.handle('read-ride-progress', (_event, folder) => {
+  if (!validPath(folder) || !groupDirectories().some(dir => key(dir) === key(folder))) return null;
+  const file = path.join(folder, 'ride-progress.json');
+  const info = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!info?.isFile() || info.size < 2 || info.size > 8192) return null;
+  return fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+});
+
 ipcMain.handle('read-command', (_event, file) => commandSnapshot(file));
 ipcMain.handle('consume-command', (_event, { file, id }) => {
   if (commandSnapshot(file)?.id !== id) return false;
@@ -633,6 +642,8 @@ ipcMain.handle('consume-command', (_event, { file, id }) => {
 
 // 只关闭本次发车启动的子进程，不按进程名或 PID 查找。
 let activeBgi = null;
+// 取消按顺序先关 BGI 再关原神。BGI 退出后仍需核对本次启动的 PID 和时间下界。
+let lastDragonStart = null;
 function launchDragon(name, folder, channel = '') {
   if (!name || !validPath(folder) || key(folder) !== key(desktopConfig.bgiFolder || '.')) throw new Error('BetterGI 配置无效');
   return new Promise((resolve, reject) => {
@@ -642,6 +653,7 @@ function launchDragon(name, folder, channel = '') {
     child.once('error', reject);
     child.once('spawn', () => {
       activeBgi = { child, channel, folder };
+      lastDragonStart = { pid: child.pid, at: Date.now() };
       child.once('exit', () => { if (activeBgi?.child === child) activeBgi = null; });
       child.unref();
       resolve(child.pid);
@@ -816,90 +828,214 @@ ipcMain.handle('execute-file', (_event, file) => {
   });
 });
 
-// 关闭进程。命令退出码只作诊断，重排前必须核对当前 Windows 用户的进程列表。
-function processCommand(tool, args) {
+// 关闭进程。只查询指定程序，不将命令输出或其他用户的进程信息写入日志。
+const PROCESS_TIMEOUT = 5000;
+const CLOSE_BUDGET = 15000;
+const processClock = () => typeof performance === 'undefined' ? Date.now() : performance.now();
+
+function processCommand(tool, args, timeout) {
+  const file = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', tool + '.exe');
   return new Promise(resolve => {
-    const file = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', tool + '.exe');
-    execFile(file, args, { windowsHide: true, timeout: 5000, encoding: 'buffer', maxBuffer: 4 * 1024 * 1024 },
-      (error, stdout, stderr) => {
-        if (!error) return resolve({ output: stdout.toString('utf8') });
-        const bytes = stderr?.length ? stderr : stdout;
-        let detail = bytes?.toString('utf8') || '';
-        if (detail.includes('\ufffd')) {
-          try { detail = new TextDecoder('gb18030').decode(bytes); } catch { /* 保留原始诊断和退出码。 */ }
-        }
-        detail = detail.trim().replace(/\s+/g, ' ').slice(0, 240);
-        resolve({ error: tool + (error.killed ? ' 超时' : ' 退出码 ' + (error.code ?? error.signal ?? '未知')) +
-          (detail ? '，' + detail : '') });
-      });
+    const done = (error, stdout) => {
+      if (!error) return resolve({ output: stdout.toString('utf8').trim() });
+      const code = Number.isInteger(error.code) ? error.code : '未知';
+      resolve({ error: error.killed ? '超时' : '退出码 ' + code, timeout: !!error.killed });
+    };
+    try {
+      execFile(file, args, { windowsHide: true, timeout, encoding: 'buffer', maxBuffer: 64 * 1024 }, done);
+    } catch (error) { done(error); }
   });
 }
 
-async function localProcessIds(name, filter) {
-  const result = await processCommand('tasklist', ['/FO', 'CSV', '/NH', '/FI', filter]);
-  if (result.error) throw new Error(result.error);
-  // 只看程序名和 PID。必须能列出莫酱自身，避免把过滤器失效、空输出或本地化错误当成已退出。
-  let hasSelf = false;
-  const ids = [];
-  for (const line of result.output.split(/\r?\n/)) {
-    const item = /^"((?:[^"]|"")*)","(\d+)",/.exec(line);
-    if (!item) continue;
-    if (Number(item[2]) === process.pid) hasSelf = true;
-    if (item[1].toLowerCase() === name.toLowerCase()) ids.push(item[2]);
-  }
-  if (!hasSelf) throw new Error('无法确认当前用户的进程列表');
-  return ids;
+// 名称来自下方固定名单。只对同名候选按 PID 核实 SID，不枚举全机各进程的用户名。
+// 全部检查完成才输出一行 ASCII。查询损坏、权限不足或候选中途退出均不能当作空列表。
+function processQuery(name, both) {
+  // 最后一次只读复核从同一份系统快照筛选两项，只有候选进程才查询所属用户。
+  const source = both ? '[Diagnostics.Process]::GetProcesses()'
+    : "[Diagnostics.Process]::GetProcessesByName('" + name.slice(0, -4) + "')";
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+    "$self=[Diagnostics.Process]::GetProcessById(" + process.pid + ")",
+    both ? "$bgi=0;$game=0" : "$found=@()",
+    "foreach($p in " + source + ") {",
+    both ? "  if($p.ProcessName -notin @('BetterGI','YuanShen')){continue}" : "",
+    "  $owner=([System.Management.ManagementObject]('Win32_Process.Handle='+[char]39+$p.Id+[char]39)).GetOwnerSid()",
+    "  if($owner.ReturnValue -ne 0 -or !$owner.Sid){throw 'owner'}",
+    "  if($owner.Sid -ne $sid){continue}",
+    both ? "  if($p.ProcessName -eq 'BetterGI'){$bgi++}else{$game++};continue" : "",
+    "  $start=([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds()",
+    "  if($p.HasExited){throw 'exited'}",
+    "  $found+=([string]$p.Id+':'+$start)",
+    "}",
+    both ? "[Console]::WriteLine('PAIR:'+$self.Id+':'+$bgi+':'+$game)"
+      : "[Console]::WriteLine('OK:'+$self.Id+':'+$found.Count+':'+($found -join ','))"
+  ].join('\n');
+  return ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script];
 }
 
-async function closeLocalProcess(name, verifyOnly = false, expectedPid) {
+function processSnapshot(output, both) {
+  if (both) {
+    const pair = /^PAIR:(\d+):(\d{1,7}):(\d{1,7})$/.exec(output);
+    if (!pair || Number(pair[1]) !== process.pid) return null;
+    return { bgi: Number(pair[2]), game: Number(pair[3]), size: Number(pair[2]) + Number(pair[3]) };
+  }
+  const match = /^OK:(\d+):(\d+):((?:\d+:\d+(?:,\d+:\d+)*)?)$/.exec(output);
+  if (!match || Number(match[1]) !== process.pid) return null;
+  const found = new Map();
+  if (match[3]) for (const item of match[3].split(',')) {
+    const [pid, started] = item.split(':').map(Number);
+    if (found.has(pid) || !Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(started) || started <= 0) return null;
+    found.set(pid, started);
+  }
+  return found.size === Number(match[2]) ? found : null;
+}
+
+async function closeLocalProcess(name, verifyOnly = false, expectedPid, requestedAt, validate, both = false, sourceBgiPid) {
   if (!['BetterGI.exe', 'YuanShen.exe'].includes(name)) throw new Error('进程名无效');
   if (!process.env.USERNAME) throw new Error('无法确认当前 Windows 用户');
   const filter = 'USERNAME eq ' + process.env.USERNAME;
-  const errors = [];
-  let pending = await localProcessIds(name, filter);
-  const changed = () => ({
-    reasonCode: name === 'BetterGI.exe' ? 'BGI_CHANGED' : 'GAME_CHANGED',
-    message: [...errors, name + ' 进程已更换，停止关闭'].join('；')
-  });
-  // 若启动已返回 PID，取消只允许清理本车启动的 BGI。已做过关闭的同一阶段只核对是否退出。
-  if (expectedPid != null && pending.some(pid => pid !== String(expectedPid))) return changed();
-  if (verifyOnly) return pending.length === 0;
-  const verify = async () => {
+  const target = both ? 'BOTH' : name === 'BetterGI.exe' ? 'BGI' : 'GAME';
+  const label = both ? 'BGI 和原神' : name;
+  const cutoff = Number.isSafeInteger(requestedAt) ? Math.min(Date.now(), requestedAt) : Date.now();
+  const deadline = processClock() + CLOSE_BUDGET;
+  const remaining = () => Math.floor(deadline - processClock());
+  const failure = (reason, message) => ({ reasonCode: target + '_' + reason, message: label + ' ' + message });
+  const changed = () => failure('CHANGED', '进程已更换，停止关闭');
+  const logStage = (phase, attempt, start, result, warning = false) => {
     try {
-      const current = await localProcessIds(name, filter);
-      if (current.some(pid => !pending.includes(pid))) return false;
-      pending = current;
-      return true;
-    } catch (error) { throw new Error([...errors, error.message].join('；')); }
+      writeClientLog(warning ? 'warning' : 'info', label + ' ' + phase + ' 第 ' + attempt +
+        ' 次，耗时 ' + Math.round(processClock() - start) + ' ms，' + result);
+    } catch { /* 诊断失败不改变核实结果。 */ }
   };
-  for (let attempt = 1; pending.length && attempt <= 2; attempt++) {
-    // 只处理此次确认过的进程，复核和补试期间新开的同名进程不能被误关。
-    const args = ['/F', '/FI', filter, '/FI', 'IMAGENAME eq ' + name, ...pending.flatMap(pid => ['/PID', pid])];
-    const result = await processCommand('taskkill', args);
-    if (result.error) errors.push('第 ' + attempt + ' 次' + result.error);
-    if (!await verify()) return changed();
-    if (!pending.length) break;
-    if (attempt === 2) throw new Error([name + ' 重试后仍在运行', ...errors].join('；'));
-    // 给正在退出的进程留出时间。已经消失则不再重复关闭。
-    await new Promise(resolve => setTimeout(resolve, 250));
-    if (!await verify()) return changed();
+  let verifyCount = 0, queryRetried = false;
+  // 手动操作也能先发起查询，所有共用结果的任务都要知道本次发生过补查。
+  const confirmed = () => queryRetried ? { closed: true, queryRetried } : true;
+  async function query(verify) {
+    const phase = verify ? '退出复核' : '首次查询';
+    const reason = verify ? 'VERIFY' : 'QUERY';
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const start = processClock();
+      const timeout = Math.min(PROCESS_TIMEOUT, remaining());
+      const result = timeout > 0
+        ? await processCommand('WindowsPowerShell\\v1.0\\powershell', processQuery(name, both), timeout)
+        : { error: '总时限已到', timeout: true };
+      const snapshot = !result.error && processSnapshot(result.output, both);
+      const late = result.timeout || remaining() < 0;
+      logStage(phase, verify ? ++verifyCount : attempt, start,
+        late ? '超时' : snapshot ? '确认 ' + snapshot.size + ' 个进程' : result.error || '结果无效', late || !snapshot);
+      if (late && attempt === 1 && remaining() > 0) {
+        queryRetried = true;
+        if (validate && !await validate(true, remaining())) return { cancelled: true };
+        continue;
+      }
+      if (late) return failure(reason + '_TIMEOUT', phase + '超时');
+      if (!snapshot) return failure(reason + '_FAILED', phase + '失败');
+      return snapshot;
+    }
   }
-  if (errors.length) {
-    try { writeClientLog('warning', name + ' 已确认退出，' + errors.join('；')); }
-    catch { /* 日志写入失败不改变已核实的进程状态。 */ }
+
+  let pending = await query(verifyOnly);
+  if (pending.reasonCode || pending.cancelled) return pending;
+  if (both) {
+    if (!pending.size) return confirmed();
+    const reasonCode = pending.bgi ? 'BGI_CHANGED' : 'GAME_CHANGED';
+    return { reasonCode, message: (pending.bgi ? 'BGI' : '原神') + ' 进程已更换，停止关闭' };
   }
-  return true;
+  // 未拿到启动 PID 时调用方会传 0，只准确认已退出。补查也不得认领请求发出之后启动的进程。
+  const replaced = current => Array.from(current).some(([pid, started]) =>
+    // 取消已启动的车次时，不认领本车 BGI 启动前已存在或启动时刻无法区分的原神。
+    (sourceBgiPid != null && (lastDragonStart?.pid !== sourceBgiPid || started <= lastDragonStart.at)) ||
+    started >= cutoff || (expectedPid != null && (pid !== expectedPid || activeBgi?.child.pid !== pid)) ||
+    pending.get(pid) !== started);
+  if (replaced(pending)) return changed();
+  if (verifyOnly) return pending.size === 0 ? confirmed() : failure('CLOSE_FAILED', '复核时仍在运行');
+  for (let attempt = 1; pending.size && attempt <= 2; attempt++) {
+    if (validate && !await validate(false, remaining())) return { cancelled: true };
+    if (replaced(pending)) return changed();
+    const start = processClock();
+    const timeout = Math.min(PROCESS_TIMEOUT, remaining());
+    if (timeout <= 0) return failure('CLOSE_FAILED', '关闭总时限已到');
+    const args = ['/F', '/FI', filter, '/FI', 'IMAGENAME eq ' + name,
+      ...Array.from(pending.keys()).flatMap(pid => ['/PID', String(pid)])];
+    const result = await processCommand('taskkill', args, timeout);
+    logStage('关闭命令 taskkill', attempt, start, result.error || '退出码 0', !!result.error);
+    // 命令退出码仅作诊断。复核超时只重查，绝不据此重发关闭命令。
+    for (let check = 0; check < 2; check++) {
+      if (check) await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(0, remaining()))));
+      const current = await query(true);
+      if (current.reasonCode || current.cancelled) return current;
+      if (replaced(current)) return changed();
+      if (!current.size) return confirmed();
+      pending = current;
+      if (attempt === 2) return failure('CLOSE_FAILED', '重试后仍在运行');
+    }
+  }
+  return confirmed();
 }
+
+// 每次补查、实际关闭前核对原始页面和任务。窗口重载后即使沿用相同 webContents 也不得继续。
+const closeChecks = new Map();
+let closeCheckSequence = 0;
+function guardCloseRequest(event, requestId, name) {
+  const { sender, senderFrame } = event;
+  let active = true, waiting;
+  const invalidate = () => {
+    active = false;
+    waiting?.finish(false);
+  };
+  const navigate = (_event, _url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace) invalidate();
+  };
+  sender.on('did-start-navigation', navigate);
+  sender.on('render-process-gone', invalidate);
+  sender.on('destroyed', invalidate);
+  return {
+    check(retrying, remaining) {
+      if (!active || remaining <= 0 || sender.isDestroyed()) return false;
+      return new Promise(resolve => {
+        const token = ++closeCheckSequence;
+        const finish = allowed => {
+          clearTimeout(timer);
+          closeChecks.delete(token);
+          waiting = null;
+          resolve(allowed && active);
+        };
+        const timer = setTimeout(() => finish(false), Math.min(remaining, 2000));
+        waiting = { sender, senderFrame, requestId, name, finish };
+        closeChecks.set(token, waiting);
+        try { sender.send('check-process-close', requestId, token, name, retrying); }
+        catch { finish(false); }
+      });
+    },
+    dispose() {
+      invalidate();
+      sender.removeListener('did-start-navigation', navigate);
+      sender.removeListener('render-process-gone', invalidate);
+      sender.removeListener('destroyed', invalidate);
+    }
+  };
+}
+
+ipcMain.handle('confirm-process-close', (event, token, requestId, name, allowed) => {
+  const check = closeChecks.get(token);
+  if (check && check.sender === event.sender && check.senderFrame === event.senderFrame &&
+      check.requestId === requestId && check.name === name) check.finish(allowed === true);
+});
 
 // 重复点击和一条龙启动同时关闭同一程序时，等待同一份核验结果。
 const closingProcesses = new Map();
-ipcMain.handle('close-process', (_event, name, verifyOnly, expectedPid) => {
-  if (verifyOnly === true) return closeLocalProcess(name, true, expectedPid);
-  if (!closingProcesses.has(name)) {
-    const result = closeLocalProcess(name, false, expectedPid).finally(() => closingProcesses.delete(name));
-    closingProcesses.set(name, result);
-  }
-  return closingProcesses.get(name);
+ipcMain.handle('close-process', (event, name, verifyOnly, expectedPid, requestedAt, requestId, both, sourceBgiPid) => {
+  const verify = verifyOnly === true;
+  if (!verify && closingProcesses.has(name)) return closingProcesses.get(name);
+  const guard = requestId ? guardCloseRequest(event, requestId, name) : null;
+  const result = closeLocalProcess(name, verify, expectedPid, requestedAt, guard?.check, verify && both === true, sourceBgiPid)
+    .finally(() => {
+      guard?.dispose();
+      if (!verify) closingProcesses.delete(name);
+    });
+  if (!verify) closingProcesses.set(name, result);
+  return result;
 });
 
 // 日志功能

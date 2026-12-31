@@ -676,6 +676,61 @@ function renderCrashRide(record) {
     return html.replace(/<span class="user-text">([^<]*)<\/span>/g, '$1');
 }
 
+test('管理端单车进度仅展开时加载，区分匹配席位和游戏位置，过期回复不能写入其他车次',()=>{
+    const browser=adminBrowser(), socket=startAdminSession(browser);
+    const record=crashRideRecord({rideId:'进度车'});
+    record.riders[1].username='<队员>';
+    const list={type:'ride-records',data:[record],supportsRideProgress:true};
+    browser.element('ride-filter-room').value='all';
+    browser.element('ride-filter-status').value='all';
+    socket.receiveMessage(list);
+    const card=browser.element('ride-records-container').children[0].innerHTML;
+    assert.match(card,/单车进度/);
+    assert.ok(card.indexOf('归责')<card.indexOf('单车进度'));
+    assert.equal(socket.outbound.some(m=>m.message.type==='get-ride-progress'),false);
+    const panel=browser.element('ride-progress-0');
+    const body=panel.lastElementChild=mockElement();
+    const toggle=()=>browser.evaluate("loadRideProgress(document.getElementById('ride-progress-0'),0)");
+    panel.open=true;toggle();
+    const req=socket.outbound.at(-1).message;
+    assert.equal(req.type,'get-ride-progress');
+    assert.equal(req.rideId,'进度车');
+    const at=Date.parse('2026-01-01T12:00:00Z');
+    const step={seat:2,uid:'100000002',player:3,at,receivedAt:at+9000,label:'<进度>',late:true};
+    const reply={type:'ride-progress',rideId:req.rideId,requestId:req.requestId,success:true,
+        steps:[step,{...step,seat:3,label:'错位'},{...step,at:at-15000,label:'先到'}]};
+    socket.receiveMessage({...reply,rideId:'其他车'});
+    assert.match(body.textContent,/读取/);
+    panel.open=false;toggle();panel.open=true;toggle();
+    socket.receiveMessage(reply);
+    assert.match(body.textContent,/读取/);
+    const latest=socket.outbound.at(-1).message;
+    socket.receiveMessage({...reply,requestId:latest.requestId});
+    const html=body.innerHTML;
+    assert.match(html,/席位 2.*&lt;队员&gt;/);
+    assert.match(html,/3P/);
+    assert.match(html,/20:00:00/);
+    assert.match(html,/收件.*20:00:09/);
+    assert.match(html,/收证结束后收到/);
+    assert.ok(html.indexOf('先到')<html.indexOf('&lt;进度&gt;'));
+    assert.doesNotMatch(html,/错位|<进度>|<队员>/);
+    panel.open=false;toggle();panel.open=true;toggle();
+    socket.receiveMessage({...reply,requestId:socket.outbound.at(-1).message.requestId,steps:[]});
+    assert.match(body.textContent,/暂无进度/);
+    socket.receiveMessage({...list,supportsRideProgress:false});
+    assert.doesNotMatch(browser.element('ride-records-container').children[0].innerHTML,/单车进度/);
+});
+
+test('管理端明确显示房主与未报告队员共同判责的条件和两个责任席位', () => {
+    const html = renderCrashRide(crashRideRecord({
+        crashReports: ['100000002','100000003'].map(uid => ({ uid, crashType: 'playerTimeoutEnterWorld' })),
+        crashVerdict: { status: 'attributed', atFaultUids: ['100000001','100000004'], reason: 'host-and-unreported-guest' }
+    }));
+    assert.match(html, /最终过错方:<\/strong> 房主 .*位置: 1.*丁 .*位置: 4/);
+    assert.match(html, /归责依据:<\/strong> 两名队员报告入场失败.*未报炸车.*无入场或到位确认.*共同负责/);
+    assert.ok(html.indexOf('共同负责') < html.indexOf('报告人:'));
+});
+
 test('管理端按本车 UID 还原炸车人员，直接显示服务端保存的过错方及依据', () => {
     const record = crashRideRecord({
         crashVerdict: { status: 'attributed', atFaultUids: ['100000003'], reason: 'verified-missing', decidedAt: 2 }

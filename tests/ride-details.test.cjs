@@ -72,6 +72,18 @@ for (const file of ['client/index.html', 'mobile/mojang.html']) {
         assert.doesNotMatch(ordinary, /炸车详情/);
     });
 
+    test(file + ' 四人车共同判责展示房主和缺报席位，报告者不被列为最终过错方', () => {
+        const [card] = render(file, [{
+            ...record,
+            crashReports: [100000002, 100000003].map(uid => ({ uid, crashType: 'playerTimeoutEnterWorld' })),
+            crashVerdict: { status: 'attributed', atFaultUids: ['100000001', '100000004'], reason: 'host-and-unreported-guest' }
+        }]);
+        assert.match(card, /最终过错方[^<]*1号 <span class="user-text">甲<\/span>[^<]*4号 <span class="user-text">丁<\/span>/);
+        assert.match(card, /归责依据[^<]*两名队员报告入场失败.*未报炸车.*无入场或到位确认.*共同负责/);
+        assert.match(card, /我的席位：2 号未判责，3 号未判责/);
+        assert.doesNotMatch(card, /10000000[1-4]|host-and-unreported-guest/);
+    });
+
     test(file + ' 姓名与数字分开排版时，车次、未知原因、旧版姓名和说明仍以纯文本展示', () => {
         const [card] = render(file, [{
             ...record, rideId: '<车次>', roomName: '<房间>', crashReports: [{
