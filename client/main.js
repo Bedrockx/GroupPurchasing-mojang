@@ -845,7 +845,7 @@ function processCommand(tool, args, timeout) {
       if (tool === 'snapshot') {
         const reason = { ENOENT: '缺少进程查询组件', EACCES: '查询组件启动被拒绝',
           3: '读取系统快照失败', 4: '快照未确认当前客户端', 5: '进程归属或启动时间未确认' }[error.code];
-        if (reason) return resolve({ error: reason });
+        if (reason) return resolve({ error: reason, unconfirmed: error.code === 5 });
       }
       resolve({ error: '退出码 ' + (Number.isInteger(error.code) ? error.code : '未知') });
     };
@@ -906,9 +906,12 @@ async function closeLocalProcess(name, verifyOnly = false, expectedPid, requeste
       const late = result.timeout || remaining() < 0;
       logStage('系统快照' + phase, verify ? ++verifyCount : attempt, start,
         late ? '超时' : snapshot ? '确认 ' + snapshot.size + ' 个进程' : result.error || '结果无效', late || !snapshot);
-      if (late && attempt === 1 && remaining() > 0) {
+      // 进程退出时，系统可能仍列出它，但已无法核对归属或启动时间。只给退出复核一次延迟重查。
+      const retryExit = verify && result.unconfirmed && !late;
+      if ((late || retryExit) && attempt === 1 && remaining() > 0) {
         queryRetried = true;
         if (validate && !await validate(true, remaining())) return { cancelled: true };
+        if (retryExit) await new Promise(resolve => setTimeout(resolve, Math.min(1000, Math.max(0, remaining()))));
         continue;
       }
       if (late) return failure(reason + '_TIMEOUT', phase + '超时');

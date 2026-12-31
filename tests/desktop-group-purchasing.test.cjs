@@ -866,13 +866,13 @@ test('主进程仅按目标名筛选当前用户，退出码异常先确认、�
   const ipc = code.slice(code.indexOf('// 关闭进程。'), code.indexOf('// 日志功能'));
   const empty = 'OK:101:0:', bgi = 'OK:101:1:201:10', other = 'OK:101:1:202:10';
   async function simulate(states, codes, failure = null, name = 'BetterGI.exe', costs = []) {
-    const calls = [], logs = [], killed = [], limits = [];
+    const calls = [], logs = [], killed = [], limits = [], waits = [];
     let close, now = 0;
     vm.runInNewContext(ipc, {
       path, app:{isPackaged:true}, process: { pid:101, resourcesPath:'客户端 目录/resources', env:{USERNAME:'模拟用户'} }, performance:{now:()=>now},
       ipcMain: {handle(_channel, handler){close = handler;}},
       writeClientLog: (_level, msg) => logs.push(msg),
-      setTimeout(fn, ms) { assert.ok(ms >= 0 && ms <= 250); now += ms; fn(); },
+      setTimeout(fn, ms) { assert.ok(ms >= 0 && ms <= 1000); waits.push(ms); now += ms; fn(); },
       execFile(file, args, options, done) {
         const command = path.basename(file);
         calls.push(command);
@@ -909,7 +909,7 @@ test('主进程仅按目标名筛选当前用户，退出码异常先确认、�
     assert.equal(states.length, 0);
     assert.equal(codes.length, 0);
     assert.doesNotMatch(logs.join(' '), /模拟用户|私有|OK:101|Console/);
-    return { calls, logs, killed, limits };
+    return { calls, logs, killed, limits, waits };
   }
   assert.deepEqual((await simulate([empty], [])).calls, ['mojang-process-query.exe']);
   for (const code of [3,4,5,'ENOENT']) {
@@ -924,6 +924,16 @@ test('主进程仅按目标名筛选当前用户，退出码异常先确认、�
   await simulate([bgi,bgi,bgi,bgi], [0,5], 'BGI_CLOSE_FAILED');
   assert.deepEqual((await simulate([bgi,bgi,other], [5], 'BGI_CHANGED')).killed, [['201']]);
   await simulate([bgi,'私有清单'], [128], 'BGI_VERIFY_FAILED');
+  // 真实关闭命令已成功，221 ms 后退出复核返回 5。只能等待新快照，不能据此重发关闭。
+  for (const target of ['BetterGI.exe','YuanShen.exe']) {
+    const goneAfterExit = await simulate([bgi,{code:5},empty],[0],null,target,[183,735,221,190]);
+    assert.deepEqual(goneAfterExit.waits,[1000]);
+    assert.deepEqual(goneAfterExit.killed,[['201']]);
+    assert.match(goneAfterExit.logs.join(' '),/进程归属或启动时间未确认.*退出复核 第 2 次.*确认 0 个/);
+  }
+  assert.deepEqual((await simulate([bgi,{code:5},{code:5}],[0],'BGI_VERIFY_FAILED')).killed,[['201']]);
+  assert.deepEqual((await simulate([bgi,{code:5},other],[0],'BGI_CHANGED')).killed,[['201']]);
+  assert.deepEqual((await simulate([bgi,{code:4}],[0],'BGI_VERIFY_FAILED')).waits,[]);
   for (const invalid of ['私有清单','OK:102:0:', 'OK:101:1:', 'OK:101:2:201:10,201:10', 'OK:101:1:201:1100,201:100', 'OK:101:1:0:10']) {
     await simulate([invalid], [], 'BGI_QUERY_FAILED');
   }
@@ -1238,6 +1248,7 @@ function processHandoffDesktop() {
         };
         if (state.onQuery) {
           const action = state.onQuery(name);
+          if (action === '未确认') return done({code:5},Buffer.alloc(0));
           if (action === '超时') return done({killed:true},Buffer.alloc(0));
           if (action === '暂停超时') { state.timeout=()=>done({killed:true},Buffer.alloc(0)); return; }
           if (action === '等待') { state.sample=sample; return; }
@@ -1327,6 +1338,32 @@ for (const early of [false,true]) {
     }
   });
 }
+
+test('退出瞬间未确认只补查，旧实例退出后才能启动，持续失败或换实例不启动也不重排', async () => {
+  await Promise.all(['已退出','仍未确认','已更换'].map(async mode => {
+    const mock = processHandoffDesktop();
+    const {d} = mock;
+    await d.run("prepare('新车')");
+    let queries = 0;
+    mock.onQuery = name => {
+      if (name !== 'BetterGI.exe') return;
+      if (++queries === 1) return;
+      if (queries === 2 || mode === '仍未确认') return '未确认';
+      if (mode === '已更换') mock.pids.set(name,'409');
+    };
+    await d.run("departNew('新车')");
+    assert.equal(d.sent.at(-1).type,'ride-started');
+    assert.equal(d.sent.at(-1).success,mode === '已退出');
+    if (mode === '已退出') return assert.deepEqual(mock.actions,['关201','开202']);
+    assert.equal(d.sent.at(-1).reasonCode,mode === '已更换' ? 'BGI_CHANGED' : 'BGI_VERIFY_FAILED');
+    await d.run('cancelNew()');
+    assert.deepEqual(mock.actions,['关201']);
+    assert.equal(d.sent.at(-1).type,'ride-cleaned');
+    assert.equal(d.sent.at(-1).success,false);
+    assert.equal(d.run('launchRecovery.rooms.length'),0);
+    if (mode === '已更换') assert.equal(mock.pids.get('BetterGI.exe'),'409');
+  }));
+});
 
 test('发车首查耗尽只报失败，取消后复核为空才恢复，未确认时不重排', async () => {
   for (const mode of ['已退出','仍在','继续超时']) {
