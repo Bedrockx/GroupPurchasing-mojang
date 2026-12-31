@@ -44,6 +44,10 @@ def characters(page, html):
     # 只从仓库内的程序源码取字，不读取运行日志、账号或配置文件。
     server = (ROOT / 'server/server.js').read_text(encoding='utf-8')
     prompts = [line for line in server.splitlines() if re.search(r'\b(message|error|reason)\s*:', line)]
+    if page.startswith('admin/'):
+        # 单车详情的节点名称和启动、清理的中文原因由服务端返回。
+        prompts.extend(re.findall(r'const RIDE_(?:STEPS|PROBLEMS) = Object\.freeze\(\{.*?\n\}\);', server, re.S))
+        prompts.extend(re.findall(r'function (?:rideProblem|recordDesktopStep|recordPlaceholderStep)\(.*?\n\}', server, re.S))
     if page.startswith('client/'):
         prompts.append((ROOT / 'client/main.js').read_text(encoding='utf-8'))
     source = '\n'.join([html, *prompts])
