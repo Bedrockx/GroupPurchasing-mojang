@@ -168,7 +168,10 @@ async function recordRideStep(stage, player) {
             log.warn('写入团购进度失败，下个节点将一并补写');
         }
     } catch (error) {
-        if (error.message === 'A task was canceled.') throw error;
+        if (error.message === 'A task was canceled.') {
+            rideProgress.steps.pop();
+            throw error;
+        }
         log.warn('写入团购进度失败，下个节点将一并补写');
     }
 }
@@ -351,9 +354,11 @@ async function runPurchasing() {
     try {
         await genshin.tpToStatueOfTheSeven();
     } catch (e) {
+        if (e.message === 'A task was canceled.') throw e;
         log.warn(`传送回神像失败，跳过：${e.message}`);
     }
 
+    let endStage = 'interrupted';
     try {
         if (skipRunning && !runnedEnding) {
             log.info(`本次运行启用并触发了强迫症模式，且未完成收尾路线需要重新上线`);
@@ -362,7 +367,7 @@ async function runPurchasing() {
 
             // 处理运行记录和重新上线
             await handleOnlineRecordAndReonline(true, crashType);
-            await recordRideStep('stopped');
+            endStage = 'stopped';
             return;
         }
 
@@ -405,13 +410,17 @@ async function runPurchasing() {
 
         // 处理运行记录和重新上线
         await handleOnlineRecordAndReonline(false);
-        await recordRideStep(crashType || skipRunning ? 'stopped' : 'finished');
+        endStage = crashType || skipRunning ? 'stopped' : 'finished';
     } catch (error) {
+        if (error.message === 'A task was canceled.') {
+            endStage = null;
+            throw error;
+        }
         log.error(`运行结束部分发生异常: ${error.message}`);
-        await recordRideStep('interrupted');
     } finally {
-        // 无论是否发生异常或炸车，都要生成命令文件
-        await generateCommandFile();
+        // 仍只交接一次，确认结果后再写末态，避免指令写入失败却显示正常结束。
+        const delivered = await generateCommandFile();
+        if (endStage) await recordRideStep(delivered ? endStage : 'interrupted');
     }
 }
 
@@ -2342,6 +2351,7 @@ async function writeOnlineRecord(isCrash) {
         log.info(`本次运行${isCrash ? '炸车' : '正常结束'}，结束时间: ${record.endTime}`);
         log.info(`本次运行${isHost ? '是房主' : '不是房主'}，记录的notHost值为: ${record.onlineInfo.notHost}`);
     } catch (error) {
+        if (error.message === 'A task was canceled.') throw error;
         log.error(`写入运行记录文件失败: ${error.message}`);
     }
 }
@@ -2578,7 +2588,7 @@ async function generateCommandFile() {
         // 如果命令数组为空，不生成文件
         if (!commands || !Array.isArray(commands) || commands.length === 0) {
             log.info(`命令数组为空，不生成命令文件`);
-            return;
+            return true;
         }
 
         // 根据命令数组生成命令对象
@@ -2616,8 +2626,11 @@ async function generateCommandFile() {
         commands.forEach((cmd, index) => {
             log.info(`命令${index + 1}: ${cmd.command}`);
         });
+        return true;
     } catch (error) {
+        if (error.message === 'A task was canceled.') throw error;
         log.error(`生成命令文件失败: ${error.message}`);
+        return false;
     }
 }
 

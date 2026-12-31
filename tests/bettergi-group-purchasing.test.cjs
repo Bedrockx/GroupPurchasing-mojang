@@ -393,10 +393,11 @@ function placeholderScript(options = {}, position = '2') {
     ctx.genshin.getPositionFromMap = () => ({ x:5319, y:-2330 });
     ctx.readFolder = folder => folder === 'targets' ? [] : [{ fullPath:folder+'/路线.json' }];
     ctx.runPath = file => steps.push(file);
+    const finish = ctx.handleOnlineRecordAndReonline;
     ctx.handleOnlineRecordAndReonline = () => steps.push('正常收尾');
     ctx.isMainUI = ctx.waitForMainUI = () => true;
     ctx.keyPress = key => steps.push(key);
-    return { ...app, match, commands, steps, state };
+    return { ...app, match, commands, steps, state, finish };
 }
 
 function withProgress(options = {}, position = '2') {
@@ -435,6 +436,41 @@ test('团购进度与控制文件互不覆盖，匹配二号席实际三号位�
         assert.equal(final.steps[3].player,3);
         assert.deepEqual(commands.map(c=>c.command),['placeholder-declare']);
         assert.ok(final.steps.every(step=>Number.isSafeInteger(step.at)));
+    }
+});
+
+test('收尾只交接一次，按实际写入结果记录唯一末态，取消时不报正常', async () => {
+    for (const mode of ['无命令','成功','写入失败','写入抛错','写入取消','末态取消','传送异常','传送取消']) {
+        const {ctx, run, stages, finish} = withProgress({afterOneDragon:mode==='无命令'?'':'指定收尾',autoReonline:0});
+        ctx.handleOnlineRecordAndReonline = finish;
+        ctx.writeOnlineRecord = noop;
+        const signs = [3,3,0,0];
+        ctx.getPlayerSign = () => signs.shift() ?? 0;
+        let transfers = 0, attempts = 0;
+        ctx.genshin.tpToStatueOfTheSeven = () => {
+            if (++transfers === 2 && mode.startsWith('传送')) throw Error(mode==='传送取消'?'A task was canceled.':'传送失败');
+        };
+        const write = ctx.file.writeText;
+        ctx.file.writeText = (file, data) => {
+            const value = JSON.parse(data);
+            if (file==='command.json' && value.command==='start-dragon') {
+                attempts++;
+                if (mode==='写入失败') return false;
+                if (mode==='写入抛错') throw Error('无法写入');
+                if (mode==='写入取消') throw Error('A task was canceled.');
+            }
+            if (file==='ride-progress.json' && mode==='末态取消' && value.steps.at(-1).stage==='finished') {
+                throw Error('A task was canceled.');
+            }
+            return write(file, data);
+        };
+        if (mode.endsWith('取消')) await assert.rejects(run('runMain()'), /A task was canceled/);
+        else await run('runMain()');
+        const expected = mode.endsWith('取消') ? [] : [mode.startsWith('写入') ? 'interrupted' : 'finished'];
+        const terminal = stage => ['finished','stopped','interrupted'].includes(stage);
+        assert.deepEqual(stages().filter(terminal),expected,mode);
+        assert.deepEqual(Array.from(run('rideProgress.steps'), s=>s.stage).filter(terminal),expected,mode);
+        assert.equal(attempts,mode==='无命令' || mode==='传送取消' ? 0 : 1,mode);
     }
 });
 
