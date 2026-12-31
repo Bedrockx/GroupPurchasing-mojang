@@ -3410,6 +3410,8 @@ const RIDE_PROBLEMS = Object.freeze({
   GAME_CLOSE_FAILED: '原神关闭后仍未确认退出',
   GAME_VERIFY_TIMEOUT: '原神退出复核超时',
   GAME_VERIFY_FAILED: '原神退出复核失败',
+  BOTH_VERIFY_TIMEOUT: 'BGI 和原神退出复核超时',
+  BOTH_VERIFY_FAILED: 'BGI 和原神退出复核失败',
   CLOSE_PENDING: '另有关闭操作尚未结束，本次未启动，请核对本机状态',
   BGI_CHANGED: '关闭期间 BGI 进程已更换，已停止清理，请核对本机状态',
   GAME_CHANGED: '关闭期间原神进程已更换，已停止清理，请核对本机状态',
