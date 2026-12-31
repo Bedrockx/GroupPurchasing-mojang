@@ -7,6 +7,23 @@ window.addEventListener('change', event => {
   }
 }, true);
 
+// 渲染层持有账号、调度和队列的最新状态。只回传本次关闭是否仍有效，不跨 IPC 传递函数。
+let closeSequence = 0;
+async function closeProcess(name, verifyOnly = false, expectedPid, requestedAt, validate) {
+  const args = [name, verifyOnly, expectedPid, requestedAt];
+  if (typeof validate !== 'function') return ipcRenderer.invoke('close-process', ...args);
+  const id = ++closeSequence;
+  const confirm = (_event, requestId, token, retrying) => {
+    if (id !== requestId) return;
+    let allowed = false;
+    try { allowed = validate(retrying) === true; } catch { /* 页面失效时不继续。 */ }
+    ipcRenderer.invoke('confirm-process-close', token, allowed).catch(() => {});
+  };
+  ipcRenderer.on('check-process-close', confirm);
+  try { return await ipcRenderer.invoke('close-process', ...args, id); }
+  finally { ipcRenderer.removeListener('check-process-close', confirm); }
+}
+
 // 渲染层只能调用客户端实际使用的操作；请求与响应由 invoke 一一对应。
 contextBridge.exposeInMainWorld('electronAPI', {
   waitForClientStartup: () => ipcRenderer.invoke('wait-client-startup'),
@@ -34,7 +51,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   checkRideSetup: task => ipcRenderer.invoke('check-ride-setup', task),
   takePlaceholder: task => ipcRenderer.invoke('take-placeholder', task),
   finishPlaceholder: task => ipcRenderer.invoke('finish-placeholder', task),
-  closeProcess: (name, verifyOnly = false, expectedPid, requestedAt) => ipcRenderer.invoke('close-process', name, verifyOnly, expectedPid, requestedAt),
+  closeProcess,
   writeLog: (level, message) => ipcRenderer.invoke('write-log', { level, message }),
   readFile: (file, callback) => ipcRenderer.invoke('read-file', file).then(data => callback(null, data), error => callback(error.message)),
   getFileContent: file => ipcRenderer.invoke('read-file', file),

@@ -862,13 +862,13 @@ function processSnapshot(output) {
   const found = new Map();
   if (match[3]) for (const item of match[3].split(',')) {
     const [pid, started] = item.split(':').map(Number);
-    if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(started) || started <= 0) return null;
+    if (found.has(pid) || !Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(started) || started <= 0) return null;
     found.set(pid, started);
   }
   return found.size === Number(match[2]) ? found : null;
 }
 
-async function closeLocalProcess(name, verifyOnly = false, expectedPid, requestedAt) {
+async function closeLocalProcess(name, verifyOnly = false, expectedPid, requestedAt, validate) {
   if (!['BetterGI.exe', 'YuanShen.exe'].includes(name)) throw new Error('进程名无效');
   if (!process.env.USERNAME) throw new Error('无法确认当前 Windows 用户');
   const filter = 'USERNAME eq ' + process.env.USERNAME;
@@ -898,7 +898,10 @@ async function closeLocalProcess(name, verifyOnly = false, expectedPid, requeste
       const late = result.timeout || remaining() < 0;
       logStage(phase, verify ? ++verifyCount : attempt, start,
         late ? '超时' : snapshot ? '确认 ' + snapshot.size + ' 个进程' : result.error || '结果无效', late || !snapshot);
-      if (late && attempt === 1 && remaining() > 0) continue;
+      if (late && attempt === 1 && remaining() > 0) {
+        if (validate && !await validate(true, remaining())) return { cancelled: true };
+        continue;
+      }
       if (late) return failure(reason + '_TIMEOUT', phase + '超时');
       if (!snapshot) return failure(reason + '_FAILED', phase + '失败');
       return snapshot;
@@ -906,7 +909,7 @@ async function closeLocalProcess(name, verifyOnly = false, expectedPid, requeste
   }
 
   let pending = await query(verifyOnly);
-  if (pending.reasonCode) return pending;
+  if (pending.reasonCode || pending.cancelled) return pending;
   // 未拿到启动 PID 时调用方会传 0，只准确认已退出。补查也不得认领请求发出之后启动的进程。
   const replaced = current => Array.from(current).some(([pid, started]) =>
     started >= cutoff || (expectedPid != null && (pid !== expectedPid || activeBgi?.child.pid !== pid)) ||
@@ -914,6 +917,8 @@ async function closeLocalProcess(name, verifyOnly = false, expectedPid, requeste
   if (replaced(pending)) return changed();
   if (verifyOnly) return pending.size === 0 || failure('CLOSE_FAILED', '复核时仍在运行');
   for (let attempt = 1; pending.size && attempt <= 2; attempt++) {
+    if (validate && !await validate(false, remaining())) return { cancelled: true };
+    if (replaced(pending)) return changed();
     const start = processClock();
     const timeout = Math.min(PROCESS_TIMEOUT, remaining());
     if (timeout <= 0) return failure('CLOSE_FAILED', '关闭总时限已到');
@@ -925,7 +930,7 @@ async function closeLocalProcess(name, verifyOnly = false, expectedPid, requeste
     for (let check = 0; check < 2; check++) {
       if (check) await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(0, remaining()))));
       const current = await query(true);
-      if (current.reasonCode) return current;
+      if (current.reasonCode || current.cancelled) return current;
       if (replaced(current)) return changed();
       if (!current.size) return true;
       pending = current;
@@ -935,12 +940,38 @@ async function closeLocalProcess(name, verifyOnly = false, expectedPid, requeste
   return true;
 }
 
+// 耗时查询期间账号和调度可能已变。每次补查、实际关闭前向发起页面确认，超时或页面退出即停止。
+const closeChecks = new Map();
+let closeCheckSequence = 0;
+function checkCloseRequest(sender, requestId, retrying, remaining) {
+  if (remaining <= 0 || !sender || sender.isDestroyed()) return false;
+  return new Promise(resolve => {
+    const token = ++closeCheckSequence;
+    const finish = allowed => {
+      clearTimeout(timer);
+      closeChecks.delete(token);
+      resolve(allowed);
+    };
+    const timer = setTimeout(() => finish(false), Math.min(remaining, 2000));
+    closeChecks.set(token, { sender, finish });
+    try { sender.send('check-process-close', requestId, token, retrying); }
+    catch { finish(false); }
+  });
+}
+
+ipcMain.handle('confirm-process-close', (event, token, allowed) => {
+  const check = closeChecks.get(token);
+  if (check && check.sender === event.sender) check.finish(allowed === true);
+});
+
 // 重复点击和一条龙启动同时关闭同一程序时，等待同一份核验结果。
 const closingProcesses = new Map();
-ipcMain.handle('close-process', (_event, name, verifyOnly, expectedPid, requestedAt) => {
-  if (verifyOnly === true) return closeLocalProcess(name, true, expectedPid, requestedAt);
+ipcMain.handle('close-process', (event, name, verifyOnly, expectedPid, requestedAt, requestId) => {
+  const validate = Number.isSafeInteger(requestId)
+    ? (retrying, remaining) => checkCloseRequest(event.sender, requestId, retrying, remaining) : null;
+  if (verifyOnly === true) return closeLocalProcess(name, true, expectedPid, requestedAt, validate);
   if (!closingProcesses.has(name)) {
-    const result = closeLocalProcess(name, false, expectedPid, requestedAt).finally(() => closingProcesses.delete(name));
+    const result = closeLocalProcess(name, false, expectedPid, requestedAt, validate).finally(() => closingProcesses.delete(name));
     closingProcesses.set(name, result);
   }
   return closingProcesses.get(name);

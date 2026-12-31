@@ -1157,7 +1157,8 @@ if (process.env.MOJANG_REAL_CLOCK === '1') {
         listImageMetadata: async () => ({ success:true, files:[] }),
         readImageMetadata: async () => ({ success:false }),
         checkRideSetup: async () => '',
-        closeProcess: async name => {
+        closeProcess: async (name,verify) => {
+          if (verify) { events.push('复核 '+name); return true; }
           events.push(name);
           if (i === 2 && name === 'BetterGI.exe') return events.length === 1 ? closing : false;
           return true;
@@ -1217,14 +1218,14 @@ if (process.env.MOJANG_REAL_CLOCK === '1') {
     await new Promise(resolve => setTimeout(resolve, 1600));
     for (const [i, pc] of [...pcs.entries()].reverse()) {
       const cleanup = pc.run('handleRideCancel')(cancels[i]);
-      const closes = i % 2 === 0 ? ['BetterGI.exe', 'YuanShen.exe'] : ['BetterGI.exe'];
+      const closes = i % 2 === 0 ? ['BetterGI.exe', 'YuanShen.exe', '复核 BetterGI.exe'] : ['BetterGI.exe'];
       if (i === 2) {
         assert.deepEqual(pc.events,['BetterGI.exe']);
         finishClose(true);
         await pendingLaunch;
       }
       await cleanup;
-      assert.deepEqual(pc.events, i === 2 ? closes : [...closes, '启动', ...closes]);
+      assert.deepEqual(pc.events, i === 2 ? closes : [...closes, '启动', ...(i === 3 ? ['复核 BetterGI.exe'] : closes)]);
       team[i].send({ type:'get-current-user-info' });
       await team[i].next('user-info');
       assert.equal(app.get('RideManager').launchRecoveries.get(team[i].uid).cleaned, true);

@@ -429,7 +429,7 @@ function rideLaunchDesktop() {
     const operations = [];
     const ordinaryStart = deferred();
     const rideStart = deferred();
-    d.api.closeProcess = async name => { operations.push('关闭 ' + name); return true; };
+    d.api.closeProcess = async (name, verify) => { operations.push((verify ? '复核 ' : '关闭 ') + name); return true; };
     d.api.startProcess = (name, [command, config], folder) => {
         assert.deepEqual([name, command, folder], ['BetterGI.exe', 'startOneDragon', '测试BGI']);
         operations.push('启动 ' + config);
@@ -456,7 +456,7 @@ for (const closeGame of [false, true]) {
         ordinaryStart.resolve(101);
         await new Promise(setImmediate);
         const expected = [...ordinaryOperations, '关闭 BetterGI.exe'];
-        if (closeGame) expected.push('关闭 YuanShen.exe');
+        if (closeGame) expected.push('关闭 YuanShen.exe', '复核 BetterGI.exe');
         expected.push('启动 联机');
         assert.deepEqual(operations, expected);
         assert.equal(d.sent.length, 1);
@@ -916,7 +916,7 @@ test('主进程仅按目标名筛选当前用户，退出码异常先确认、�
   await simulate([bgi,bgi,bgi,bgi], [0,5], 'BGI_CLOSE_FAILED');
   assert.deepEqual((await simulate([bgi,bgi,other], [5], 'BGI_CHANGED')).killed, [['201']]);
   await simulate([bgi,'私有清单'], [128], 'BGI_VERIFY_FAILED');
-  for (const invalid of ['私有清单','OK:102:0:', 'OK:101:1:', 'OK:101:2:201:10,201:10', 'OK:101:1:0:10']) {
+  for (const invalid of ['私有清单','OK:102:0:', 'OK:101:1:', 'OK:101:2:201:10,201:10', 'OK:101:1:201:1100,201:100', 'OK:101:1:0:10']) {
     await simulate([invalid], [], 'BGI_QUERY_FAILED');
   }
   await simulate(['超时',empty], []);
@@ -997,7 +997,8 @@ for (const success of [true, false]) {
     d.run("document.getElementById('close-genshin-checkbox').checked = true");
     await d.run('cancelNew()');
     await d.run('cancelNew()');
-    assert.deepEqual(operations, ['关闭 BetterGI.exe','启动 联机','关闭 BetterGI.exe','关闭 YuanShen.exe']);
+    const action = success ? '关闭 ' : '复核 ';
+    assert.deepEqual(operations, ['关闭 BetterGI.exe','启动 联机',action+'BetterGI.exe',action+'YuanShen.exe','复核 BetterGI.exe']);
     assert.deepEqual(d.sent.map(m => m.type), ['ride-ready','ride-started','ride-cleaned']);
     assert.equal(d.sent.at(-1).success, true);
     assert.equal(d.run('currentRideIdentifier'), '');
@@ -1063,11 +1064,13 @@ function processHandoffDesktop() {
   const preload = fs.readFileSync(path.join(__dirname,'../client/preload.js'),'utf8');
   const handlers = new Map();
   const state = {d, actions:[], pids:new Map([['BetterGI.exe','201'],['YuanShen.exe','301']])};
-  const invoke = (channel,...args) => Promise.resolve(handlers.get(channel)(null,...args));
+  const rendererEvents = new (require('node:events').EventEmitter)();
+  const sender = {isDestroyed:()=>false,send:(type,...args)=>rendererEvents.emit(type,{},...args)};
+  const invoke = (channel,...args) => Promise.resolve(handlers.get(channel)({sender},...args));
   const source = main.slice(main.indexOf('let activeBgi ='),main.indexOf('function readLocalJson(')) +
     main.slice(main.indexOf('// 关闭进程。'),main.indexOf('// 日志功能'));
   vm.runInNewContext(source,{
-    path, process:{pid:101,env:{USERNAME:'模拟用户'}}, TextDecoder, writeClientLog(){}, setTimeout:fn=>fn(),
+    path, process:{pid:101,env:{USERNAME:'模拟用户'}}, TextDecoder, writeClientLog(){}, setTimeout, clearTimeout,
     ipcMain:{handle:(name,fn)=>handlers.set(name,fn)}, desktopConfig:{bgiFolder:'测试BGI'}, validPath:()=>true, key:x=>x,
     spawn(file) {
       assert.equal(path.basename(file),'BetterGI.exe');
@@ -1091,6 +1094,11 @@ function processHandoffDesktop() {
           const row = pid ? '1:' + pid + ':' + (state.born || 1) : '0:';
           done(null,Buffer.from('OK:101:' + row));
         };
+        if (state.onQuery) {
+          const action = state.onQuery(name);
+          if (action === '超时') return done({killed:true},Buffer.alloc(0));
+          if (action === '等待') { state.sample=sample; return; }
+        }
         if (state.delayList) { state.delayList=false; state.sample=sample; return; }
         if (state.failList) { state.failList=false; done({code:1},Buffer.alloc(0)); return; }
         if (state.timeouts > 0) { state.timeouts--; done({killed:true},Buffer.alloc(0)); return; }
@@ -1109,7 +1117,7 @@ function processHandoffDesktop() {
   });
   vm.runInNewContext(preload,{ window:{addEventListener(){}}, require(name) {
     assert.equal(name,'electron');
-    return {ipcRenderer:{invoke},contextBridge:{exposeInMainWorld(_key,api) {
+    return {ipcRenderer:Object.assign(rendererEvents,{invoke}),contextBridge:{exposeInMainWorld(_key,api) {
       d.api.closeProcess = api.closeProcess;
       d.api.startProcess = api.startProcess;
     }}};
@@ -1264,6 +1272,123 @@ test('普通一条龙关闭后复核超时只能继续复核，不能重发关�
     await new Promise(setImmediate);
     assert.deepEqual(calls,game ? [['BGI',false],['GAME',false],['GAME',true],['BGI',true],'启动'] :
       [['BGI',false],['BGI',true],'启动']);
+  }
+});
+
+test('首次超时后主进程补查期间被手动关闭、新任务或新车替代，旧任务不能继续',async()=>{
+  for (const game of [false,true]) for (const verify of [false,true]) for (const change of ['手动','替代','来车']) {
+    const mock = processHandoffDesktop();
+    const { d } = mock;
+    const target = game ? 'YuanShen.exe' : 'BetterGI.exe';
+    let hit = 0;
+    mock.onQuery = name => {
+      if (name !== target) return;
+      const index = ++hit - Number(verify);
+      if (index === 1) return '超时';
+      if (index === 2) return '等待';
+    };
+    const starts = [];
+    d.api.startProcess = async (_exe,[,name])=>{starts.push(name);return 202;};
+    d.run("addDragonTask('联机等待',false,{closeGame:"+game+"})");
+    await new Promise(setImmediate);
+    assert.equal(typeof mock.sample,'function');
+    let manual;
+    if (change === '来车') await d.run("prepare('新车')");
+    if (change === '替代') d.run("addDragonTask('替代')");
+    if (change === '手动') manual = d.run(game ? "closeGenshin(true)" : "closeBGI()");
+    mock.sample();
+    if (manual) assert.equal(await manual,true);
+    await new Promise(setImmediate);
+    assert.deepEqual(starts,change === '替代' ? ['替代'] : [],[game,verify,change].join());
+    if (change === '来车' && !verify) assert.ok(mock.pids.has(target));
+    if (change === '手动') assert.equal(mock.actions.filter(a=>a===(game?'关301':'关201')).length,1);
+    assert.equal(d.run('activeDragonLaunch'),null);
+  }
+});
+
+test('延迟补试的快照晚回，换号、删改调度、换目录、手工停止和新车均不能再执行旧关闭',async()=>{
+  for (const game of [false,true]) for (const change of [
+    "bindCommandAccount('乙')", 'schedules=[]', "schedules[0].action.config.configName='改名'",
+    "getBgiFolderPath=()=> '其他目录'", "prepare('新车')", game ? 'closeBGI()' : 'closeGenshin(true)'
+  ]) {
+    const mock = processHandoffDesktop();
+    const { d } = mock;
+    let hit = 0;
+    const name = game ? 'YuanShen.exe' : 'BetterGI.exe';
+    mock.onQuery = target => {
+      if (target !== name) return;
+      if (++hit <= 2) return '超时';
+      if (hit === 3) return '等待';
+    };
+    d.run("addDragonTask('联机等待',false,{schedule:schedules[0],closeGame:"+game+"})");
+    await new Promise(setImmediate);
+    d.run("[...timers.values()].find(t=>t.ms===1000).fn()");
+    await new Promise(setImmediate);
+    await d.run(change);
+    mock.sample();
+    await new Promise(setImmediate);
+    assert.ok(mock.pids.has(name),change);
+    assert.ok(!mock.actions.includes('开202'),change);
+    assert.equal(d.run('activeDragonLaunch'),null);
+  }
+});
+
+test('原神首查或复核等待期间新开 BGI，启动与取消均重新确认，保留新实例且不重排',async()=>{
+  for (const cancel of [true,false]) for (const gamePhase of ['普通','首查','复核']) for (const changed of [true,false]) {
+    const mock = processHandoffDesktop();
+    const { d } = mock;
+    let hit = 0;
+    mock.onQuery = target => {
+      if (target !== 'YuanShen.exe') return;
+      const index = ++hit - Number(gamePhase === '复核');
+      if (index === 1) return gamePhase === '普通' ? '等待' : '超时';
+      if (index === 2 && gamePhase !== '普通') return '等待';
+    };
+    d.run("document.getElementById('close-genshin-checkbox').checked=true");
+    await d.run("prepare('新车')");
+    const launch = d.run("departNew('新车')");
+    await new Promise(setImmediate);
+    if (changed) mock.pids.set('BetterGI.exe','203');
+    const cleanup = cancel && d.run('cancelNew()');
+    mock.sample();
+    await launch;
+    if (cancel) await cleanup;
+    assert.equal(d.sent.at(-1).type,cancel ? 'ride-cleaned' : 'ride-started');
+    assert.equal(d.sent.at(-1).success,!changed);
+    if (changed) {
+      assert.equal(d.sent.at(-1).reasonCode,'BGI_CHANGED');
+      assert.equal(mock.pids.get('BetterGI.exe'),'203');
+      assert.ok(!mock.actions.includes('开202'));
+      if (cancel) assert.equal(d.run('launchRecovery.rooms.length'),0);
+    } else if (cancel) assert.equal(d.run('launchRecovery.rooms.length'),2);
+  }
+});
+
+test('已提交启动后取消，核空 BGI 后清理原神期间出现新实例，保留且拒绝重排',async()=>{
+  for (const failed of [false,true]) for (const changed of [true,false]) {
+    const mock = processHandoffDesktop();
+    const { d } = mock;
+    mock.failSpawn = failed;
+    d.run("document.getElementById('close-genshin-checkbox').checked=true");
+    await d.run("prepare('新车')");
+    const launch = d.run("departNew('新车')");
+    await new Promise(setImmediate);
+    if (failed) mock.rejectSpawn();
+    await launch;
+    let paused = false;
+    mock.onQuery = name => {
+      if (!paused && name === 'YuanShen.exe') { paused=true; return '等待'; }
+    };
+    const cleanup = d.run('cancelNew()');
+    await new Promise(setImmediate);
+    if (changed) mock.pids.set('BetterGI.exe','203');
+    mock.sample();
+    await cleanup;
+    assert.equal(d.sent.at(-1).success,!changed);
+    assert.equal(d.run('launchRecovery.rooms.length'),changed ? 0 : 2);
+    assert.equal(mock.pids.get('BetterGI.exe'),changed ? '203' : undefined);
+    assert.deepEqual(mock.actions,failed ? ['关201','关301'] : ['关201','关301','开202','关202']);
+    if (changed) assert.equal(d.sent.at(-1).reasonCode,'BGI_CHANGED');
   }
 });
 
@@ -1497,7 +1622,7 @@ test('取消等待中仍按配置关闭原神，只有本车已关且未启动�
     const inFlight = deferred();
     const closed = [];
     d.run("document.getElementById('close-genshin-checkbox').checked = true");
-    d.api.closeProcess = name => { closed.push(name); return name === pending ? inFlight.promise : true; };
+    d.api.closeProcess = (name,verify) => { closed.push(verify ? '复核 '+name : name); return name === pending ? inFlight.promise : true; };
     d.api.startProcess = () => assert.fail('取消后禁止启动');
     await d.run("prepare('新车')");
     const launch = d.run("departNew('新车')");
@@ -1505,7 +1630,7 @@ test('取消等待中仍按配置关闭原神，只有本车已关且未启动�
     const cleanup = d.run('cancelNew()');
     inFlight.resolve(true);
     await Promise.all([launch, cleanup]);
-    assert.deepEqual(closed, ['BetterGI.exe', 'YuanShen.exe']);
+    assert.deepEqual(closed, ['BetterGI.exe', 'YuanShen.exe', '复核 BetterGI.exe']);
     assert.equal(d.sent.at(-1).success, true);
   }
 });
@@ -2105,7 +2230,7 @@ if (process.env.MOJANG_UPDATE_DIR) {
 async function placeholderDesktop(host = false, storage = new Map()) {
     const d = desktop(storage), operations = [];
     let match, snapshot, seq = 0;
-    d.api.closeProcess = async name => { operations.push(name); return true; };
+    d.api.closeProcess = async (name,verify) => { operations.push(verify ? '复核 '+name : name); return true; };
     d.api.startProcess = async (_name, [,name], _folder, channel) => {
         operations.push(name);
         if (name === '联机') assert.equal(channel, match.placeholderChannel);
@@ -2198,7 +2323,7 @@ for (const closeGame of [false, true]) {
         await d.run('step()');
         await d.run('release()');
         await new Promise(setImmediate);
-        assert.deepEqual(d.operations,['交接','released','BetterGI.exe',...(closeGame?['YuanShen.exe']:[]),'自定收尾']);
+        assert.deepEqual(d.operations,['交接','released','BetterGI.exe',...(closeGame?['YuanShen.exe','复核 BetterGI.exe']:[]),'自定收尾']);
         assert.equal(d.sent.filter(m=>m.type==='placeholder-finished').length,1);
         assert.equal(d.sent.some(m=>m.type==='user-online'),false);
     });

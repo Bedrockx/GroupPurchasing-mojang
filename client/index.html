@@ -4143,8 +4143,14 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             // 启动调用已交出但没有子进程 PID 时，无法认领之后出现的 BGI 或原神。
             const noPid = ride?.startRequested && !ride.bgiPid;
             const verifyOnly = noPid || (bgi ? ride?.bgiClosed : ride?.gameClosed) !== undefined;
-            const expectedPid = noPid ? 0 : bgi ? ride?.bgiPid : undefined;
-            if (!ride) dragonRetryEpoch++;
+            const wasClosed = bgi ? ride?.bgiClosed : ride?.gameClosed;
+            const expectedPid = noPid || wasClosed ? 0 : bgi ? ride?.bgiPid : undefined;
+            if (!ride) {
+                dragonRetryEpoch++;
+                // 独立关闭仍可授权同一批已在查询的旧进程，但不会让原启动任务继续。
+                const shared = pendingProgramCloses.get(name);
+                if (shared) shared.manualGeneration = loginGeneration;
+            }
             if (!window.electronAPI?.closeProcess) {
                 addLog(label + '关闭功能仅在Electron环境中可用', 'warning');
                 return rememberCloseResult(ride, name, false);
@@ -4152,7 +4158,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             if (verifyOnly) {
                 addLog('重新确认' + label + '是否已退出', 'info');
                 try {
-                    const result = await window.electronAPI.closeProcess(name, true, expectedPid, ride.closeRequestedAt);
+                    const result = await window.electronAPI.closeProcess(name, true, expectedPid, ride.closeRequestedAt, ride.validateClose);
                     if (result?.reasonCode) addLog(result.message || '进程已更换，停止关闭', 'error');
                     return rememberCloseResult(ride, name, result);
                 } catch (error) {
@@ -4162,7 +4168,9 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             }
             if (!pendingProgramCloses.has(name)) {
                 addLog('正在关闭' + label + '...', 'info');
-                const closing = Promise.resolve(window.electronAPI.closeProcess(name, false, expectedPid, ride?.closeRequestedAt))
+                const validate = ride?.validateClose && (retrying =>
+                    ride.validateClose(retrying) || pendingProgramCloses.get(name)?.manualGeneration === loginGeneration);
+                const closing = Promise.resolve(window.electronAPI.closeProcess(name, false, expectedPid, ride?.closeRequestedAt, validate))
                     .then(result => {
                         if (result?.reasonCode) addLog(result.message || '进程已更换，停止关闭', 'error');
                         return result;
@@ -4520,17 +4528,24 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             const bgiFolder = getBgiFolderPath();
             const state = ride || {};
             state.closeRequestedAt = Date.now();
-            let retried = false;
+            const originalSchedule = schedule && JSON.parse(JSON.stringify(schedule));
+            let retried = false, queryRetried = false;
             const checkActive = () => {
                 if (ride && preparedRide !== ride) throw new Error('发车已取消');
                 if ((ride?.folder ?? bgiFolder) !== getBgiFolderPath()) throw Object.assign(new Error('BGI 主目录已变更'), { reasonCode: 'CONFIG_CHANGED' });
-                if (generation !== loginGeneration || !isScheduleCurrent(ride?.schedule || schedule) ||
+                if (generation !== loginGeneration || !isScheduleCurrent(ride?.schedule || originalSchedule) ||
                     (placeholder && !placeholderCurrent(placeholder))) throw Object.assign(new Error('账号或调度已变更'), { reasonCode: 'CONFIG_CHANGED' });
-                if (retried && (retryEpoch !== dragonRetryEpoch || pendingDragonTask || preparedRide || launchRecovery ||
+                if ((retried || queryRetried) && (retryEpoch !== dragonRetryEpoch || pendingDragonTask || preparedRide || launchRecovery ||
                     timerType === 'protection' || sourceRide !== currentRideIdentifier || Date.now() - state.closeRequestedAt > 30000)) {
                     throw new Error('任务已被取消、替换或过期，停止补试');
                 }
             };
+            if (!ride && !isRideTask) {
+                state.validateClose = retrying => {
+                    if (retrying) queryRetried = true;
+                    try { checkActive(); return true; } catch { return false; }
+                };
+            }
             checkActive();
             if (!bgiFolder) throw new Error('请先选择 BetterGI 文件夹');
             const closeFailed = name => {
@@ -4542,6 +4557,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                 const bgi = name === 'BetterGI.exe';
                 const close = () => bgi ? closeBGI(state) : closeGenshin(true, state);
                 if (await close()) return;
+                checkActive();
                 const error = closeFailed(name);
                 if (ride || isRideTask || retried || !/_(QUERY|VERIFY)_TIMEOUT$/.test(error.reasonCode)) throw error;
                 // 保留当前启动步骤，不重放已消费的文件和同批报告。首查超时尚未执行关闭，沿用原时间边界。
@@ -4551,15 +4567,17 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                 await new Promise(resolve => setTimeout(resolve, 1000));
                 checkActive();
                 if (error.reasonCode.endsWith('_QUERY_TIMEOUT')) delete state[bgi ? 'bgiClosed' : 'gameClosed'];
-                if (!await close()) throw closeFailed(name);
+                const closed = await close();
                 checkActive();
-                // 等原神补查期间 BGI 可能已经另开，只复核，不再关闭。
-                if (!bgi && !await closeBGI(state)) throw closeFailed('BetterGI.exe');
+                if (!closed) throw closeFailed(name);
             };
             await closeBeforeLaunch('BetterGI.exe');
             checkActive();
             if (closeGame) {
                 await closeBeforeLaunch('YuanShen.exe');
+                checkActive();
+                // 等待另一个目标时可能出现独立的新 BGI，已关过的目标只复核。
+                await closeBeforeLaunch('BetterGI.exe');
                 checkActive();
             }
             // 等待原神退出时，文件指令仍可能再次要求关闭 BGI。等候期间收到取消就不提交启动。
@@ -6620,6 +6638,7 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
             updateOnlineList();
             addLog(`正在清理取消车，${closeGame ? '同时关闭' : '保留'}原神，原保护剩余 ${Math.ceil(delay / 1000)} 秒`, 'info');
 
+            const previouslyClosed = !ride.startRequested && ride.bgiClosed === true;
             // 已经交给主进程的启动不能中途撤回。等其返回再清理，避免先关后开。
             if (activeDragonLaunch) await activeDragonLaunch.catch(() => {});
             clearTimeout(dragonTimer);
@@ -6638,7 +6657,6 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                     if (recovery.generation !== loginGeneration) return;
                 }
                 if (ride.cleanupBlocker) { reasonCode = ride.cleanupBlocker; return; }
-                if (reuse && ride.bgiClosed) addLog('本车尚未启动，已确认旧 BGI 退出，无需重复关闭', 'info');
                 if (!(reuse && ride.bgiClosed)) await closeBGI(ride);
                 if (recovery.generation !== loginGeneration) return;
                 if (closeGame && !(reuse && ride.gameClosed)) await closeGenshin(true, ride);
@@ -6647,6 +6665,12 @@ CS0Iuk8bB0dY6thTRZkfRup4wT3jn056mWCFoD4oDKybJ6YGeGPz1D4mjNzFQgCqS38EMC+a2KzWqVBD
                     const [name, pending] = pendingProgramCloses.entries().next().value;
                     rememberCloseResult(ride, name, await pending);
                     if (recovery.generation !== loginGeneration) return;
+                }
+                if (ride.bgiClosed && !ride.cleanupBlocker && (closeGame || previouslyClosed)) {
+                    // 旧确认不能跨过另一程序的清理或取消等待。新出现的进程只能阻断重排。
+                    await closeBGI(ride);
+                    if (recovery.generation !== loginGeneration) return;
+                    if (pendingProgramCloses.size) { reasonCode = 'CLOSE_PENDING'; return; }
                 }
                 const bgiClosed = ride.bgiClosed === true;
                 const gameClosed = !closeGame || ride.gameClosed === true;
