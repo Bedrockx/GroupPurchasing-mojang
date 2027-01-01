@@ -62,7 +62,7 @@
         if (typeof file.ReadTextSync === 'function') {
             for (let attempt = 0; ; attempt++) {
                 const prior = file.ReadTextSync('command.json');
-                if (!prior?.trim() || !Object.keys(JSON.parse(prior)).length) break;
+                if (/^\s*\{\s*\}\s*$/.test(prior) || (!prior?.trim() && !commandData.batchId)) break;
                 if (attempt >= 100) throw Error('上一条指令尚未签收，已保留原指令');
                 await sleep(200);
             }

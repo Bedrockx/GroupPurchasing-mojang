@@ -927,13 +927,17 @@ async function runActivatePath() {
             (forceAlternate ? state.runningRoute === 'A' : state.runningEndingAndExtraRoute === '收尾额外A')) {
             const uid = String(await genshin.uid());
             if (!/^\d{8,10}$/.test(uid)) throw Error('至冬激活前无法识别 UID');
+            const winter = JSON.parse(file.ReadTextSync('assets/至冬盗罐激活.json'));
+            if (winter.info?.name !== '7至冬额外激活CD' || winter.positions?.length !== 10 ||
+                winter.positions.filter(p=>p.type === 'teleport').map(p=>p.id).join(',') !== '1,2,7,8,9')
+                throw Error('至冬激活文件不完整，未登记');
             const start = Date.now();
-            const result = await pathingScript.runFile('assets/至冬盗罐激活.json');
+            const result = await pathingScript.run(JSON.stringify(winter));
             if (!state.cancel && (result?.success === true || result?.Success === true) && uid === String(await genshin.uid())) {
                 const report = { action: 'activate', source: 'bulk', route: 'winter-1', uid, start,
                     end: Date.now(), success: true, requestId: 'bulk-' + uid + '-' + start };
                 const previous = file.ReadTextSync('jar-activation.json');
-                if (previous.trim() && Object.keys(JSON.parse(previous)).length) throw Error('上次至冬激活尚未签收');
+                if (!/^\s*\{\s*\}\s*$/.test(previous)) throw Error('上次至冬激活尚未签收');
                 if (file.WriteTextSync('jar-activation.json', JSON.stringify(report)) === false) throw Error('写入至冬激活记录失败');
                 log.info('至冬激活已完成，等待客户端登记');
             } else log.warn('至冬激活未完成，未登记地主资格');

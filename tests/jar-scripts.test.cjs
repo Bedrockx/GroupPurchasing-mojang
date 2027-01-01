@@ -52,13 +52,18 @@ test('仅激活按北京时间、跨日、间隔到点出窗、零历史和无�
 });
 
 test('仅激活再次查询，五段全成才登记，失败与取消均不写成功',async()=>{
-  for (const end of ['成功','失败','取消']) {
+  for (const end of ['成功','失败','取消','空段','非传送']) {
     const calls=[],posts=[];
     const ctx=script({genshin:{uid:async()=>123456789}});
     ctx.call=async(_,action)=>{calls.push(action);return {lastStart:0};};
-    ctx.readJson=name=>name;
-    ctx.runPathPart=async name=>{
-      if (!name.endsWith('5.json')) return true;
+    ctx.readJson=name=> {
+      const data = json(name);
+      if(end==='空段' && name.endsWith('3.json')) data.positions=[];
+      if(end==='非传送' && name.endsWith('3.json')) data.positions[0].type='path';
+      return data;
+    };
+    ctx.runPathPart=async segment=>{
+      if (segment.positions[0].id!==9) return true;
       if(end==='取消') throw Error('A task was canceled.');
       return end==='成功';
     };
@@ -97,4 +102,164 @@ test('自动莫酱盗罐上线与联机等待同批，先等旧批签收',async(
   assert.equal(writes[0].params.hostOnly,true);
   assert.equal(writes[0]['command*'],'start-dragon');
   assert.equal(writes[0]['params*'].dragonName,'联机等待');
+});
+
+test('无标题的旧目标行不能配上新摩拉，新增第二行需要同段连续确认',()=>{
+  const scan=script().detector();
+  const old=['游医的药壶'];
+  const mixed=['获得','摩拉 ×600',...old];
+  for(const lines of [[],old,old,mixed,mixed]) assert.equal(scan(lines),undefined);
+  const more=['获得',...old,...mixed.slice(1)];
+  assert.equal(scan(more,1),undefined);
+  assert.equal(scan(more,2),undefined);
+  assert.equal(scan(more,2),old[0]);
+});
+
+test('脚本只在明确签收后写入下一件，读空、仍在途和写失败都不算送达',async()=>{
+  const ctx=script({sleep:async()=>{}});
+  let reads=0,writes=0;
+  ctx.file.ReadTextSync=()=>['','{"requestId":"old"}','{}'][reads++] ?? '{}';
+  ctx.file.WriteTextSync=()=>++writes>1;
+  await assert.rejects(ctx.post('jar-proof.json',{}),/写入失败/);
+  assert.deepEqual([reads,writes],[3,1]);
+  ctx.file.ReadTextSync=()=>'';
+  await assert.rejects(ctx.post('jar-proof.json',{}),/尚未签收/);
+  assert.equal(writes,1);
+});
+
+const turn=()=>new Promise(resolve=>setImmediate(resolve));
+function simulatedRide(player=3) {
+  let world=0, picking=false;
+  const actions=[], writes=[], phases=[];
+  const members=['甲','乙','丙','丁'].map((username,i)=>({username,uid:'10000000'+i,position:String(i+1)}));
+  const match={myPosition:String(player),teamMembers:members,placeholderChannel:'ch',
+    onlineInfo:{roomType:'jar',uid:members[player-1].uid,route:'winter-1',rideIdentifier:'ride'}};
+  const jar={phase:'entering', entryUntil:Date.now()+600000,stages:[], expires:Date.now()+5400000};
+  const ctx=script({
+    setGameMetrics(){},sleep:turn,log:{warn(){},info(){},error(){}},
+    genshin:{returnMainUi(){},uid:()=>match.onlineInfo.uid,clearPartyCache(){}},
+    dispatcher:{
+      AddTrigger(timer){assert.equal(picking,false);picking=true;phases.push(timer.name);},
+      ClearAllTriggers(){assert.equal(picking,true);picking=false;phases.push('clear');}
+    },
+    RealtimeTimer:class{constructor(name){this.name=name;}},
+    captureGameRegion:()=>({dispose(){},findMulti:()=>[]})
+  });
+  ctx.RecognitionObject.ocr=()=>0;
+  ctx.readJson=name=>name==='匹配信息.json'?match:json(name);
+  ctx.post=async(_,data)=>{ writes.push(data);actions.push(data.command || data.action); };
+  ctx.getPlayerSign=ctx.playerSignOnFrame=()=>world;
+  ctx.autoEnter=async(opts,cb)=>{world=player;cb(player);return true;};
+  ctx.collectHostEvidence=()=>({enteredUids:members.slice(1).map(m=>m.uid),missingUids:[]});
+  ctx.switchPartyIfNeeded=()=>{};
+  ctx.waitForMainUI=()=>true;
+  ctx.call=async(info,action,fields)=>{
+    assert.equal(picking,false);
+    actions.push(action);
+    if(action==='host'||action==='entered') jar.phase='running';
+    if(action==='ready'||action==='skip') jar.stages.push({release:action==='ready'?[info.uid]:[]});
+    if(action==='finish'||action==='handoff') jar.phase='ended';
+    return {jar};
+  };
+  ctx.leaveTeam=()=>{world=0;actions.push('leave');};
+  ctx.runPathPart=async(_,points)=>{
+    const teleport=points[0].type==='teleport';
+    assert.equal(picking,!teleport);
+    phases.push(teleport?'tp':'run');
+    return true;
+  };
+  return {ctx,match,jar,writes,phases,actions,setWorld:value=>{world=value;}};
+}
+
+test('跟跑地主和队员只在七段放行期间启用拾取，跳段不捡，成功、失败和取消都释放',async()=>{
+  for(const player of [1,3]) {
+    const {ctx,phases,actions}=simulatedRide(player);
+    await ctx.runJar();
+    assert.deepEqual(phases,Array(7).fill(['tp','AutoPick','run','clear']).flat());
+    assert.equal(actions.filter(a=>a==='done').length,7);
+    assert.deepEqual(Object.keys(ctx.settings),[]);
+  }
+  for(const result of ['skip','error','cancel']) {
+    const {ctx,phases,actions}=simulatedRide();
+    const original=ctx.runPathPart;
+    ctx.runPathPart=async(path,points)=>{
+      await original(path,points);
+      if(result==='skip') return false;
+      if(points[0].type==='teleport') return true;
+      throw Error(result==='cancel'?'A task was canceled.':'模拟路径异常');
+    };
+    if(result==='cancel') await assert.rejects(ctx.runJar(),/canceled/);
+    else await ctx.runJar();
+    assert.deepEqual(phases,result==='skip'?Array(7).fill('tp'):['tp','AutoPick','run','clear']);
+    assert.equal(actions.includes('jar-returned'),result!=='cancel');
+  }
+});
+
+test('只当地主先等全员入场再交接，不跑图，不启用拾取',async()=>{
+  const {ctx,match,actions,phases}=simulatedRide(1);
+  match.onlineInfo.hostOnly=true;
+  ctx.settings.finishDragon='地主收尾';
+  await ctx.runJar();
+  assert.deepEqual(phases,[]);
+  assert.deepEqual(actions,['jar-declare','poll','host','jar-ready','handoff','leave','jar-returned']);
+});
+
+test('传送后回到单人立即结束本车，未知联机标记不算退出或获得',async()=>{
+  const {ctx,phases,writes,setWorld}=simulatedRide();
+  const original=ctx.runPathPart;
+  ctx.runPathPart=async(...args)=>{await original(...args);setWorld(0);return true;};
+  await ctx.runJar();
+  assert.deepEqual(phases,['tp']);
+  assert.equal(writes.some(row=>row.action==='proof'),false);
+  const state={member:true,detector:true,scan:()=>{throw Error('不能识别');}};
+  setWorld(-1);
+  await ctx.observeLoot({},state,1);
+  assert.equal(state.left,undefined);
+  assert.equal(state.detector,true);
+});
+
+test('取图异常或证据首次写入失败不得抢在路径前离场，证据重送保留车次、段号和事件号',async()=>{
+  for(const failure of ['capture','write','disconnect']) {
+    const {ctx,actions,phases,setWorld}=simulatedRide();
+    let release, ticks=0;
+    const held=new Promise(resolve=>{release=resolve;});
+    const original=ctx.runPathPart;
+    const attempts=[];
+    const post=ctx.post;
+    ctx.post=async(name,data)=>{
+      if(data.action==='proof'){
+        attempts.push(data);
+        if(attempts.length===1) throw Error('写入失败');
+      }
+      return post(name,data);
+    };
+    ctx.runPathPart=async(...args)=>{
+      await original(...args);
+      if(phases.length!==3) return true;
+      ctx.captureGameRegion=()=>{
+        ticks++;
+        if(failure==='capture') throw Error('取图失败');
+        if(failure==='disconnect' && ticks>1) setWorld(0);
+        return {dispose(){},findMulti:()=>[{text:'获得'},{text:'游医的药壶'}]};
+      };
+      await held;
+      actions.push('path-end');
+      return true;
+    };
+    const task=ctx.runJar();
+    for(let i=0;i<8;i++) await turn();
+    assert.ok(ticks>0);
+    assert.equal(actions.includes('finish'),false);
+    if(failure==='disconnect') assert.equal(phases.at(-1),'clear');
+    release();
+    await task;
+    assert.ok(actions.indexOf('path-end')<actions.indexOf('finish'));
+    assert.ok(actions.indexOf('finish')<actions.indexOf('leave'));
+    assert.equal(attempts.length,failure==='write'?2:0);
+    if(attempts.length) {
+      assert.equal(attempts[0].rideId,'ride');
+      assert.equal(attempts[0].stage,1);
+      assert.equal(attempts[0].requestId,attempts[1].requestId);
+    }
+  }
 });

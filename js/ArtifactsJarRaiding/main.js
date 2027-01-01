@@ -29,19 +29,25 @@ function nextActivation(now, lastStart, minutes, windows) {
 
 // 旧行移动和标题常驻均不算新增。连续两次读到同一新增全名才认可，不依赖按 F。
 function detector() {
-    let baseline, candidate;
-    return lines => {
+    const known = new Map();
+    let initial = true, candidate;
+    return (lines, stage = 1) => {
         const clean = lines.map(v => String(v).replace(/\s+/g, ''));
-        if (clean.some(line => /背包.*满|无法拾取|已达上限/.test(line))) {
-            candidate = null;
-            baseline = undefined;
-            return;
+        const blocked = clean.some(line => /背包.*满|无法拾取|已达上限/.test(line));
+        const counts = new Map();
+        for (const row of clean) {
+            const name = row.replace(/[×xX*]\d+$/, '');
+            if (artifacts.has(name)) counts.set(name, (counts.get(name) || 0) + 1);
         }
-        const names = clean.map(line => line.replace(/[×xX*]\d+$/, '')).filter(name => artifacts.has(name));
-        if (!baseline) { baseline = new Set(names); return; }
-        const found = clean.includes('获得') && names.find(name => !baseline.has(name));
-        if (found && found === candidate) return found;
-        candidate = found;
+        const eligible = stage > 0 && !initial && !blocked && clean.includes('获得');
+        initial = blocked;
+        const added = [...counts].find(([name, count]) => count > (known.get(name) || 0));
+        if (eligible && added && candidate?.stage === stage && candidate.name === added[0] && candidate.count === added[1]) return added[0];
+        candidate = eligible && added ? { stage, name: added[0], count: added[1] } : null;
+        // 即便标题暂时不可见，也记住已有物品行，避免标题恢复和旧行下移冒充新增。
+        for (const [name, count] of counts) {
+            if (name !== candidate?.name) known.set(name, Math.max(known.get(name) || 0, count));
+        }
     };
 }
 
@@ -52,7 +58,9 @@ function readJson(name) {
 
 async function post(fileName, content) {
     for (let i = 0; i < 100; i++) {
-        if (!Object.keys(readJson(fileName)).length) {
+        // 读取失败也会返回空串。只有桌面明确写回的空对象才是签收。
+        const raw = file.ReadTextSync(fileName);
+        if (/^\s*\{\s*\}\s*$/.test(raw)) {
             if (file.WriteTextSync(fileName, JSON.stringify(content)) === false) throw Error('写入失败 ' + fileName);
             return;
         }
@@ -81,7 +89,7 @@ async function currentUid() {
 }
 
 async function runPathPart(path, positions = path.positions) {
-    if (!positions.length) return true;
+    if (!Array.isArray(positions) || !positions.length) throw Error('路线节点为空');
     const result = await pathingScript.run(JSON.stringify({ ...path, positions }));
     if (result?.success === true || result?.Success === true) return true;
     const reason = result?.message || result?.Message || '莫版 BGI 未返回路线结果';
@@ -106,7 +114,12 @@ async function activate(uid) {
         const start = Date.now();
         if (nextActivation(start, latest.lastStart, minutes, windows) > start) continue;
         for (let n = 1; n <= 5; n++) {
-            if (!await runPathPart(readJson('assets/激活/' + n + '.json'))) throw Error('至冬激活未完成，第 ' + n + ' 段失败');
+            const path = readJson('assets/激活/' + n + '.json');
+            const points = path.positions;
+            if (path.info?.name !== '7至冬额外激活CD' || points?.length !== [1,5,1,1,2][n-1] ||
+                points[0].id !== [1,2,7,8,9][n-1] || points[0].type !== 'teleport' ||
+                points.slice(1).some(point => point.type === 'teleport') || !await runPathPart(path))
+                throw Error('至冬激活未完成，第 ' + n + ' 段失败');
         }
         if (uid !== await currentUid()) throw Error('激活期间游戏 UID 变化');
         await post('jar-activation.json', { requestId: id(), action: 'activate', source: 'jar', uid, start, end: Date.now(), route, success: true });
@@ -115,42 +128,92 @@ async function activate(uid) {
     }
 }
 
-async function observeLoot(context, state, stage) {
-    if (state.proof || !state.member || !state.detector) return;
-    const frame = captureGameRegion();
-    let item;
+async function submitProof(state) {
+    if (!state.pending) return;
     try {
-        const lines = Array.from(frame.findMulti(RecognitionObject.ocr(0, 280, 480, 570)), v => v.text);
-        item = state.scan(lines);
+        await post('jar-proof.json', state.pending);
+        state.proof = state.pending.item;
+        state.pending = null;
+        log.info('检测到本车新增获得提示 ' + state.proof);
     } catch (error) {
         if (error.message === 'A task was canceled.') throw error;
+        log.warn('获得提示尚未送达，保留原车次重试 ' + error.message);
+    }
+}
+
+function roleMatches(player, state) {
+    return state.member ? player >= 2 && player <= 4 : player === 1;
+}
+
+async function stillInWorld(state) {
+    if (state.left) return false;
+    const player = await getPlayerSign();
+    if (player < 0) throw Error('未能确认联机状态，暂停本席路线');
+    if (!roleMatches(player, state)) {
+        state.left = true;
+        log.warn('已离开原联机世界，停止后续盗罐');
+    }
+    return !state.left;
+}
+
+async function observeLoot(context, state, stage) {
+    if (state.left) return;
+    const canDetect = state.member && state.detector && !state.proof && !state.pending;
+    let frame, item;
+    try {
+        frame = captureGameRegion();
+        // 传送和菜单可能遮住联机标记。只在同一帧明确仍为队员时读取获得提示。
+        const player = playerSignOnFrame(frame);
+        if (player < 0) return;
+        if (!roleMatches(player, state)) { state.left = true; return; }
+        if (!canDetect) return;
+        const lines = Array.from(frame.findMulti(RecognitionObject.ocr(0, 280, 480, 570)), v => v.text);
+        item = state.scan(lines, stage);
+    } catch (error) {
+        if (error.message === 'A task was canceled.') throw error;
+        if (state.detector) log.warn('获得提示检测不可用 ' + error.message);
         state.detector = false;
-        log.warn('获得提示检测不可用 ' + error.message);
     } finally {
-        frame.dispose();
+        frame?.dispose();
     }
     if (stage && item && !state.proof) {
-        state.proof = item;
-        await post('jar-proof.json', { ...context, requestId: id(), action: 'proof', route, stage, item, source: 'obtained' });
-        log.info('检测到本车新增获得提示 ' + item);
+        state.pending = { ...context, requestId: id(), action: 'proof', route, stage, item, source: 'obtained' };
+        await submitProof(state);
     }
 }
 
 async function runWithObserver(context, state, path, stage) {
+    // JS 中嵌套的追踪不会继承配置组的自动拾取。只在获准跑图的这段内启用。
     let stopped = false;
-    const result = runPathPart(path, path.positions.slice(1)).finally(() => { stopped = true; });
     async function watch() {
-        while (!stopped && state.member && state.detector && !state.proof) {
+        while (!stopped && !state.left) {
             await observeLoot(context, state, stage);
+            if (state.left) { stopPick(); return; }
+            if (state.pending) await submitProof(state);
             await sleep(350);
         }
     }
-    const [ok] = await Promise.all([result, watch()]);
-    await observeLoot(context, state, stage);
-    return ok;
+    let picking = true;
+    function stopPick() {
+        if (picking) dispatcher.ClearAllTriggers();
+        picking = false;
+    }
+    try {
+        dispatcher.AddTrigger(new RealtimeTimer('AutoPick'));
+        const result = runPathPart(path, path.positions.slice(1)).finally(() => { stopped = true; });
+        const [walk, observed] = await Promise.allSettled([result, watch()]);
+        if (walk.status === 'rejected') throw walk.reason;
+        if (observed.status === 'rejected') throw observed.reason;
+        if (state.pending) await submitProof(state);
+        else await observeLoot(context, state, stage);
+        return walk.value;
+    } finally {
+        stopPick();
+    }
 }
 
 async function runStages(ctx, state) {
+    if (!await stillInWorld(state)) return;
     await observeLoot(ctx, state, 0);
     for (let stage = 1; stage <= 7; stage++) {
         let { jar } = await call(ctx, 'poll');
@@ -158,15 +221,21 @@ async function runStages(ctx, state) {
         if (jar.stages[stage-1]?.release) continue;
         const path = readJson('assets/执行/' + stage + '.json');
         const arrived = await runPathPart(path, path.positions.slice(0,1)) && await waitForMainUI(true);
+        if (!await stillInWorld(state)) break;
         jar = (await call(ctx, arrived ? 'ready' : 'skip', {stage})).jar;
         while (jar.phase === 'running' && !jar.stages[stage-1]?.release) {
             await sleep(1200);
             jar = (await call(ctx, 'poll')).jar;
         }
         if (jar.phase !== 'running' || !jar.stages[stage-1]?.release?.includes(ctx.uid)) continue;
+        if (!await stillInWorld(state)) break;
+        // 放行前残留的提示不作为这一段的新增物品。
+        await observeLoot(ctx, state, 0);
+        if (state.left) break;
         log.info('第 ' + stage + ' 段已放行');
         state.stage = stage;
         await runWithObserver(ctx, state, path, stage);
+        if (!await stillInWorld(state)) break;
         await call(ctx, 'done', {stage});
     }
 }
@@ -198,10 +267,11 @@ async function runJar() {
     const hostOnly = host && info.hostOnly === true;
     const dragonName = hostOnly ? String(settings.finishDragon || '').trim() : '';
     const ctx = { uid, rideId: info.rideIdentifier, channel: match.placeholderChannel };
-    for (const member of match.teamMembers) {
-        settings['p'+member.position+'UID'] = member.uid;
-        settings['p'+member.position+'Name'] = member.username;
-    }
+    roster = match.teamMembers.map(({position, uid, username}) =>
+        ({ position:Number(position), uid:String(uid), username })).sort((a,b) => a.position - b.position);
+    if (roster.some((member,i) => member.position !== i+1 || !/^\d{8,10}$/.test(member.uid)) ||
+        new Set(roster.map(m => m.uid)).size !== 4 || roster[Number(match.myPosition)-1]?.uid !== uid)
+        throw Error('本车名单或席位不匹配');
     const command = (command, extra) => post('command.json', { 'mojiang-command':true, command, params:{ ...ctx, ...extra } });
     await command('jar-declare', {dragonName});
     const initial = await call(ctx, 'poll');
@@ -213,8 +283,8 @@ async function runJar() {
     const timeout = Math.max(0.05, (initial.jar.entryUntil - Date.now() - 25000) / 60000);
     let player;
     const joined = await autoEnter({
-        timeout, enterMode: host ? '等待他人进入' : '进入他人世界', enteringUID: settings.p1UID,
-        permissionMode:'白名单', nameToPermit1:settings.p2Name, nameToPermit2:settings.p3Name, nameToPermit3:settings.p4Name
+        timeout, enterMode: host ? '等待他人进入' : '进入他人世界', enteringUID: roster[0].uid,
+        permissionMode:'白名单', nameToPermit1:roster[1].username, nameToPermit2:roster[2].username, nameToPermit3:roster[3].username
     }, p => { player = p; });
     let jar;
     if (host) {
@@ -224,6 +294,13 @@ async function runJar() {
         jar = (await call(ctx, joined ? 'entered' : 'failed', {player})).jar;
     }
     while (jar.phase === 'entering') {
+        if (host && jar.missing?.length && Object.keys(jar.entered).length === 3) {
+            const check = await collectHostEvidence();
+            if (check?.missingUids?.length === 0) {
+                jar = (await call(ctx, 'host', {present:check.enteredUids, confirmed:true})).jar;
+                continue;
+            }
+        }
         await sleep(1500);
         jar = (await call(ctx, 'poll')).jar;
     }
@@ -248,7 +325,7 @@ async function runJar() {
             if (error.message === 'A task was canceled.') throw error;
             log.error('本席提前结束 ' + error.message);
         }
-        await call(ctx, 'finish', {detector:state.detector});
+        await call(ctx, 'finish', {detector:state.detector && !state.pending});
     }
     if (host) {
         while (Date.now() < jar.expires && ['running','leaving'].includes(jar.phase)) {
@@ -257,21 +334,24 @@ async function runJar() {
         }
     }
     if (state.stage) {
-        for (let i = 0; i < 5 && !state.proof && !host; i++) {
+        for (let i = 0; i < 5 && !state.proof && !host && !state.left; i++) {
             await sleep(400);
-            await observeLoot(ctx, state, state.stage);
+            if (state.pending) await submitProof(state);
+            else await observeLoot(ctx, state, state.stage);
         }
     }
     await leaveTeam(host);
     if (!host) {
-        await observeLoot(ctx, state, state.stage);
+        // 离队后只补发已在联机世界确认的证据，不再采样单人世界。
+        await submitProof(state);
         await call(ctx, 'left', {player:0});
     }
     await command('jar-returned', {});
 }
 
 // 复用团购同款的名单识别、进场和退队操作，保持两个脚本可以独立安装。
-let hostEvidence;
+// 名单只属于本车，不能随配置组写回用户设置。
+let hostEvidence, roster;
 const leaveTeamRo = RecognitionObject.TemplateMatch(file.ReadImageMatSync("assets/RecognitionObject/leaveTeam.png"));
 
 const kick2pRo = RecognitionObject.TemplateMatch(file.ReadImageMatSync("assets/RecognitionObject/kickButton.png"), 1520, 277, 230, 120);
@@ -294,12 +374,6 @@ function identifyPlayerCard(lines, roster) {
     return byName.length === 1 ? byName[0] : null;
 }
 
-function currentRoster() {
-    return [1, 2, 3, 4].map(position => ({
-        position, uid: String(settings[`p${position}UID`] || ''), username: settings[`p${position}Name`]
-    })).filter(member => member.uid || member.username);
-}
-
 async function leaveCurrentWorld() {
     const deadline = Date.now() + 60000;
     for (let i = 0; i < 10 && Date.now() < deadline; i++) {
@@ -314,7 +388,6 @@ async function leaveCurrentWorld() {
 }
 
 async function collectHostEvidence() {
-    const roster = currentRoster();
     const guests = roster.filter(member => member.position !== 1);
     if (!guests.length || !roster.every(member => member.uid) || new Set(roster.map(m => m.uid)).size !== roster.length) return;
     try {
@@ -789,52 +862,30 @@ async function isMainUI() {
 }
 
 //获取联机世界的当前玩家标识
+let playerTemplates;
+function playerSignOnFrame(frame) {
+    if (!playerTemplates) playerTemplates = [0,1,2,3,4].map(p => {
+        const template = RecognitionObject.TemplateMatch(
+            file.ReadImageMatSync('assets/RecognitionObject/' + p + 'P.png'), 200, 10, 400, 70);
+        template.Threshold = 0.95;
+        template.InitTemplate();
+        return template;
+    });
+    return playerTemplates.findIndex(template => frame.Find(template).isExist());
+}
+
 async function getPlayerSign() {
-    let attempts = 0;
-    while (attempts < 10) {
-        attempts++;
-        const picDic = {
-            "0P": "assets/RecognitionObject/0P.png",
-            "1P": "assets/RecognitionObject/1P.png",
-            "2P": "assets/RecognitionObject/2P.png",
-            "3P": "assets/RecognitionObject/3P.png",
-            "4P": "assets/RecognitionObject/4P.png"
-        }
+    for (let i = 0; i < 10; i++) {
         await genshin.returnMainUi();
         await sleep(500);
-        const p0Ro = RecognitionObject.TemplateMatch(file.ReadImageMatSync(picDic["0P"]), 200, 10, 400, 70);
-        p0Ro.Threshold = 0.95;
-        p0Ro.InitTemplate();
-        const p1Ro = RecognitionObject.TemplateMatch(file.ReadImageMatSync(picDic["1P"]), 200, 10, 400, 70);
-        p1Ro.Threshold = 0.95;
-        p1Ro.InitTemplate();
-        const p2Ro = RecognitionObject.TemplateMatch(file.ReadImageMatSync(picDic["2P"]), 200, 10, 400, 70);
-        p2Ro.Threshold = 0.95;
-        p2Ro.InitTemplate();
-        const p3Ro = RecognitionObject.TemplateMatch(file.ReadImageMatSync(picDic["3P"]), 200, 10, 400, 70);
-        p3Ro.Threshold = 0.95;
-        p3Ro.InitTemplate();
-        const p4Ro = RecognitionObject.TemplateMatch(file.ReadImageMatSync(picDic["4P"]), 200, 10, 400, 70);
-        p4Ro.Threshold = 0.95;
-        p4Ro.InitTemplate();
-        moveMouseTo(1555, 860); // 移走鼠标，防止干扰识别
-        const gameRegion = captureGameRegion();
-        // 当前页面模板匹配
-        let p0 = gameRegion.Find(p0Ro);
-        let p1 = gameRegion.Find(p1Ro);
-        let p2 = gameRegion.Find(p2Ro);
-        let p3 = gameRegion.Find(p3Ro);
-        let p4 = gameRegion.Find(p4Ro);
-        gameRegion.dispose();
-        if (p0.isExist()) { log.info("识别结果为0P"); return 0; }
-        if (p1.isExist()) { log.info("识别结果为1P"); return 1; }
-        if (p2.isExist()) { log.info("识别结果为2P"); return 2; }
-        if (p3.isExist()) { log.info("识别结果为3P"); return 3; }
-        if (p4.isExist()) { log.info("识别结果为4P"); return 4; }
-        await genshin.returnMainUi();
-        await sleep(250);
+        moveMouseTo(1555, 860);
+        const frame = captureGameRegion();
+        try {
+            const sign = playerSignOnFrame(frame);
+            if (sign >= 0) return sign;
+        } finally { frame.dispose(); }
     }
-    log.warn("超时仍未识别到队伍编号");
+    log.warn('未识别到队伍编号，不能当作已离场');
     return -1;
 }
 

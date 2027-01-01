@@ -2953,3 +2953,44 @@ test('盗罐重复入场不覆盖地主复核，上一段结束后再启动无�
   a.tick(590000);
   assert.equal(a.record().jar.phase,'leaving');
 });
+
+test('盗罐模拟账本区分旧行、退到单人后的获得和本车新增，离队前确认才允许补报',async t=>{
+  const body=fs.readFileSync(path.join(__dirname,'../js/ArtifactsJarRaiding/main.js'),'utf8');
+  for (const mode of ['旧行下移','单人世界','本车获得']) {
+    const a=await jarApp(t);
+    await a.enter();
+    for(let i=1;i<=3;i++) await a.send(i,'ready',{stage:1});
+    let player=3, lines=[], sending=false;
+    const script=vm.createContext({
+      log:{warn(){},info(){}},file:{ReadImageMatSync:v=>v},
+      RecognitionObject:{TemplateMatch:v=>v,ocr(){}},
+      captureGameRegion:()=>({dispose(){},findMulti:()=>lines.map(text=>({text}))})
+    });
+    vm.runInContext(body.slice(0,body.lastIndexOf('(async () =>')),script);
+    script.playerSignOnFrame=()=>player;
+    script.post=async(name,data)=>{
+      assert.equal(name,'jar-proof.json');
+      assert.equal(mode,'本车获得');
+      if(!sending) throw Error('暂时离线');
+      assert.equal((await a.send(2,'proof',data)).ok,true);
+    };
+    const state={member:true,detector:true,scan:script.detector()};
+    const read=async(rows,stage=1)=>{
+      lines=rows;
+      await script.observeLoot({},state,stage);
+    };
+    await read([],0);
+    if(mode==='旧行下移') await read(['游医的药壶']);
+    if(mode==='单人世界') player=0;
+    for(let i=0;i<2;i++) await read(['获得','摩拉 ×600','游医的药壶']);
+    assert.equal(!!state.pending,mode==='本车获得');
+    assert.equal(state.proof,undefined);
+    player=0;
+    await a.send(2,'left',{player:0});
+    sending=true;
+    await script.submitProof(state);
+    const paid=mode==='本车获得';
+    assert.deepEqual(a.balance(),paid?[3,-1,-1,-1]:[0,0,0,0]);
+    for(let i=0;i<4;i++) assert.equal((await a.send(i,'query')).count,Number(paid));
+  }
+});
