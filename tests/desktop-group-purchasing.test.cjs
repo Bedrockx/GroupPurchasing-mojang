@@ -4130,3 +4130,40 @@ test('盗罐激活与证据在服务端要求重试后退出或切号，只在�
         assert.equal(getReports(resumed).length,0);
     }
 });
+
+test('盗罐地主确认关闭并散队后，取消和恢复失败均解除占用，不自动补开也不影响下一车',async()=>{
+    for(const mode of ['已取消','关闭中取消','配置不符','清理失败','尚未关闭','正常']) {
+        const d=await jarDesktop({host:true});
+        await d.cmd('declare',{dragonName:'地主收尾'});
+        await d.cmd('ready',{startedAt:d.run('Date.now()')});
+        await d.poll('entering');
+        const register=d.sent.findLast(m=>m.action==='handoff'&&m.state==='registered');
+        if(mode==='关闭中取消') d.api.takePlaceholder=async()=>{d.run('jarClient.cancelHandoff()');return true;};
+        if(mode==='尚未关闭') d.api.takePlaceholder=async()=>false;
+        await d.reply(register,{canClose:true,jar:{phase:'running',handoff:'registered'}});
+        if(mode==='已取消'||mode==='尚未关闭') d.run('jarClient.cancelHandoff()');
+        if(mode==='配置不符') d.api.finishPlaceholder=async()=>{throw Error('指定一条龙不存在');};
+        if(mode==='清理失败') d.api.closeProcess=async()=>false;
+        d.release();
+        assert.equal(d.run('placeholderBusy()'),true,mode);
+        assert.equal(d.run("addDragonTask('手动')"),false);
+        await d.poll('ended');
+        await d.cycle();
+        await d.cycle();
+        if(mode==='尚未关闭') {
+            assert.equal(d.run('placeholderBusy()'),true);
+            await d.cmd('returned');
+        }
+        assert.equal(d.run('placeholderBusy()'),false,mode);
+        assert.equal(d.run('stored().task.handoff'),mode==='正常'?'started':['清理失败','配置不符'].includes(mode)?'failed':'cancelled');
+        assert.equal(d.actions.filter(a=>a==='地主收尾').length,Number(mode==='正常'));
+        d.api.closeProcess=async()=>true;
+        d.run('dragonTimer=timerType=null');
+        assert.equal(d.run("addDragonTask('手动')"),true);
+        await d.run('activeDragonLaunch');
+        const host={username:'甲',uid:'100000001',hostOnly:true};
+        const rideInfo={host,members:['乙','丙','丁'].map((username,i)=>({username,uid:'10000000'+(i+2)})),room:'罐',roomType:'jar',route:'winter-1'};
+        await d.run('handleRideMessage1')({rideInfo,rideId:'下一车',seatUid:host.uid,placeholderProtocol:1});
+        assert.equal(d.sent.at(-1).ready,true,mode+' '+d.sent.at(-1).reasonCode);
+    }
+});

@@ -3226,7 +3226,9 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             }
             const current = task => task && task === saved.task && task.owner === accountId &&
                 task.rideId === currentRideIdentifier && task.folder === getBgiFolderPath() && isScheduleCurrent(task.schedule);
-            const busy = () => current(saved.task) && !saved.task.returned && Date.now() < saved.task.deadline;
+            // 只当地主已由桌面关掉 BGI 时，散队后不会有脚本再写归还。取消或失败不能继续占用。
+            const released = task => task.returned || (task.bgiClosed && task.ended && ['failed','cancelled'].includes(task.handoff));
+            const busy = () => current(saved.task) && !released(saved.task) && Date.now() < saved.task.deadline;
             const validPlan = plan => plan && plan === saved.plan && plan.owner === accountId &&
                 (!plan.rideId || plan.rideId === currentRideIdentifier) && plan.folder === getBgiFolderPath() &&
                 (!plan.fromJar || current(saved.task)) && isScheduleCurrent(plan.schedule) && isScheduleCurrent(plan.origin) && !launchRecovery && Date.now() < plan.until;
@@ -3303,7 +3305,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                     phase[task.phase] || '准备中', ({holding:'已接管',taking:'正在接管',starting:'启动待核实',fallback:'未接管，由脚本留守',failed:'后续启动失败',cancelled:'已取消接管'})[task.handoff] || '',
                     '今日 ' + (task.count ?? 0) + '/6', task.preview ? '试运行' : ''].filter(Boolean).join(' · ') : '';
                 const cancelButton = document.getElementById('jar-cancel');
-                if (cancelButton) cancelButton.hidden = !(current(task) && !task.returned && task.hostOnly && task.dragonName);
+                if (cancelButton) cancelButton.hidden = !(current(task) && !released(task) && task.hostOnly && task.dragonName);
             }
 
             function send(payload, meta = {}) {
@@ -3453,8 +3455,9 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 taking = true;
                 try {
                     if (!await window.electronAPI.takePlaceholder(task)) throw Error('本车 BGI 关闭未确认');
-                    if (!current(task) || task.handoff !== 'taking') return;
-                    task.handoff = 'holding';
+                    if (!current(task) || !['taking','cancelled'].includes(task.handoff)) return;
+                    task.bgiClosed = true;
+                    if (task.handoff === 'taking') task.handoff = 'holding';
                     persist();
                     remote(task,'handoff',{state:'closed'});
                     render();
