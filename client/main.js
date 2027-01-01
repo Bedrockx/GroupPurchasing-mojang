@@ -317,6 +317,10 @@ function isDefaultGroup(folder, bgi) {
   return validPath(folder) && validPath(bgi) && key(folder) === key(path.join(bgi, 'User', 'JsScript', 'ArtifactsGroupPurchasing'));
 }
 
+function isDefaultJar(folder, bgi) {
+  return validPath(folder) && validPath(bgi) && key(folder) === key(path.join(bgi, 'User', 'JsScript', 'ArtifactsJarRaiding'));
+}
+
 function isScriptCommand(file, bgi) {
   return validPath(bgi) && ['AutoMojang', 'AAA-Artifacts-Bulk-Supply', 'ArtifactsGroupPurchasing']
     .some(script => key(file) === key(path.join(bgi, 'User', 'JsScript', script, 'command.json')));
@@ -331,7 +335,7 @@ function validateDesktopConfig(config) {
       const jar = schedule.trigger.config?.roomType === 'jar';
       if ((jar && isDefaultGroup(folder, bgi)) ||
           (!jar && jarDirectories(config).some(dir => key(dir) === key(folder)))) throw new Error('团购和盗罐目录不能混用');
-      if (jar && validPath(bgi) && key(folder) === key(path.join(bgi, 'User', 'JsScript', 'ArtifactsJarRaiding'))) continue;
+      if (jar && isDefaultJar(folder, bgi)) continue;
     }
     if (validPath(folder) && !selectedFolders.has(key(folder)) && !isDefaultGroup(folder, bgi)) throw new Error('未选择联机脚本目录');
     for (const file of [schedule.trigger?.config?.filePath, schedule.action?.config?.filePath]) {
@@ -629,7 +633,8 @@ ipcMain.handle('write-file', (_event, { filePath, content }) => {
     // 当前会话也要记住已验证的预设路径。切换主目录后，原调度仍指向填充时的目录。
     for (const schedule of next.schedules || []) {
       const folder = schedule.action?.config?.jsFolder;
-      if (isDefaultGroup(folder, next.bgiFolder)) selectedFolders.add(key(folder));
+      if (isDefaultGroup(folder, next.bgiFolder) || (schedule.trigger?.type === 'trigger-ride' &&
+          schedule.trigger.config?.roomType === 'jar' && isDefaultJar(folder, next.bgiFolder))) selectedFolders.add(key(folder));
       for (const file of [schedule.trigger?.config?.filePath, schedule.action?.config?.filePath]) {
         if (validPath(file) && isScriptCommand(file, next.bgiFolder)) selectedFiles.add(key(file));
       }

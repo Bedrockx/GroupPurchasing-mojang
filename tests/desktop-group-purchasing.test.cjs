@@ -801,7 +801,6 @@ test('一键预设使用弹窗目录和通用模板，主进程拒绝未选路�
                     param2:'100000002',param3:'罐子房',roomType:'盗罐',hostOnly:false,waitDragon:'联机等待'});
             }
             assert.equal(fromGroup('额外狗粮')[0].jsScriptSettingsObject.runExtraSnezhnaya,false);
-            continue;
         }
         if (!failure) {
             const next = 'D:\\另一个已选择的目录';
