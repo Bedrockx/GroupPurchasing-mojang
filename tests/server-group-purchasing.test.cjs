@@ -2671,3 +2671,203 @@ for (const mode of ['写入恢复','持续失败','重试前下线','重试前�
     for (const account of ['A','B','D']) assert.equal(app.get('userAccounts')[account].points,20);
   });
 }
+
+// 使用真实的消息处理、四个桌面连接和隔离账本，时钟由测试推进。
+async function jarApp(t, { shared = false, hostOnly = true, preview = false, now } = {}) {
+  const dir = temporaryData(t);
+  let app = await boot(dir, { now });
+  const ids = ['A','B','C','D'];
+  const uids = ids.map((_, i) => '10000000' + i);
+  const keys = ids.map(() => require('node:crypto').randomUUID());
+  let rideId;
+  const owner = i => shared && i === 2 ? 'B' : ids[i];
+  const room = { name: '盗罐测试', type: 'jar', count: 4, mode: 'random' };
+  function configure() {
+    const get = app.get;
+    get('process').env = { MOJANG_JAR_SCORING: preview ? '' : '1' };
+    get('userConnections').clear();
+    ids.forEach((id, i) => {
+      const account = owner(i);
+      const users = get('userConnections');
+      if (!users.has(account)) users.set(account, { userInfo: { username: account }, connections: [] });
+      users.get(account).connections.push({ socketId: id, jarProtocol: true, supportsRidePrecheck: true });
+      const accounts = get('userAccounts');
+      if (!accounts[account]?.rooms.includes(room.name)) accounts[account] = { points: 0, rooms: [room.name] };
+    });
+    get('rooms').push(room);
+  }
+  configure();
+  async function send(i, action, fields = {}) {
+    await app.send(ids[i], { type: 'jar', uid: uids[i], key: keys[i], rideId, action, ...fields });
+    const response = app.messages.at(-1).data;
+    assert.equal(response.type, 'jar-result');
+    return response;
+  }
+  const active = { source: 'bulk', route: 'winter-1', success: true, start: app.clock.now - 1000, end: app.clock.now };
+  assert.equal((await send(0, 'activate', active)).host, true);
+  const users = ids.map((id,i) => ({ username: id, accountId: owner(i), socketId: id, uid: uids[i],
+    roomType: 'jar', hostOnly: !i && hostOnly }));
+  app.get('roomUsers').set(room.name, { ...room, users });
+  await app.get('checkAndHandleRideInternal')(room.name);
+  const ride = [...app.get('RideManager').activeRides.values()][0];
+  assert.ok(ride);
+  rideId = ride.record.rideId;
+  for (const [i, uid] of uids.entries()) await app.send(ids[i], { type: 'ride-ready', uid, rideId, ready: true,
+    placeholderKey: keys[i], supportsLaunchAck: true, supportsCancelCleanup: true, imageMeta: { hasImage: false } });
+  for (const [i, uid] of uids.entries()) await app.send(ids[i], { type: 'ride-started', uid, rideId, success: true });
+  assert.equal(ride.record.jar?.phase, 'entering');
+  const record = () => app.get('rideRecords').find(r => r.rideId === rideId);
+  const balance = () => ids.map((_,i) => app.get('userAccounts')[owner(i)].points);
+  assert.deepEqual(balance(), [0,0,0,0]);
+  return { send, uids, record, balance, active, get app() { return app; },
+    tick(ms) { app.clock.now += ms; app.get('Jar').tick(); },
+    async restart() { app = await boot(dir, { now: app.clock.now }); configure(); },
+    async enter() {
+      await send(0, 'host');
+      for (let i=1; i<=3; i++) await send(i, 'entered', { player:i+1 });
+      assert.equal(record().jar.phase, 'running');
+    },
+    decide() { app.get('processCrashReports')(rideId); }
+  };
+}
+
+const jarProof = { stage: 1, source: 'obtained', item: '游医的药壶', route: 'winter-1' };
+
+test('盗罐全席实际入场后才接管，同账号多个零分 UID 不预留，四 UID 和余额重启去重', async t => {
+  const a = await jarApp(t, { shared: true });
+  assert.equal((await a.send(0,'handoff',{ state:'registered' })).canClose, false);
+  await a.enter();
+  assert.equal((await a.send(0,'handoff',{ state:'registered' })).canClose, true);
+  assert.equal((await a.send(1,'proof',jarProof)).ok, false);
+  for (let i=1;i<=3;i++) await a.send(i,'ready',{stage:1});
+  assert.equal((await a.send(0,'proof',jarProof)).ok, false);
+  assert.equal((await a.send(1,'proof',{...jarProof, source:'interact'})).ok, false);
+  assert.equal((await a.send(1,'proof',{...jarProof, item:'冒险家的经验'})).ok, false);
+  assert.equal((await a.send(1,'proof',{...jarProof, key:'x'})).ok, false);
+  assert.equal((await a.send(1,'proof',jarProof)).count,1);
+  assert.deepEqual(a.balance(),[3,-2,-2,-1]);
+  assert.equal((await a.send(0,'query')).used,true);
+  assert.equal((await a.send(1,'query')).member,false);
+  await a.restart();
+  await a.send(2,'proof',jarProof);
+  assert.deepEqual(a.balance(),[3,-2,-2,-1]);
+  assert.equal(a.record().pointEntries.length,4);
+  for (let i=0;i<=3;i++) assert.equal((await a.send(i,'query')).count,1);
+  assert.equal(a.app.get('Jar').occupied(a.uids[0],'other'), true);
+});
+
+for (const [name, result] of [['地主复核缺席',[2,2,2,-6]],['两人报告',[-6,2,2,-6]],['第三人在场',[2,-6,-6,2]],['三人报告',[-6,2,2,2]],['无人报告',[0,0,0,0]]]) {
+  test('盗罐入场炸车不退款、不消耗地主资格，'+name, async t => {
+    const a = await jarApp(t);
+    if (name === '地主复核缺席') {
+      await a.send(1,'entered',{player:2});
+      await a.send(2,'entered',{player:3});
+      await a.send(0,'host',{present:a.uids.slice(1,3),confirmed:true});
+    } else if (name !== '无人报告') {
+      for (const i of [1,1,2]) await a.send(i,'failed');
+      if (name === '第三人在场') await a.send(3,'entered',{player:3});
+      if (name === '三人报告') await a.send(3,'failed');
+    }
+    a.tick(600000);
+    assert.equal(a.record().jar.phase,'cancelled');
+    assert.equal((await a.send(1,'proof',jarProof)).ok,false);
+    await a.restart();
+    a.tick(120001);
+    a.decide();
+    a.decide();
+    assert.deepEqual(a.balance(),result);
+    assert.equal(a.record().status,'crashed');
+    assert.equal((await a.send(0,'query')).used,false);
+    assert.equal((await a.send(1,'query')).count,0);
+  });
+}
+
+test('盗罐逐段放行，未到者可追上，提前完成的地主等待离场，空车逾期不追扣', async t => {
+  const a = await jarApp(t, {hostOnly:false});
+  await a.enter();
+  await a.send(1,'ready',{stage:1});
+  a.tick(59999);
+  assert.equal(a.record().jar.stages.length,1);
+  a.tick(1);
+  assert.equal(a.record().jar.stages.length,2);
+  await a.send(3,'ready',{stage:1});
+  assert.deepEqual([...a.record().jar.stages[0].release],[a.uids[1]]);
+  for (let stage=2; stage<=7; stage++) {
+    await a.send(1,'done',{stage:stage-1});
+    for (const i of [0,3,2,1]) {
+      if (i !== 1 && stage > 2) await a.send(i,'done',{stage:stage-1});
+      await a.send(i,'ready',{stage});
+    }
+    assert.equal(a.record().jar.stages[stage-1].release.length,4);
+  }
+  await a.send(0,'finish');
+  assert.equal(a.record().jar.phase,'running');
+  for (let i=1;i<=3;i++) await a.send(i,'finish');
+  assert.equal(a.record().jar.phase,'leaving');
+  for (let i=1;i<=3;i++) await a.send(i,'left',{player:0});
+  assert.equal(a.record().jar.phase,'reporting');
+  a.tick(120000);
+  await a.send(1,'proof',jarProof);
+  assert.equal(a.record().jar.settlement,'empty');
+  assert.ok(a.record().jar.lateProof);
+  assert.equal((await a.send(0,'activate',a.active)).host,false);
+  assert.deepEqual(a.balance(),[0,0,0,0]);
+});
+
+test('盗罐跨四点沿发车日结算，离场后120秒内可补证', async t => {
+  const a = await jarApp(t, {now:Date.parse('2024-03-01T03:59:59+08:00')});
+  a.tick(2000);
+  await a.enter();
+  for (let i=1;i<=3;i++) await a.send(i,'ready',{stage:1});
+  for (let i=1;i<=3;i++) await a.send(i,'left',{player:0});
+  a.tick(119999);
+  assert.equal((await a.send(1,'proof',jarProof)).count,0);
+  assert.equal(a.record().jar.day,'2024-02-29');
+  assert.deepEqual(a.balance(),[3,-1,-1,-1]);
+});
+
+test('盗罐试运行留证不改账',async t => {
+  const a = await jarApp(t,{preview:true});
+  await a.enter();
+  for (let i=1;i<=3;i++) await a.send(i,'ready',{stage:1});
+  await a.send(1,'proof',jarProof);
+  assert.equal(a.record().jar.settlement,'preview');
+  assert.deepEqual(a.balance(),[0,0,0,0]);
+});
+
+test('盗罐只当地主第六车、零分无预留，等待补写的日账重启后仍只提交一次', async t => {
+  const a = await jarApp(t);
+  const jar = a.app.get('Jar');
+  for (let i = 0; i < 5; i++) jar.index({ ...a.record(), rideId: 'prior-' + i,
+    jar: { day: a.record().jar.day, phase: 'ended', settlement: 'paid' } });
+  await a.enter();
+  for (let i=1;i<=3;i++) await a.send(i,'ready',{stage:1});
+  const rename = a.app.disk.renameSync;
+  a.app.disk.renameSync = (file, to) => {
+    if (to.includes('rideRecords')) throw new Error('模拟日文件暂不可写');
+    return rename(file,to);
+  };
+  const response = await a.send(1,'proof',jarProof);
+  assert.equal(response.count,6);
+  assert.match(response.reason,/满六次/);
+  assert.equal(response.host,false);
+  assert.equal(response.member,false);
+  assert.ok(a.app.get('userAccounts').A.pendingRideWrites);
+  await a.restart();
+  await a.send(2,'proof',jarProof);
+  assert.deepEqual(a.balance(),[3,-1,-1,-1]);
+  assert.deepEqual([...a.record().jar.counts],[6,6,6,6]);
+});
+
+test('盗罐优先让只能当地主的候选提供世界，跨玩法与缺少跟跑声明拒绝',async t=>{
+  const a = await jarApp(t);
+  const jar = a.app.get('Jar');
+  const config = { name:'盗罐测试',type:'jar',count:4,mode:'random' };
+  const users = a.uids.map((uid,i)=>({uid,accountId:'ABCD'[i],socketId:'ABCD'[i],roomType:'jar',hostOnly:i===1}));
+  await a.send(1,'activate',a.active);
+  const result = jar.select(config, users, (host,seats)=>seats.filter(r=>r!==host));
+  assert.equal(result.host,users[1]);
+  assert.equal(result.teamMembers.length,3);
+  assert.ok(jar.validate(users[0],{mode:'random'}));
+  assert.ok(jar.validate({...users[1],hostOnly:undefined},config));
+});
