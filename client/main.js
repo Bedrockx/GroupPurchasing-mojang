@@ -230,10 +230,13 @@ function createWindow() {
 
 app.on('ready', createWindow);
 
-// 渲染进程按用户配置请求最小化窗口。
-ipcMain.on('minimize-window', () => {
-  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isMinimized()) {
-    mainWindow.minimize();
+// 首次显示前最小化可能导致 ready-to-show 不触发。更新启动时先等窗口确认完成。
+ipcMain.on('minimize-window', async event => {
+  const win = mainWindow;
+  if (!win || win.isDestroyed() || event.sender !== win.webContents) return;
+  if (updateSession && (await clientStartup) === false) return;
+  if (win === mainWindow && !win.isDestroyed() && !win.isMinimized()) {
+    win.minimize();
   }
 });
 
