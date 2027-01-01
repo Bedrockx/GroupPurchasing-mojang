@@ -1459,6 +1459,8 @@
         #version-management-panel .button + .button { margin-left: 0.5rem; }
         #version-management-panel .form-group { margin-bottom: 0.625rem; }
         #version-management-panel input[type="file"] { max-width: 100%; }
+        #version-management-panel .version-note { font-size: 0.9em; color: #245b87; line-height: 1.5; margin: 0.375rem 0; }
+        #version-management-panel .version-note:empty { margin: 0; }
         #ride-records-panel .ride-date, #ride-records-panel .ride-filters { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 0.625rem; flex-wrap: wrap; }
         #ride-records-panel .ride-filters > div { min-width: 8.5rem !important; }
         #ride-records-panel .ride-filters > div:nth-child(3) { min-width: 14.6875rem !important; }
@@ -2497,17 +2499,20 @@ DQAAAA==") format("woff2");
                 </div>
                 <div style="flex: 1; min-width: 18.75rem;">
                     <h3>上传安装包</h3>
+                    <p class="version-note">选包后自动填入版本号。上传成功后，请点击“保存版本号”。</p>
                     <div class="form-group">
                         <label for="client-package-file">用户端安装包 (mojang.zip)：</label>
-                        <input type="file" id="client-package-file" accept=".zip" style="width: 100%;">
+                        <input type="file" id="client-package-file" aria-describedby="client-package-version" accept=".zip" style="width: 100%;">
+                        <p id="client-package-version" class="version-note" role="status"></p>
                     </div>
-                    <button class="button" onclick="uploadClientPackage()">上传用户端</button>
+                    <button class="button" onclick="uploadPackage('client')">上传用户端</button>
                     <br><br>
                     <div class="form-group">
                         <label for="group-package-file">团购安装包 (ArtifactsGroupPurchasing.zip)：</label>
-                        <input type="file" id="group-package-file" accept=".zip" style="width: 100%;">
+                        <input type="file" id="group-package-file" aria-describedby="group-package-version" accept=".zip" style="width: 100%;">
+                        <p id="group-package-version" class="version-note" role="status"></p>
                     </div>
-                    <button class="button" onclick="uploadGroupPackage()">上传团购</button>
+                    <button class="button" onclick="uploadPackage('group')">上传团购</button>
                     <div id="upload-progress" style="margin-top: 0.9375rem; display: none;">
                         <progress id="upload-progress-bar" value="0" max="100" style="width: 100%;"></progress>
                         <p id="upload-progress-text" style="margin: 0.3125rem 0; font-size: 0.9em;">上传中... 0%</p>
@@ -2820,6 +2825,7 @@ DQAAAA==") format("woff2");
             const connection = socket;
             socket = null;
             currentAccount = null;
+            resetVersionForm();
             suspendAdminOperations(message);
             if (connection) connection.disconnect();
         }
@@ -3989,66 +3995,194 @@ DQAAAA==") format("woff2");
             sendAdminMessage({ type: 'get-versions' });
         }
 
-        // 更新版本信息
-        function updateVersions() {
-            const clientVersion = document.getElementById('new-client-version').value.trim();
-            const groupVersion = document.getElementById('new-group-version').value.trim();
+        // 按 ZIP 目录读取一个文件，可存放原文或使用 Deflate。
+        async function readVersionEntry(file, path, limit) {
+            const read = async (offset, size) => new DataView(await file.slice(offset, offset + size).arrayBuffer());
+            const decoder = new TextDecoder();
+            const hasName = (view, offset, size) => size === path.length &&
+                decoder.decode(new Uint8Array(view.buffer, offset, size)) === path;
 
-            if (!clientVersion && !groupVersion) {
+            // 从后向前查找 22 字节的 ZIP 目录记录，后面可有最多 65535 字节的内容。
+            const tail = await read(Math.max(0, file.size - 65557), 65557);
+            let end = tail.byteLength - 22;
+            while (end >= 0 && (tail.getUint32(end, true) !== 0x06054b50 ||
+                end + 22 + tail.getUint16(end + 20, true) !== tail.byteLength)) end--;
+            if (end < 0) throw Error('ZIP 目录无效');
+            const count = tail.getUint16(end + 10, true);
+            const size = tail.getUint32(end + 12, true);
+            const offset = tail.getUint32(end + 16, true);
+            if (size > 4 * 1024 * 1024 || offset + size > file.size - tail.byteLength + end) throw Error('ZIP 目录无效');
+            const dir = await read(offset, size);
+            let entry = null, pos = 0;
+            for (let i = 0; i < count; i++) {
+                if (dir.getUint32(pos, true) !== 0x02014b50) throw Error('ZIP 目录无效');
+                const nameLength = dir.getUint16(pos + 28, true);
+                if (hasName(dir, pos + 46, nameLength)) {
+                    if (entry !== null) throw Error('包内文件重复');
+                    entry = pos;
+                }
+                pos += 46 + nameLength + dir.getUint16(pos + 30, true) + dir.getUint16(pos + 32, true);
+            }
+            if (pos !== size || entry === null) throw Error('包内文件不符');
+
+            const method = dir.getUint16(entry + 10, true);
+            const packed = dir.getUint32(entry + 20, true);
+            const length = dir.getUint32(entry + 24, true);
+            const local = dir.getUint32(entry + 42, true);
+            if (packed > limit || length > limit || (dir.getUint16(entry + 8, true) & 1)) throw Error('无法读取包内文件');
+            const header = await read(local, 30 + path.length);
+            const start = local + 30 + path.length + header.getUint16(28, true);
+            if (header.getUint32(0, true) !== 0x04034b50 || header.getUint16(8, true) !== method ||
+                !hasName(header, 30, header.getUint16(26, true)) || start + packed > offset) throw Error('ZIP 数据无效');
+            let stream = file.slice(start, start + packed).stream();
+            if (method === 8) stream = stream.pipeThrough(new DecompressionStream('deflate-raw'));
+            else if (method !== 0) throw Error('无法解压');
+
+            const bytes = new Uint8Array(length);
+            const reader = stream.getReader();
+            let used = 0;
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (used + value.length > length) {
+                    await reader.cancel();
+                    throw Error('文件大小不符');
+                }
+                bytes.set(value, used);
+                used += value.length;
+            }
+            if (used !== length) throw Error('文件大小不符');
+            return bytes;
+        }
+
+        async function readPackageVersion(file, kind) {
+            const json = bytes => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+            let manifest;
+            if (kind === 'client') {
+                const bytes = await readVersionEntry(file, 'resources/app.asar', 16 * 1024 * 1024);
+                // ASAR 前两个 Pickle 存放目录大小和目录 JSON，文件位置从目录结束处开始计算。
+                const header = new DataView(bytes.buffer);
+                const base = 8 + header.getUint32(4, true);
+                const end = 16 + header.getUint32(12, true);
+                if (header.getUint32(0, true) !== 4 || end > base || base > bytes.length) throw Error('ASAR 目录无效');
+                const item = json(bytes.subarray(16, end)).files['package.json'];
+                if (item.unpacked || typeof item.offset !== 'string' || !/^\d+$/.test(item.offset) ||
+                    !Number.isInteger(item.size) || item.size <= 0) throw Error('package.json 无效');
+                const start = base + Number(item.offset);
+                if (start + item.size > bytes.length) throw Error('package.json 无效');
+                manifest = json(bytes.subarray(start, start + item.size));
+            } else {
+                manifest = json(await readVersionEntry(file, 'manifest.json', 256 * 1024));
+            }
+            const version = manifest.version;
+            if (typeof version !== 'string' || version.length > 32 || !/^\d+(?:\.\d+){1,3}$/.test(version)) {
+                throw Error('版本号格式无效');
+            }
+            return version;
+        }
+
+        const versionPackages = {
+            client: { fileName: 'mojang.zip', field: 'clientVersion', label: '用户端', upload: 'upload-client-package' },
+            group: { fileName: 'ArtifactsGroupPurchasing.zip', field: 'groupPurchasingVersion', label: '团购', upload: 'upload-group-purchasing-package' }
+        };
+        for (const [kind, pkg] of Object.entries(versionPackages)) {
+            pkg.input = document.getElementById('new-' + kind + '-version');
+            pkg.file = document.getElementById(kind + '-package-file');
+            pkg.notice = document.getElementById(kind + '-package-version');
+            pkg.current = '';
+            pkg.file.addEventListener('change', () => previewPackageVersion(kind));
+            pkg.input.addEventListener('input', () => {
+                pkg.autoFilled = false;
+                if (pkg.reading) pkg.reading.edited = true;
+            });
+        }
+
+        function resetVersionForm() {
+            for (const [kind, pkg] of Object.entries(versionPackages)) {
+                pkg.reading = null;
+                pkg.autoFilled = false;
+                pkg.current = '';
+                pkg.input.value = '';
+                pkg.file.value = '';
+                pkg.notice.textContent = '';
+                document.getElementById('current-' + kind + '-version').textContent = '加载中...';
+            }
+        }
+
+        async function previewPackageVersion(kind) {
+            const pkg = versionPackages[kind];
+            const file = pkg.file.files[0];
+            pkg.reading = null;
+            if (pkg.autoFilled) pkg.input.value = pkg.current;
+            pkg.autoFilled = false;
+            pkg.notice.textContent = '';
+            if (!file) return;
+            if (file.name !== pkg.fileName) {
+                pkg.notice.textContent = '请选择 ' + pkg.fileName;
+                return;
+            }
+
+            const read = { edited: false };
+            pkg.reading = read;
+            pkg.notice.textContent = '正在读取包内版本…';
+            try {
+                const version = await readPackageVersion(file, kind);
+                // 换包、退出登录或手动编辑后，不用旧的读取结果更新输入框。
+                if (pkg.reading !== read) return;
+                pkg.notice.textContent = '包内版本 ' + version;
+                if (!read.edited) {
+                    pkg.input.value = version;
+                    pkg.autoFilled = true;
+                }
+            } catch {
+                if (pkg.reading === read) pkg.notice.textContent = '无法读取包内版本，请手动输入版本号。';
+            } finally {
+                if (pkg.reading === read) pkg.reading = null;
+            }
+        }
+
+        // 选包和上传都不保存版本号，只提交管理员确认时有变化的项。
+        function updateVersions() {
+            if (activeUpload || Object.values(versionPackages).some(pkg => pkg.reading)) {
+                alert('请等待读取或上传完成');
+                return;
+            }
+            if (!Object.values(versionPackages).some(pkg => pkg.input.value.trim())) {
                 alert('请至少输入一个版本号');
                 return;
             }
-
-            sendAdminMessage({
-                type: 'update-versions',
-                clientVersion: clientVersion || undefined,
-                groupPurchasingVersion: groupVersion || undefined
-            });
+            const changes = {};
+            for (const pkg of Object.values(versionPackages)) {
+                const value = pkg.input.value.trim();
+                if (value && value !== pkg.current) changes[pkg.field] = value;
+            }
+            if (!Object.keys(changes).length) {
+                alert('没有需要保存的版本号');
+                return;
+            }
+            sendAdminMessage({ type: 'update-versions', ...changes });
         }
 
-        // 上传用户端安装包
-        function uploadClientPackage() {
-            const fileInput = document.getElementById('client-package-file');
-            const file = fileInput.files[0];
+        function uploadPackage(kind) {
+            const pkg = versionPackages[kind];
+            const file = pkg.file.files[0];
             if (!file) {
                 alert('请选择文件');
                 return;
             }
-
-            if (file.name !== 'mojang.zip') {
-                alert('文件名必须为 mojang.zip');
+            if (file.name !== pkg.fileName) {
+                alert('文件名必须为 ' + pkg.fileName);
                 return;
             }
-
-            if (!confirm(`确定要上传用户端安装包吗？\n文件名: ${file.name}\n大小: ${(file.size / 1024).toFixed(2)} KB`)) {
+            if (pkg.reading) {
+                alert('请等待读取完成');
                 return;
             }
-
-            uploadFile(file, 'upload-client-package', function() {
-                fileInput.value = '';
-            });
-        }
-
-        // 上传团购安装包
-        function uploadGroupPackage() {
-            const fileInput = document.getElementById('group-package-file');
-            const file = fileInput.files[0];
-            if (!file) {
-                alert('请选择文件');
+            if (!confirm(`确定要上传${pkg.label}安装包吗？\n文件名: ${file.name}\n大小: ${(file.size / 1024).toFixed(2)} KB`)) {
                 return;
             }
-
-            if (file.name !== 'ArtifactsGroupPurchasing.zip') {
-                alert('文件名必须为 ArtifactsGroupPurchasing.zip');
-                return;
-            }
-
-            if (!confirm(`确定要上传团购安装包吗？\n文件名: ${file.name}\n大小: ${(file.size / 1024).toFixed(2)} KB`)) {
-                return;
-            }
-
-            uploadFile(file, 'upload-group-purchasing-package', function() {
-                fileInput.value = '';
+            uploadFile(file, pkg.upload, function() {
+                if (pkg.file.files[0] === file) pkg.file.value = '';
             });
         }
 
@@ -4141,10 +4275,14 @@ DQAAAA==") format("woff2");
 
         // 处理版本信息响应
         function handleVersionsResult(data) {
-            document.getElementById('current-client-version').textContent = data.clientVersion;
-            document.getElementById('current-group-version').textContent = data.groupPurchasingVersion;
-            document.getElementById('new-client-version').value = data.clientVersion;
-            document.getElementById('new-group-version').value = data.groupPurchasingVersion;
+            for (const [kind, pkg] of Object.entries(versionPackages)) {
+                const version = data[pkg.field];
+                document.getElementById('current-' + kind + '-version').textContent = version;
+                // 刷新当前版本时保留尚未保存的手动输入和选包结果。
+                if (!pkg.autoFilled && pkg.input.value === pkg.current) pkg.input.value = version;
+                pkg.current = version;
+                if (pkg.input.value === version) pkg.autoFilled = false;
+            }
         }
 
         // 处理更新版本响应
