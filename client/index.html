@@ -2062,6 +2062,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
         let autoUpdateGroupCount = 0; // 记录自动更新团购的次数
         const MAX_AUTO_UPDATE_GROUP_COUNT = 5; // 最大自动更新团购次数
         const CLIENT_UPDATE_STATE_KEY = 'mojang-client-update-state';
+        const CLIENT_UPDATE_RETRY_MS = 5 * 60 * 1000;
         const BGI_FOLDER_PLACEHOLDER = '点击以选择bgi文件夹';
         const remoteChunkAcknowledgements = new Map();
         const screenshotRequests = new Map();
@@ -2126,24 +2127,19 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             }
         }
 
-        function shouldSkipFailedClientAutoUpdate(serverVersion) {
+        function clientUpdateRetrySeconds(serverVersion) {
             const state = readClientUpdateState();
-            if (!state) return false;
+            if (!state) return 0;
 
-            const targetComparison = compareVersions(state.targetVersion, serverVersion);
-            if (targetComparison !== 0) {
-                // 服务端目标版本发生变化，旧的失败记录不再适用。
+            // 沿用交给更新器时的时间，重复登录不延长冷却。
+            const elapsed = Date.now() - Date.parse(state.startedAt);
+            if (compareVersions(state.targetVersion, serverVersion) !== 0 ||
+                compareVersions(VERSION, serverVersion) >= 0 ||
+                !Number.isFinite(elapsed) || elapsed < 0 || elapsed >= CLIENT_UPDATE_RETRY_MS) {
                 clearClientUpdateState(state.targetVersion);
-                return false;
+                return 0;
             }
-
-            if (compareVersions(VERSION, serverVersion) >= 0) {
-                clearClientUpdateState(state.targetVersion);
-                return false;
-            }
-
-            addLog(`上次用户端更新到 v${serverVersion} 未完成，跳过本次自动重试`, 'warning');
-            return true;
+            return Math.ceil((CLIENT_UPDATE_RETRY_MS - elapsed) / 1000);
         }
         
         // 重试队列管理
@@ -2921,7 +2917,11 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             document.getElementById('login-account').addEventListener('change', saveConfig);
             document.getElementById('login-password').addEventListener('change', saveConfig);
             document.getElementById('close-genshin-checkbox').addEventListener('change', saveConfig);
-            document.getElementById('auto-update-client').addEventListener('change', saveConfig);
+            const autoUpdateClient = document.getElementById('auto-update-client');
+            autoUpdateClient.addEventListener('change', () => {
+                if (autoUpdateClient.checked) clearClientUpdateState();
+                return saveConfig();
+            });
             document.getElementById('auto-update-group').addEventListener('change', saveConfig);
             document.getElementById('minimize-on-start').addEventListener('change', saveConfig);
             document.getElementById('allow-remote-cmd').addEventListener('change', saveConfig);
@@ -7537,8 +7537,8 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 // 用户端启动更新优先于团购更新，避免旧版本继续执行后续初始化
                 const autoUpdateClientChecked = document.getElementById('auto-update-client')?.checked === true;
                 const clientComparison = compareVersions(VERSION, serverVersion);
-                const skipFailedClientAutoUpdate = autoUpdateClientChecked && shouldSkipFailedClientAutoUpdate(serverVersion);
-                if (autoUpdateClientChecked && clientComparison < 0 && !skipFailedClientAutoUpdate) {
+                const retrySeconds = autoUpdateClientChecked ? clientUpdateRetrySeconds(serverVersion) : 0;
+                if (autoUpdateClientChecked && clientComparison < 0 && !retrySeconds) {
                     addLog(`用户端版本 ${VERSION} 落后于服务器版本 ${serverVersion}，准备启动更新`, 'info');
                     updateUpdateStatus(`发现用户端新版本 v${serverVersion}，准备下载...`);
                     try {
@@ -7550,8 +7550,9 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                         addLog(`启动自动更新用户端失败: ${error.message}`, 'error');
                     }
                     if (!current() || startupClientUpdateTriggered) return;
-                } else if (skipFailedClientAutoUpdate) {
-                    updateUpdateStatus(`上次更新未完成，已跳过自动重试（当前 v${VERSION}）`);
+                } else if (retrySeconds) {
+                    addLog(`上次用户端更新到 v${serverVersion} 未完成，跳过本次自动重试，${retrySeconds} 秒后重新登录可重试`, 'warning');
+                    updateUpdateStatus(`上次更新未完成，${retrySeconds} 秒后重新登录可重试`);
                 }
 
                 // 获取本地团购版本

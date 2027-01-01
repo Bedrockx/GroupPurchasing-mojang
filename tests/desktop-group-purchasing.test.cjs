@@ -38,7 +38,7 @@ function desktop(storage = new Map(), owner = '甲') {
                 set innerHTML(value) { this.children.length = 0; this.html = value; }, get innerHTML() { return this.html; } });
             return elements.get(id);
         } },
-        localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
+        localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) },
         crypto: { randomUUID }, Date: class extends Date { static now() { return now; } },
         setTimeout: () => 1, clearTimeout() {}, sent, logs, owner
     });
@@ -3517,6 +3517,104 @@ test('第35分钟到位的队员与房主，重启后仍保留最后五分钟的
         if (!host) assert.equal(again.sent.at(-1).remainingMs,5*60000);
         assert.equal(again.run('placeholderBusy()'),true);
     }
+});
+
+// 每次启动使用新的页面和相同的开关设置，用共享存储模拟更新后重新启动。
+async function clientUpdateDesktop(storage = new Map()) {
+    const d = desktop(storage), installed = [];
+    let config = {autoUpdateClient:true};
+    d.api.getAppPath = () => '模拟目录';
+    d.api.readFile = (_file, done) => done(null, JSON.stringify(config));
+    d.api.writeFile = (_file, data, done) => { config = JSON.parse(data); done(null, true); };
+    d.api.installUpdate = async ({kind}) => installed.push(kind);
+    d.run(`
+        const lookup = document.getElementById;
+        document.getElementById = id => {
+            const node = lookup(id);
+            node.value ??= '';
+            node.addEventListener = (name, fn) => { node[name] = fn; };
+            return node;
+        };
+        document.querySelector = () => null;
+        window.close = () => {};
+        window.onload();
+        const option = lookup('auto-update-client');
+        const pending = (startedAt = new Date(Date.now()).toISOString()) => {
+            localStorage.setItem(CLIENT_UPDATE_STATE_KEY, JSON.stringify({targetVersion:'99.0.0', startedAt}));
+        };
+        isLoggedIn = socket.connected = true;
+        socket.on = socket.off = showMainApp = () => {};
+        const checkClient = async version => {
+            await enterMainApp();
+            if (startupUpdateCheck) {
+                await startupUpdateCheck.callback({type:'version-check-result', data:{version}});
+            }
+        };
+    `);
+    await d.run('window.mojangStartup');
+    return { ...d, installed, check: () => d.run("checkClient('99.0.0')") };
+}
+
+test('同版本回滚后 5 分钟内不重复安装，重新登录不延长冷却，到期可重试', async () => {
+    const storage = new Map(), first = await clientUpdateDesktop(storage);
+    await first.check();
+    assert.deepEqual(first.installed, ['main']);
+    const original = first.run('readClientUpdateState()');
+    assert.equal(original.targetVersion, '99.0.0');
+
+    const retry = await clientUpdateDesktop(storage);
+    retry.advance(Date.parse(original.startedAt) - retry.run('Date.now()') + 299999);
+    await retry.check();
+    assert.deepEqual(retry.installed, []);
+    assert.equal(retry.run('readClientUpdateState().startedAt'), original.startedAt);
+    assert.ok(retry.logs.some(item => item.msg.includes('1 秒后重新登录可重试')));
+    retry.advance(1);
+    await retry.check();
+    assert.deepEqual(retry.installed, ['main']);
+});
+
+test('取消勾选不清除记录，重新勾选保存配置并解除同版本冷却', async () => {
+    const d = await clientUpdateDesktop();
+    d.run('pending()');
+    await d.run('option.checked = false; option.change()');
+    await d.check();
+    assert.equal(d.run('option.checked'), false);
+    assert.equal(d.run('readClientUpdateState().targetVersion'), '99.0.0');
+    await d.run('option.checked = true; option.change()');
+    assert.equal(d.run('readClientUpdateState()'), null);
+    assert.deepEqual(d.installed, []);
+    await d.check();
+    assert.deepEqual(d.installed, ['main']);
+});
+
+test('更新目标更换、已安装成功或旧记录时间无效时不沿用冷却', async () => {
+    for (const setup of [
+        "markClientUpdatePending('98.0.0')", "pending(null)",
+        "pending('无效')", "pending(new Date(Date.now() + 60000).toISOString())"
+    ]) {
+        const d = await clientUpdateDesktop();
+        d.run(setup);
+        await d.check();
+        assert.deepEqual(d.installed, ['main'], setup);
+    }
+    const updated = await clientUpdateDesktop();
+    await updated.run('markClientUpdatePending(VERSION); checkClient(VERSION)');
+    assert.equal(updated.run('readClientUpdateState()'), null);
+    assert.deepEqual(updated.installed, []);
+});
+
+test('下载失败未交接给更新器时不进入冷却，冷却中仍可手动更新', async () => {
+    const d = await clientUpdateDesktop();
+    const install = d.api.installUpdate;
+    d.api.installUpdate = async () => { throw Error('模拟下载失败'); };
+    await d.check();
+    assert.equal(d.run('readClientUpdateState()'), null);
+    d.api.installUpdate = install;
+    d.run("pending(); lookup('version-check-modal').style.display = 'flex'");
+    await d.check();
+    assert.deepEqual(d.installed, []);
+    await d.run("lookup('update-button').onclick()");
+    assert.deepEqual(d.installed, ['main']);
 });
 
 function startupDesktop() {
