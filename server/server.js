@@ -690,7 +690,7 @@ const Jar = (() => {
         j.phase = 'cancelled';
         j.settlement = 'crashPending';
         const reports = j.reports.filter(r => r.crashType !== 'playerTimeoutEnterWorld' || !j.entered[r.uid]);
-        write(ride, j, { status: 'jar-cancelled', pendingCrashReports: reports, crashDeadline: now + 120000 });
+        write(ride, j, { status: 'jar-cancelled', pendingCrashReports: reports, crashDeadline: j.evidenceUntil || j.entryUntil + 120000 });
         restoreCrashWindow(ride, ++crashReportSequence);
         return;
       }
@@ -703,7 +703,13 @@ const Jar = (() => {
     if (j.phase === 'running') {
       const stage = j.stages.at(-1);
       const active = ids => ids.filter(uid => !j.finished.includes(uid));
-      if (!stage.release && (now >= (stage.until || stage.noProgressUntil) ||
+      // 下一段首人先到立即计集合时间，否则等上一段结束后才计无进展时间。
+      const prior = j.stages.at(-2);
+      if (prior && !stage.noProgressUntil && !stage.until &&
+          (now >= prior.finishUntil || active(prior.release).every(uid => prior.done.includes(uid)))) {
+        stage.noProgressUntil = now + 600000;
+      }
+      if (!stage.release && (now >= (stage.until || stage.noProgressUntil || Infinity) ||
           active(stage.expected).every(uid => stage.ready.includes(uid) || stage.skipped.includes(uid)))) {
         stage.release = active(stage.ready);
         stage.releasedAt = now;
@@ -720,6 +726,7 @@ const Jar = (() => {
           j.leaveUntil = now + 120000;
         } else if (j.stages.length < 7) {
           openStage(j, next.length ? next : active(stage.expected), now);
+          if (!done) delete j.stages.at(-1).noProgressUntil;
         }
       }
       if (j.phase === 'running' && now >= j.expires - 120000) {
@@ -801,25 +808,27 @@ const Jar = (() => {
       } else if (['entering', 'cancelled'].includes(j.phase) &&
           ['host', 'entered', 'failed'].includes(action) && (action === 'host') === host) {
         if (j.phase === 'cancelled' && (!ride.crashDeadline || now >= ride.crashDeadline)) return fail('收证已结束');
+        if (j.evidenceUntil && now >= j.evidenceUntil && action !== 'entered') return fail('收证已结束');
         if (host) {
           j.hostReady = true;
           if (Array.isArray(data.present)) {
             const ids = [...new Set(data.present.map(String))];
-            if (data.confirmed !== true || ids.length !== data.present.length ||
+            if (!ids.length || data.confirmed !== true || ids.length !== data.present.length ||
                 !ids.every(id => guests.includes(id))) return fail('地主复核名单与本车不符');
             j.missing = guests.filter(id => !ids.includes(id));
             j.verified = j.missing.length === 0;
             j.reports = j.reports.filter(r => r.uid !== uid);
-            if (j.missing.length) j.reports.push({ uid, accountId, reportedAt: now, crashType: 'waitForExpectedPlayers',
+            j.reports.push({ uid, accountId, reportedAt: now, crashType: 'waitForExpectedPlayers',
               enteredUids: ids, missingUids: j.missing });
           }
         } else if (action === 'entered') {
           if (![2, 3, 4].includes(data.player)) return fail('游戏位置无效');
           j.entered[uid] ??= { player: data.player, at: now };
           j.reports = j.reports.filter(r => r.uid !== uid);
-          if (j.missing?.includes(uid) && j.phase === 'entering') { j.missing = undefined; j.reports = j.reports.filter(r => r.uid !== ride.riders[0].uid); }
+          // 入场回执可能重复投递。较新的地主名单有冲突时，只接受地主再次完整复核。
         } else if (!j.entered[uid] && !j.reports.some(r => r.uid === uid))
           j.reports.push({ uid, accountId, reportedAt: now, crashType: 'playerTimeoutEnterWorld' });
+        if (j.reports.length) j.evidenceUntil ??= now + 120000;
         if (j.phase === 'cancelled') {
           write(ride, j, { pendingCrashReports: j.reports });
           pendingCrashRides.get(rideId).reports = j.reports;
@@ -982,7 +991,7 @@ const RideManager = {
       (!account.rooms || account.rooms.includes(item.originalRoom)) && rooms.some(room => room.name === item.originalRoom));
     const originalRooms = entries.map(item => item.originalRoom);
     if (entries.length) {
-      const recovery = { seat, account, record: { rideId, roomName: ride.roomName }, removedUsersCache: entries,
+      const recovery = { seat, account, record: { rideId, roomName: ride.roomName, rideInfo: ride.record.rideInfo }, removedUsersCache: entries,
         until: ride.protectedUntil, cleaned: false };
       this.launchRecoveries.set(uid, recovery);
       // 无回执时仅释放资格，不能假定已安全关闭。正常重排仍以本车原保护截止时刻为准。
@@ -4105,7 +4114,7 @@ function readRideDay(filePath) {
  * };
  * saveRideRecord(rideRecord);
  */
-function saveRideRecord(rideRecord, patch = null) {
+function saveRideRecord(rideRecord, patch = null, replay = false) {
   const filePath = path.join(rideRecordsDir, getRideDateString(rideRecord.createdAt) + '.json');
   const records = readRideDay(filePath);
   const index = records.findIndex(record => record.rideId === rideRecord.rideId);
@@ -4113,6 +4122,10 @@ function saveRideRecord(rideRecord, patch = null) {
   else {
     // 迟到的发车凭据不能覆盖已经判责的车次。
     if (patch?.status === 'completed' && records[index].status === 'crashed') return;
+    // 账户中保留的首证快照只补缺失的账，不能覆盖同车后来已保存的放行、接管和离场。
+    if (replay && patch?.jar?.settlement === 'paid' && records[index].jar?.settlement === 'paid') {
+      patch = { ...patch, jar: records[index].jar };
+    }
     records[index] = patch ? { ...records[index], ...patch } : rideRecord;
   }
   saveDataSync(filePath, records);
@@ -4122,7 +4135,7 @@ function saveRideRecord(rideRecord, patch = null) {
 // 账户和待写入的车次结果同一次原子替换。重启时只补写车次，绝不重放积分。
 function flushAccountRideWrites(account) {
   for (const [key, entry] of Object.entries(account.pendingRideWrites || {})) {
-    saveRideRecord(entry.ride, entry.patch);
+    saveRideRecord(entry.ride, entry.patch, true);
     // 车次已结算但占位表未能更新时，保留待补写项，重启后按原车与 UID 精确失效。
     if (entry.replacedSeats && supersedePlaceholderSeats(entry.replacedSeats) && !savePlaceholderRides()) {
       throw new Error('旧占位席位失效标记待补写');

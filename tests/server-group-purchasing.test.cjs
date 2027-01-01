@@ -2673,7 +2673,7 @@ for (const mode of ['写入恢复','持续失败','重试前下线','重试前�
 }
 
 // 使用真实的消息处理、四个桌面连接和隔离账本，时钟由测试推进。
-async function jarApp(t, { shared = false, hostOnly = true, preview = false, now } = {}) {
+async function jarApp(t, { cancel = false, shared = false, hostOnly = true, preview = false, now } = {}) {
   const dir = temporaryData(t);
   let app = await boot(dir, { now });
   const ids = ['A','B','C','D'];
@@ -2714,6 +2714,11 @@ async function jarApp(t, { shared = false, hostOnly = true, preview = false, now
   rideId = ride.record.rideId;
   for (const [i, uid] of uids.entries()) await app.send(ids[i], { type: 'ride-ready', uid, rideId, ready: true,
     placeholderKey: keys[i], supportsLaunchAck: true, supportsCancelCleanup: true, imageMeta: { hasImage: false } });
+  if (cancel) {
+    for (const [i, uid] of uids.entries()) await app.send(ids[i], { type: 'ride-started', uid, rideId, success: i !== 3 });
+    for (const [i, uid] of uids.entries()) await app.send(ids[i], {type:'ride-cleaned',rideId,uid,success:true});
+    return app;
+  }
   for (const [i, uid] of uids.entries()) await app.send(ids[i], { type: 'ride-started', uid, rideId, success: true });
   assert.equal(ride.record.jar?.phase, 'entering');
   const record = () => app.get('rideRecords').find(r => r.rideId === rideId);
@@ -2870,4 +2875,81 @@ test('盗罐优先让只能当地主的候选提供世界，跨玩法与缺少�
   assert.equal(result.teamMembers.length,3);
   assert.ok(jar.validate(users[0],{mode:'random'}));
   assert.ok(jar.validate({...users[1],hostOnly:undefined},config));
+});
+
+test('盗罐空名单不能取代三名队员的失败证据', async t => {
+  const a = await jarApp(t);
+  a.tick(570000);
+  for (const i of [1,2,3]) await a.send(i,'failed');
+  assert.equal((await a.send(0,'host',{present:[],confirmed:true})).ok,false);
+  a.tick(30000);
+  await a.restart();
+  a.tick(91000);
+  assert.equal((await a.send(0,'host',{present:a.uids.slice(1),confirmed:true})).ok,false);
+  a.decide();
+  assert.deepEqual(a.balance(),[-6,2,2,2]);
+});
+
+test('盗罐取消后在首报两分钟内复核全齐，不再开跑也不误扣', async t => {
+  const a = await jarApp(t);
+  a.tick(570000);
+  await a.send(1,'failed');
+  a.tick(30000);
+  await a.restart();
+  await a.send(0,'host',{present:a.uids.slice(1),confirmed:true});
+  a.tick(90000);
+  a.decide();
+  assert.equal(a.record().jar.phase,'cancelled');
+  assert.deepEqual(a.balance(),[0,0,0,0]);
+});
+
+test('盗罐首证后继续放行，接管和散队不被账户内的旧补写记录回滚',async t=>{
+  const a = await jarApp(t);
+  await a.enter();
+  for (let i=1;i<=3;i++) await a.send(i,'ready',{stage:1});
+  await a.send(1,'proof',jarProof);
+  await a.send(0,'handoff',{state:'closed'});
+  for (let i=1;i<=3;i++) {
+    await a.send(i,'done',{stage:1});
+    await a.send(i,'ready',{stage:2});
+  }
+  for (let i=1;i<=3;i++) await a.send(i,'left',{player:0});
+  await a.restart();
+  const {jar} = a.record();
+  assert.equal(jar.phase,'ended');
+  assert.equal(jar.handoff,'closed');
+  assert.equal(jar.left.length,3);
+  assert.equal(jar.stages.length,3);
+  assert.equal(a.app.get('Jar').occupied(a.uids[1],'B'),false);
+});
+
+test('盗罐取消启动仅当日恢复原身份，跨日不重排',async t=>{
+  for (const cross of [false,true]) {
+    const app = await jarApp(t, {cancel:true});
+    const manager = app.get('RideManager');
+    assert.equal(manager.launchRecoveries.size,4);
+    app.clock.now += cross ? 86400000 : 120001;
+    for (const item of [...manager.launchRecoveries.values()]) manager.finishLaunchRecovery(item);
+    const seats = app.get('roomUsers').get('盗罐测试').users;
+    assert.equal(seats.length,cross?0:4);
+    if (!cross) assert.equal(seats.find(s=>s.accountId==='A').hostOnly,true);
+    assert.equal(app.messages.filter(m=>m.data.type==='ride-requeue').length,4);
+  }
+});
+
+test('盗罐重复入场不覆盖地主复核，上一段结束后再启动无人到达计时',async t=>{
+  const a=await jarApp(t);
+  for(let i=1;i<=3;i++) await a.send(i,'entered',{player:i+1});
+  a.tick(3000);
+  await a.send(0,'host',{present:a.uids.slice(1,3),confirmed:true});
+  await a.send(3,'entered',{player:4});
+  assert.equal(a.record().jar.phase,'entering');
+  await a.send(0,'host',{present:a.uids.slice(1),confirmed:true});
+  for(let i=1;i<=3;i++) await a.send(i,'ready',{stage:1});
+  a.tick(590000);
+  for(let i=1;i<=3;i++) await a.send(i,'done',{stage:1});
+  a.tick(10001);
+  assert.equal(a.record().jar.phase,'running');
+  a.tick(590000);
+  assert.equal(a.record().jar.phase,'leaving');
 });
