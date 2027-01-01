@@ -4250,3 +4250,43 @@ test('盗罐独立新日常不借旧车重排，合法短车重试同时核对�
         assert.equal(d.run('pendingFileControls.size'),0);
     }
 });
+
+test('盗罐第六次后联机等待临时拒绝仅补试一次，回执不明、换车与主动撤销不补开',async()=>{
+    for(const mode of ['临时拒绝','持续拒绝','无回执','切号','换车','撤销','删除','替代任务','手工关闭']) {
+        const d=await jarDesktop();
+        await d.cmd('returned');
+        await d.poll('ended');
+        await d.batch();
+        let attempts=0,started=0;
+        d.api.startProcess=async(_exe,args)=>{
+            if(args[1]!=='联机等待') return 6789;
+            attempts++;
+            if(mode==='无回执') return undefined;
+            if(attempts===1||mode==='持续拒绝') return {reasonCode:'CLOSE_PENDING'};
+            started++;
+            return 3456;
+        };
+        d.release();
+        await d.cycle();
+        await d.reply(d.sent.find(m=>m.action==='query'),{count:6,member:false,host:false});
+        assert.equal(attempts,1);
+        if(mode==='切号') d.run("bindCommandAccount('乙')");
+        if(mode==='换车') d.run("currentRideIdentifier='下一车'");
+        if(mode==='撤销') d.run("jarClient.cancel('本车')");
+        if(mode==='删除') d.run("schedules=schedules.filter(s=>s.id!=='jar')");
+        if(mode==='手工关闭') await d.run('closeBGI()');
+        if(mode==='替代任务') {
+            d.run("addDragonTask('新日常')");
+            await d.run('activeDragonLaunch');
+            await new Promise(setImmediate);
+            d.run('endProtection()');
+        }
+        d.advance(29999);
+        await d.cycle();
+        assert.equal(attempts,1);
+        for(let i=0;i<4;i++){d.advance(30000);await d.cycle();}
+        assert.equal(attempts,['临时拒绝','持续拒绝'].includes(mode)?2:1,mode);
+        assert.equal(started,Number(mode==='临时拒绝'));
+        assert.equal(d.sent.some(m=>m.type==='user-online'),false);
+    }
+});

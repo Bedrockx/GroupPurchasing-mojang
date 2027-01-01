@@ -3477,6 +3477,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             function groupStarted(rideId) {
                 if (!saved.owner) return;
                 saved.batchAfter = Date.now();
+                if (saved.plan?.retryAt) saved.plan.dragonName = '';
                 if (rideId && saved.group?.rideId === rideId && currentRideIdentifier === rideId) {
                     saved.group.after = saved.batchAfter;
                 } else {
@@ -3535,6 +3536,14 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
 
             async function launch(plan, name, task) {
                 if (Date.now() < (task || plan).protectedUntil || dragonTimer || activeDragonLaunch || pendingDragonTask || launchRecovery || preparedRide || placeholderBusyGroup()) return;
+                if (plan?.retryAt) {
+                    if (plan.retryEpoch !== dragonRetryEpoch) {
+                        plan.dragonName = '';
+                        persist();
+                        return;
+                    }
+                    if (Date.now() < plan.retryAt || pendingProgramCloses.size) return;
+                }
                 if (task) {
                     if (!current(task) || task.handoff !== 'holding') return;
                     try {
@@ -3553,6 +3562,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 } else if (!validPlan(plan) || plan.starting || busy() || (plan.fromJar && !saved.task.returned)) return;
                 else plan.starting = true;
                 persist();
+                const epoch = dragonRetryEpoch;
                 try {
                     await executeDragonWithTimer({configName:name,closeGame:Boolean(document.getElementById('close-genshin-checkbox')?.checked),
                         schedule:task?.schedule || plan.schedule,jarPlan:plan,jarTask:task});
@@ -3562,8 +3572,16 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 } catch (error) {
                     if (task ? !current(task) : !validPlan(plan)) return;
                     if (task && task.handoff === 'starting') task.handoff = 'failed';
-                    if (plan) { plan.starting = false; plan.dragonName = ''; }
-                    addLog('盗罐后续启动失败，请检查设置 ' + error.message,'error');
+                    if (plan) plan.starting = false;
+                    if (plan && error.reasonCode === 'CLOSE_PENDING' && !plan.retryAt && epoch === dragonRetryEpoch) {
+                        // 只有明确未创建进程的临时占用才可补一次。回执不明时不重开。
+                        plan.retryAt = Date.now() + NORMAL_COOLDOWN_MS;
+                        plan.retryEpoch = epoch;
+                        addLog('关闭操作尚未完成，30 秒后再尝试启动一次 ' + name,'warning');
+                    } else {
+                        if (plan) plan.dragonName = '';
+                        addLog('盗罐后续启动失败，请检查设置 ' + error.message,'error');
+                    }
                 }
                 persist();
                 render();
