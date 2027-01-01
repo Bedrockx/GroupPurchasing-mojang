@@ -1,0 +1,47 @@
+[
+  {
+    "name": "mode",
+    "type": "select",
+    "label": "运行模式",
+    "options": [
+      "联机盗罐",
+      "仅激活"
+    ],
+    "default": "联机盗罐"
+  },
+  {
+    "name": "partyName",
+    "type": "input-text",
+    "label": "联机前切换队伍，空白时保留原队伍",
+    "default": ""
+  },
+  {
+    "name": "hours",
+    "type": "input-text",
+    "label": "仅激活允许时段（北京时间）\n留空全天。逗号分隔，8-11 到 12 点，08:00-11:00 到 11 点。",
+    "default": ""
+  },
+  {
+    "name": "interval",
+    "type": "input-text",
+    "label": "仅激活最少间隔（24 小时再加以下分钟数）",
+    "default": "1"
+  },
+  {
+    "name": "energySavingKey",
+    "type": "select",
+    "label": "不当队员时的节能界面",
+    "options": [
+      "不开启",
+      "F1",
+      "F2"
+    ],
+    "default": "不开启"
+  },
+  {
+    "name": "finishDragon",
+    "type": "input-text",
+    "label": "地主结束时启动的一条龙名称\n仅不当队员生效。留空保留 BGI，填写则满员后由桌面接管。",
+    "default": ""
+  }
+]

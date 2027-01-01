@@ -1,5 +1,11 @@
 [
   {
+    "name": "activateJar",
+    "type": "checkbox",
+    "label": "收尾 A 额外激活至冬盗罐（需支持路线结果的莫版 BGI 和新版莫酱）",
+    "default": false
+  },
+  {
     "name": "artifactPartyName",
     "type": "input-text",
     "label": "#############################################\n队伍切换配置\n\n请输入【狗粮队伍】的名称",

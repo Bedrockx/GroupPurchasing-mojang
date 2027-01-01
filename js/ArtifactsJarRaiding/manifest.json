@@ -1,0 +1,25 @@
+{
+  "manifest_version": 1,
+  "name": "至冬盗罐",
+  "version": "1.0.0",
+  "tags": [
+    "狗粮"
+  ],
+  "description": "莫版 BetterGI 专用。四人联机逐段等待，或按指定时间仅激活至冬。",
+  "saved_files": [
+    "targets/*.png",
+    "jar-activation.json",
+    "jar-proof.json"
+  ],
+  "authors": [
+    {
+      "name": "mno"
+    },
+    {
+      "name": "汐"
+    }
+  ],
+  "settings_ui": "settings.json",
+  "main": "main.js",
+  "jarProtocol": 1
+}

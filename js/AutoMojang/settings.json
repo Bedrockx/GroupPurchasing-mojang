@@ -27,8 +27,25 @@
     "label": "参数3（仅自动上线有效）\n- 自动上线：目标房间"
   },
   {
+    "name": "roomType",
+    "type": "select",
+    "label": "自动上线房间类型",
+    "options": ["团购", "盗罐"],
+    "default": "团购"
+  },
+  {
+    "name": "hostOnly",
+    "type": "checkbox",
+    "label": "盗罐不当队员（只能当地主且不跟跑）"
+  },
+  {
+    "name": "waitDragon",
+    "type": "input-text",
+    "label": "盗罐上线后启动的一条龙名称（可留空，次数用尽也执行）"
+  },
+  {
     "name": "param4",
     "type": "checkbox",
-    "label": "参数4（仅自动上线有效）\n- 自动上线：是否不当房主"
+    "label": "参数4（仅团购自动上线有效）\n- 自动上线：是否不当房主"
   }
 ]

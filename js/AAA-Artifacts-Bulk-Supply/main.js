@@ -922,6 +922,23 @@ async function runActivatePath() {
         }
         await runPaths(extraActivatePath, "", false);
 
+        // 普通批发的预记时间不能证明本世界已经激活。只在本次真正跑完路线后登记。
+        if (settings.activateJar && !state.cancel && !state.activatedToday &&
+            (forceAlternate ? state.runningRoute === 'A' : state.runningEndingAndExtraRoute === '收尾额外A')) {
+            const uid = String(await genshin.uid());
+            if (!/^\d{8,10}$/.test(uid)) throw Error('至冬激活前无法识别 UID');
+            const start = Date.now();
+            const result = await pathingScript.runFile('assets/至冬盗罐激活.json');
+            if (!state.cancel && (result?.success === true || result?.Success === true) && uid === String(await genshin.uid())) {
+                const report = { action: 'activate', source: 'bulk', route: 'winter-1', uid, start,
+                    end: Date.now(), success: true, requestId: 'bulk-' + uid + '-' + start };
+                const previous = file.ReadTextSync('jar-activation.json');
+                if (previous.trim() && Object.keys(JSON.parse(previous)).length) throw Error('上次至冬激活尚未签收');
+                if (file.WriteTextSync('jar-activation.json', JSON.stringify(report)) === false) throw Error('写入至冬激活记录失败');
+                log.info('至冬激活已完成，等待客户端登记');
+            } else log.warn('至冬激活未完成，未登记地主资格');
+        }
+
         await runPaths(endingPreparePath, "", false);
         await runPaths(extraPreparePath, "", false);
 

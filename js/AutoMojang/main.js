@@ -19,6 +19,17 @@
                 "room": param3,      // 目标房间
                 "notHost": param4    // 是否不当房主
             };
+            if (settings.roomType === '盗罐') {
+                const uid = String(param2).trim();
+                if (!/^\d{8,10}$/.test(uid) || uid !== String(await genshin.uid())) throw Error('盗罐上线 UID 与游戏不符');
+                commandData.params = { username: param1, uid, room: param3, roomType: 'jar',
+                    hostOnly: settings.hostOnly === true || settings.hostOnly === 'true' };
+                commandData.batchId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+                if (settings.waitDragon?.trim()) {
+                    commandData['command*'] = 'start-dragon';
+                    commandData['params*'] = { dragonName: settings.waitDragon.trim() };
+                }
+            }
             break;
             
         case "启动一条龙":
@@ -48,6 +59,14 @@
     
     // 写入文件
     try {
+        if (typeof file.ReadTextSync === 'function') {
+            for (let attempt = 0; ; attempt++) {
+                const prior = file.ReadTextSync('command.json');
+                if (!prior?.trim() || !Object.keys(JSON.parse(prior)).length) break;
+                if (attempt >= 100) throw Error('上一条指令尚未签收，已保留原指令');
+                await sleep(200);
+            }
+        }
         if (file.WriteTextSync('command.json', jsonString) === false) throw new Error('command.json 写入失败');
         log.info(`成功生成命令文件: command.json`);
         log.info(`命令类型: ${commandType}`);
