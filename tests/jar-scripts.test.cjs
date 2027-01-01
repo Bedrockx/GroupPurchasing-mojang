@@ -368,3 +368,58 @@ test('自动莫酱旧指令暂时读空不覆盖盗罐组合，明确签收或�
     }
   }
 });
+
+test('盗罐原证据文件长期占用时，离场前后只移交原车已确认事件，正常末段也不丢',async()=>{
+    for(const mode of ['转单人','第七段','收尾观察','持续写失败','用户取消']) {
+        const {ctx,phases,actions,setWorld}=simulatedRide();
+        const route=ctx.runPathPart, call=ctx.call, post=ctx.post;
+        const attempts=[], transfers=[];
+        let see=false, left=false, afterLeave=0, blocked=0;
+        ctx.captureGameRegion=()=>{
+            if(left) afterLeave++;
+            return {dispose(){},findMulti:()=>see?[{text:'获得'},{text:'游医的药壶'}]:[]};
+        };
+        ctx.post=async(name,data,wait)=>{
+            if(name!=='jar-proof.json') return post(name,data);
+            attempts.push(data);
+            if(wait!==false) blocked++;
+            if(mode==='转单人') setWorld(0);
+            if(mode==='持续写失败') throw Error('写入失败');
+            if(mode==='用户取消') throw Error('A task was canceled.');
+            return false;
+        };
+        ctx.runPathPart=async(...args)=>{
+            await route(...args);
+            const stage=phases.filter(s=>s==='run').length;
+            if(phases.at(-1)==='run' && stage===(mode==='转单人'?1:7) && mode!=='收尾观察') {
+                see=true;
+                for(let i=0;i<6&&!attempts.length;i++) await turn();
+            }
+            return true;
+        };
+        ctx.call=async(info,action,fields)=>{
+            if(action==='finish'&&mode==='收尾观察') see=true;
+            if(fields?.pendingProof) transfers.push({action,proof:fields.pendingProof});
+            return call(info,action,fields);
+        };
+        const leave=ctx.leaveTeam;
+        ctx.leaveTeam=()=>{left=true;return leave();};
+        if(mode==='用户取消') {
+            await assert.rejects(ctx.runJar(),/canceled/);
+            assert.equal(transfers.length,0);
+            assert.equal(actions.includes('jar-returned'),false);
+        } else {
+            await ctx.runJar();
+            assert.equal(transfers.length,1,mode);
+            assert.equal(transfers[0].action,mode==='收尾观察'?'left':'finish');
+            assert.equal(transfers[0].proof,attempts[0]);
+            assert.equal(transfers[0].proof.rideId,'ride');
+            assert.equal(transfers[0].proof.stage,mode==='转单人'?1:7);
+            assert.equal(transfers[0].proof.uid,'100000002');
+            assert.equal(actions.at(-1),'jar-returned');
+        }
+        assert.equal(afterLeave,0);
+        assert.equal(blocked,0);
+        assert.equal(phases.at(-1),'clear');
+    }
+});

@@ -3312,6 +3312,19 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 if (current(task)) send({ uid:task.uid, rideId:task.rideId, key:task.key, action, ...extra },{...meta,task});
             }
 
+            function queueReport(report, task) {
+                saved.reports ||= [];
+                if ((!task || task.proofId !== report.requestId) && !saved.reports.some(r => r.requestId === report.requestId)) {
+                    saved.reports.push(report);
+                    if (task) task.proofId = report.requestId;
+                }
+                persist();
+            }
+
+            function queueProof(task, { requestId, stage, route, item, source }) {
+                queueReport({ requestId, action:'proof', uid:task.uid, rideId:task.rideId, key:task.key, stage, route, item, source }, task);
+            }
+
             async function accept(row, generation) {
                 const { file, name, folder, source, content, modified, id } = row;
                 const task = saved.task;
@@ -3353,19 +3366,23 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                         addLog('盗罐报告与本机 UID 或车次不符，未上报', 'warning');
                         return consume();
                     }
-                    const { requestId, item, stage, route, success, start, end } = payload;
-                    saved.reports ||= [];
-                    if (!saved.reports.some(r => r.requestId === requestId)) {
-                        saved.reports.push(proof ? { requestId, action:'proof', uid, rideId:task.rideId, key:task.key, stage,
-                            route, item, source:payload.source } : { requestId, action:'activate', uid, route, success, source, start, end });
-                    }
-                    persist();
+                    const { requestId, route, success, start, end } = payload;
+                    if (proof) queueProof(task, payload);
+                    else queueReport({ requestId, action:'activate', uid, route, success, source, start, end });
                     return consume();
                 }
 
                 if (name !== 'jar-request.json') return;
                 const query = payload.action === 'query';
                 if (!query && !matches(payload)) return consume();
+                // 旧证据文件尚未签收时，脚本将同一事件随收尾请求交接。先落盘再发送收尾。
+                const { pendingProof } = payload;
+                delete payload.pendingProof;
+                if (pendingProof && ['finish','left'].includes(payload.action)) {
+                    if (matches(pendingProof) && pendingProof.action === 'proof' && pendingProof.requestId &&
+                        pendingProof.requestId !== payload.requestId) queueProof(task, pendingProof);
+                    else addLog('盗罐补报与本机 UID 或车次不符，未上报', 'warning');
+                }
                 if (query && !schedules.some(s => s.trigger?.type === 'trigger-ride' && s.trigger.config?.roomType === 'jar' &&
                     samePath(s.action?.config?.jsFolder,folder) && String(s.trigger.config.uid) === uid))
                     return respondFile(row,{requestId:payload.requestId,uid,ok:false,reason:'请先配置对应 UID 的盗罐发车调度'});

@@ -3001,3 +3001,20 @@ test('盗罐模拟账本区分旧行、退到单人后的获得和本车新增�
     for(let i=0;i<4;i++) assert.equal((await a.send(i,'query')).count,Number(paid));
   }
 });
+
+test('盗罐收尾补送按服务端首次收件时刻结算，十秒、二十五秒和两分钟截止均不重复记次',async t=>{
+    for(const ms of [10000,25000,119999,120000]) {
+        const a=await jarApp(t);
+        await a.enter();
+        for(let i=1;i<=3;i++) await a.send(i,'ready',{stage:1});
+        for(let i=1;i<=3;i++) await a.send(i,'left',{player:0});
+        assert.equal(a.record().jar.phase,'reporting');
+        a.tick(ms);
+        const proof={...jarProof,requestId:'原车已确认'};
+        for(let n=0;n<2;n++) assert.equal((await a.send(1,'proof',proof)).ok,true);
+        const valid=ms<120000;
+        assert.equal(a.record().jar.settlement,valid?'paid':'empty');
+        assert.deepEqual(a.balance(),valid?[3,-1,-1,-1]:[0,0,0,0]);
+        for(let i=0;i<4;i++) assert.equal((await a.send(i,'query')).count,Number(valid));
+    }
+});

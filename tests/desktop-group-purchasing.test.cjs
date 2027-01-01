@@ -4054,3 +4054,41 @@ test('盗罐主进程按清单隔离目录、同 UID 调度与团购更新，接
     assert.equal(run('canUpdateGroup(group)'),false);
     assert.equal(await invoke('check-ride-setup',{...info,jsFolder:group,roomType:'group',configName:'团购'}),'SCRIPT_MISSING');
 });
+
+test('盗罐离场和完成请求先保存待报，换车不串报，重新连接按原事件发一次',async()=>{
+    for(const [action,delay] of [['finish',10000],['finish',25000],['left',119999],['left',120000]]) {
+        const storage=new Map();
+        const d=await jarDesktop({storage});
+        d.run('socket.connected=isLoggedIn=false');
+        const proof={...d.fields(),action:'proof',requestId:'原证据',stage:7,source:'obtained',route:'winter-1',item:'游医的药壶'};
+        const row=pendingProof=>d.put('jar-request.json',{...d.fields(),action,requestId:'收尾',pendingProof});
+        for(const wrong of [{rideId:'上车'},{channel:'上车'},{uid:'100000009'}]) {
+            row({...proof,...wrong});
+            await d.cycle();
+            assert.equal(d.run('stored().reports?.length || 0'),0);
+        }
+        row(proof);
+        await d.cycle();
+        await d.cycle();
+        assert.equal(d.run('stored().reports.length'),1);
+        assert.equal(d.rows.size,1);
+        assert.equal(d.sent.length,0);
+        const again=await jarDesktop({storage,restore:true});
+        again.advance(delay);
+        again.put('jar-request.json',{...again.fields(),action,requestId:'收尾',pendingProof:proof});
+        await again.cycle();
+        const sent=again.sent.find(r=>r.action==='proof');
+        assert.equal(sent.requestId,proof.requestId);
+        assert.equal(sent.rideId,proof.rideId);
+        assert.equal(sent.uid,proof.uid);
+        assert.equal(sent.stage,7);
+        assert.ok(sent.key);
+        assert.ok(again.sent.find(r=>r.action===action));
+        assert.equal(again.sent.find(r=>r.action===action).pendingProof,undefined);
+        await again.reply(sent);
+        again.advance(5000);
+        await again.cycle();
+        assert.equal(again.sent.filter(r=>r.action==='proof').length,1);
+        assert.equal(again.run('stored().reports.length'),0);
+    }
+});

@@ -141,18 +141,29 @@ async function activate(uid) {
     }
 }
 
-async function submitProof(state, wait = false) {
+async function submitProof(state) {
     if (!state.pending) return;
     try {
         // 观察期间只试写一次，老文件未签收不能阻塞联机检查与拾取清理。
-        if (await post('jar-proof.json', state.pending, wait) === false) return;
+        if (await post('jar-proof.json', state.pending, false) === false) return;
         state.proof = state.pending.item;
         state.pending = null;
         log.info('检测到本车新增获得提示 ' + state.proof);
     } catch (error) {
         if (error.message === 'A task was canceled.') throw error;
-        if (!state.warned || wait) log.warn('获得提示尚未送达，保留原车次重试 ' + error.message);
+        if (!state.warned) log.warn('获得提示尚未送达，保留原车次重试 ' + error.message);
         state.warned = true;
+    }
+}
+
+async function finishWithProof(ctx, state, action, fields) {
+    // 证据文件被占用时，借本车收尾请求移交原事件，桌面先存入待报队列再回执。
+    const pendingProof = state.pending;
+    await call(ctx, action, pendingProof ? { ...fields, pendingProof } : fields);
+    if (pendingProof) {
+        state.proof = pendingProof.item;
+        state.pending = null;
+        log.info('获得提示已随收尾请求交给客户端 ' + state.proof);
     }
 }
 
@@ -342,7 +353,7 @@ async function runJar() {
             if (error.message === 'A task was canceled.') throw error;
             log.error('本席提前结束 ' + error.message);
         }
-        await call(ctx, 'finish', {detector:state.detector && !state.pending});
+        await finishWithProof(ctx, state, 'finish', {detector:state.detector});
     }
     if (host) {
         while (Date.now() < jar.expires && ['running','leaving'].includes(jar.phase)) {
@@ -360,8 +371,7 @@ async function runJar() {
     await leaveTeam(host);
     if (!host) {
         // 离队后只补发已在联机世界确认的证据，不再采样单人世界。
-        await submitProof(state,true);
-        await call(ctx, 'left', {player:0});
+        await finishWithProof(ctx, state, 'left', {player:0});
     }
     await command('jar-returned', {});
 }
