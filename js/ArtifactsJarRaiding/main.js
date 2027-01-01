@@ -31,7 +31,7 @@ function nextActivation(now, lastStart, minutes, windows) {
 function detector() {
     const known = new Map();
     let initial = true, candidate;
-    return (lines, stage = 1) => {
+    const scan = (lines, stage = 1) => {
         const clean = lines.map(v => String(v).replace(/\s+/g, ''));
         const blocked = clean.some(line => /背包.*满|无法拾取|已达上限/.test(line));
         const counts = new Map();
@@ -39,16 +39,28 @@ function detector() {
             const name = row.replace(/[×xX*]\d+$/, '');
             if (artifacts.has(name)) counts.set(name, (counts.get(name) || 0) + 1);
         }
-        const eligible = stage > 0 && !initial && !blocked && clean.includes('获得');
+        const title = clean.indexOf('获得');
+        const eligible = stage > 0 && !initial && !blocked && title >= 0;
         initial = blocked;
-        const added = [...counts].find(([name, count]) => count > (known.get(name) || 0));
-        if (eligible && added && candidate?.stage === stage && candidate.name === added[0] && candidate.count === added[1]) return added[0];
-        candidate = eligible && added ? { stage, name: added[0], count: added[1] } : null;
+        const offset = name => clean.findIndex(row => row.replace(/[×xX*]\d+$/, '') === name) - title;
+        // 候选消失或随其他物品下移，保留其已见数量；不能把旧行的重现当成第二次新增。
+        if (candidate && ((counts.get(candidate.name) || 0) < candidate.count ||
+            (eligible && offset(candidate.name) > candidate.offset))) {
+            known.set(candidate.name, candidate.count);
+            candidate = null;
+        }
+        const added = [...counts].find(([name, count]) => offset(name) > 0 && count > (known.get(name) || 0));
+        if (eligible && added && candidate?.stage === stage && candidate.name === added[0] &&
+            candidate.count === added[1] && candidate.offset === offset(added[0])) return added[0];
+        candidate = eligible && added ? { stage, name:added[0], count:added[1], offset:offset(added[0]) } : null;
         // 即便标题暂时不可见，也记住已有物品行，避免标题恢复和旧行下移冒充新增。
         for (const [name, count] of counts) {
             if (name !== candidate?.name) known.set(name, Math.max(known.get(name) || 0, count));
         }
     };
+    // 队伍标识暂时不可用不代表已离队。恢复后仍需两次连续有效的观测。
+    scan.interrupt = () => { if (candidate) candidate.stage = null; };
+    return scan;
 }
 
 function readJson(name) {
@@ -56,7 +68,7 @@ function readJson(name) {
     return raw?.trim() ? JSON.parse(raw.replace(/^\uFEFF/, '')) : {};
 }
 
-async function post(fileName, content) {
+async function post(fileName, content, wait = true) {
     for (let i = 0; i < 100; i++) {
         // 读取失败也会返回空串。只有桌面明确写回的空对象才是签收。
         const raw = file.ReadTextSync(fileName);
@@ -64,6 +76,7 @@ async function post(fileName, content) {
             if (file.WriteTextSync(fileName, JSON.stringify(content)) === false) throw Error('写入失败 ' + fileName);
             return;
         }
+        if (!wait) return false;
         await sleep(200);
     }
     throw Error('上一条盗罐指令尚未签收，请检查莫酱桌面连接');
@@ -128,16 +141,18 @@ async function activate(uid) {
     }
 }
 
-async function submitProof(state) {
+async function submitProof(state, wait = false) {
     if (!state.pending) return;
     try {
-        await post('jar-proof.json', state.pending);
+        // 观察期间只试写一次，老文件未签收不能阻塞联机检查与拾取清理。
+        if (await post('jar-proof.json', state.pending, wait) === false) return;
         state.proof = state.pending.item;
         state.pending = null;
         log.info('检测到本车新增获得提示 ' + state.proof);
     } catch (error) {
         if (error.message === 'A task was canceled.') throw error;
-        log.warn('获得提示尚未送达，保留原车次重试 ' + error.message);
+        if (!state.warned || wait) log.warn('获得提示尚未送达，保留原车次重试 ' + error.message);
+        state.warned = true;
     }
 }
 
@@ -164,7 +179,7 @@ async function observeLoot(context, state, stage) {
         frame = captureGameRegion();
         // 传送和菜单可能遮住联机标记。只在同一帧明确仍为队员时读取获得提示。
         const player = playerSignOnFrame(frame);
-        if (player < 0) return;
+        if (player < 0) { state.scan?.interrupt?.(); return; }
         if (!roleMatches(player, state)) { state.left = true; return; }
         if (!canDetect) return;
         const lines = Array.from(frame.findMulti(RecognitionObject.ocr(0, 280, 480, 570)), v => v.text);
@@ -187,9 +202,10 @@ async function runWithObserver(context, state, path, stage) {
     let stopped = false;
     async function watch() {
         while (!stopped && !state.left) {
+            const retry = state.pending;
             await observeLoot(context, state, stage);
             if (state.left) { stopPick(); return; }
-            if (state.pending) await submitProof(state);
+            if (retry && state.pending) await submitProof(state);
             await sleep(350);
         }
     }
@@ -200,7 +216,7 @@ async function runWithObserver(context, state, path, stage) {
     }
     try {
         dispatcher.AddTrigger(new RealtimeTimer('AutoPick'));
-        const result = runPathPart(path, path.positions.slice(1)).finally(() => { stopped = true; });
+        const result = runPathPart(path, path.positions.slice(1)).finally(() => { stopped = true; stopPick(); });
         const [walk, observed] = await Promise.allSettled([result, watch()]);
         if (walk.status === 'rejected') throw walk.reason;
         if (observed.status === 'rejected') throw observed.reason;
@@ -215,10 +231,11 @@ async function runWithObserver(context, state, path, stage) {
 async function runStages(ctx, state) {
     if (!await stillInWorld(state)) return;
     await observeLoot(ctx, state, 0);
-    for (let stage = 1; stage <= 7; stage++) {
+    for (let stage = 1; !state.left && stage <= 7; stage++) {
         let { jar } = await call(ctx, 'poll');
         if (jar.phase !== 'running') break;
         if (jar.stages[stage-1]?.release) continue;
+        if (!await stillInWorld(state)) break;
         const path = readJson('assets/执行/' + stage + '.json');
         const arrived = await runPathPart(path, path.positions.slice(0,1)) && await waitForMainUI(true);
         if (!await stillInWorld(state)) break;
@@ -343,7 +360,7 @@ async function runJar() {
     await leaveTeam(host);
     if (!host) {
         // 离队后只补发已在联机世界确认的证据，不再采样单人世界。
-        await submitProof(state);
+        await submitProof(state,true);
         await call(ctx, 'left', {player:0});
     }
     await command('jar-returned', {});

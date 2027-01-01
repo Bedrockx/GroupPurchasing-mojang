@@ -2956,7 +2956,7 @@ test('盗罐重复入场不覆盖地主复核，上一段结束后再启动无�
 
 test('盗罐模拟账本区分旧行、退到单人后的获得和本车新增，离队前确认才允许补报',async t=>{
   const body=fs.readFileSync(path.join(__dirname,'../js/ArtifactsJarRaiding/main.js'),'utf8');
-  for (const mode of ['旧行下移','单人世界','本车获得']) {
+  for (const mode of ['旧行下移','单人世界','中断观察','本车获得']) {
     const a=await jarApp(t);
     await a.enter();
     for(let i=1;i<=3;i++) await a.send(i,'ready',{stage:1});
@@ -2982,7 +2982,14 @@ test('盗罐模拟账本区分旧行、退到单人后的获得和本车新增�
     await read([],0);
     if(mode==='旧行下移') await read(['游医的药壶']);
     if(mode==='单人世界') player=0;
-    for(let i=0;i<2;i++) await read(['获得','摩拉 ×600','游医的药壶']);
+    if(mode==='中断观察') {
+      await read(['获得','游医的药壶']);
+      player=-1;
+      await read([]);
+      assert.equal(state.left,undefined);
+      player=3;
+    }
+    for(let i=0;i<(mode==='中断观察'?1:2);i++) await read(['获得','摩拉 ×600','游医的药壶']);
     assert.equal(!!state.pending,mode==='本车获得');
     assert.equal(state.proof,undefined);
     player=0;

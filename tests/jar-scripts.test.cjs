@@ -147,6 +147,7 @@ function simulatedRide(player=3) {
   });
   ctx.RecognitionObject.ocr=()=>0;
   ctx.readJson=name=>name==='匹配信息.json'?match:json(name);
+  ctx.realPost=ctx.post;
   ctx.post=async(_,data)=>{ writes.push(data);actions.push(data.command || data.action); };
   ctx.getPlayerSign=ctx.playerSignOnFrame=()=>world;
   ctx.autoEnter=async(opts,cb)=>{world=player;cb(player);return true;};
@@ -260,6 +261,110 @@ test('取图异常或证据首次写入失败不得抢在路径前离场，证�
       assert.equal(attempts[0].rideId,'ride');
       assert.equal(attempts[0].stage,1);
       assert.equal(attempts[0].requestId,attempts[1].requestId);
+    }
+  }
+});
+
+test('证据文件未签收或暂时读空，仍按帧核对世界并在退队或路径结束时立即停捡',async()=>{
+  for(const mode of ['未签收','读空','正常结束']) {
+    const {ctx,phases,setWorld}=simulatedRide();
+    ctx.post=ctx.realPost;
+    setWorld(3);
+    let release;
+    const held=new Promise(resolve=>{release=resolve;});
+    const state={member:true,detector:true,scan:ctx.detector()};
+    state.scan([]);
+    ctx.runPathPart=async()=>held;
+    ctx.captureGameRegion=()=>({dispose(){},findMulti:()=>[{text:'获得'},{text:'游医的药壶'}]});
+    ctx.file.ReadTextSync=()=>mode==='读空'?'':'{"old":true}';
+    let writes=0;
+    ctx.file.WriteTextSync=()=>{writes++;return true;};
+    const task=ctx.runWithObserver({rideId:'车一'},state,json('assets/执行/1.json'),1);
+    for(let i=0;i<4;i++) await turn();
+    const pending=state.pending;
+    if(mode==='正常结束') release(true);
+    else setWorld(0);
+    for(let i=0;i<3;i++) await turn();
+    const beforeCleanup=phases.slice();
+    release(true);
+    await task;
+    assert.equal(pending?.rideId,'车一');
+    assert.deepEqual(beforeCleanup,['AutoPick','clear']);
+    assert.equal(writes,0);
+    assert.equal(state.pending,pending);
+    ctx.file.ReadTextSync=()=>'{}';
+    await ctx.submitProof(state,true);
+    assert.equal(writes,1);
+    assert.equal(state.proof,'游医的药壶');
+  }
+});
+
+test('初始基准、上一段结束或跳段后转为单人，都不会再发下一次传送',async()=>{
+  for (const phase of ['baseline','done','skip']) {
+    const {ctx,actions,phases,setWorld}=simulatedRide();
+    const call=ctx.call;
+    ctx.call=async(...args)=>{
+      const result=await call(...args);
+      if(args[1]===phase) setWorld(0);
+      return result;
+    };
+    if(phase==='baseline') ctx.playerSignOnFrame=()=>{setWorld(0);return 0;};
+    if(phase==='skip') ctx.runPathPart=async()=>{phases.push('tp');return false;};
+    await ctx.runJar();
+    assert.equal(phases.filter(v=>v==='tp').length,Number(phase!=='baseline'));
+    assert.equal(actions.at(-1),'jar-returned');
+  }
+});
+
+test('一帧或多帧联机标识未知中断候选，恢复后重新连续两次才可成证',async()=>{
+  for(const missed of [1,3]) {
+    const {ctx,setWorld,writes}=simulatedRide();
+    const state={member:true,detector:true,scan:ctx.detector()};
+    state.scan([]);
+    ctx.captureGameRegion=()=>({dispose(){},findMulti:()=>[{text:'获得'},{text:'游医的药壶'}]});
+    setWorld(3);
+    await ctx.observeLoot({},state,1);
+    setWorld(-1);
+    for(let i=0;i<missed;i++) await ctx.observeLoot({},state,1);
+    setWorld(3);
+    await ctx.observeLoot({},state,1);
+    assert.equal(writes.length,0);
+    await ctx.observeLoot({},state,1);
+    assert.equal(writes.length,1);
+  }
+});
+
+test('未确认的候选随新摩拉重现仍属旧行，数量增加才算新增',()=>{
+  for(const gap of ['空读','未知','连续']) {
+    const scan=script().detector();
+    scan([]);
+    scan(['获得','游医的药壶 ×1']);
+    if(gap==='空读') scan([]);
+    if(gap==='未知') scan.interrupt();
+    const old=['获得','摩拉 ×600','游医的药壶'];
+    assert.equal(scan(old),undefined);
+    assert.equal(scan(old),undefined);
+    const next=['获得','游医的药壶',...old.slice(1)];
+    assert.equal(scan(next),undefined);
+    assert.equal(scan(next),'游医的药壶');
+  }
+});
+
+test('自动莫酱旧指令暂时读空不覆盖盗罐组合，明确签收或首次创建均能写团购和一条龙',async()=>{
+  for(const commandType of ['自动上线','启动一条龙']){
+    for(const mode of ['已有件','未创建','明确签收']){
+      const writes=[],errors=[];
+      let n=0;
+      await vm.runInNewContext(read('../AutoMojang/main.js'),{
+        settings:{commandType,param1:'甲',param2:'123456789',param3:'团购',param4:true},
+        log:{info(){},error(msg){errors.push(msg);}},sleep:async()=>{},
+        file:{IsExists:()=>mode!=='未创建',ReadTextSync:()=>!n++?'':mode==='明确签收'?'{}':'{"batchId":"仍待签收"}',
+          WriteTextSync:(_,s)=>{writes.push(JSON.parse(s));return true;}}
+      });
+      assert.equal(writes.length,Number(mode!=='已有件'));
+      assert.equal(errors.length,Number(mode==='已有件'));
+      if(writes.length) assert.deepEqual(writes[0].params,commandType==='自动上线'?
+        {username:'甲',uid:'123456789',room:'团购',notHost:true}:{dragonName:'甲'});
     }
   }
 });
