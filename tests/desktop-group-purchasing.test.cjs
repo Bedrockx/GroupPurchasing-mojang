@@ -4167,3 +4167,87 @@ test('盗罐地主确认关闭并散队后，取消和恢复失败均解除占�
         assert.equal(d.sent.at(-1).ready,true,mode+' '+d.sent.at(-1).reasonCode);
     }
 });
+
+test('盗罐旧批晚读不触发下一车的关闭、启动和上线，保留新团购联机后来源',async()=>{
+    for(const mode of ['团购','盗罐','取消','准备中','旧批先签收']) {
+        const d=await jarDesktop();
+        await d.cmd('returned');
+        await d.poll('ended');
+        d.release();
+        d.advance(300000);
+        const row=d.put('command.json',{'mojiang-command':true,command:'online',batchId:'旧批',
+            params:{username:'甲',uid:'100000001',room:'罐',roomType:'jar',hostOnly:false},
+            'command*':'start-dragon','params*':{dragonName:'旧批联机等待'}},'自动');
+        const read=()=>d.run('consumeFileCommand')('自动',row,()=>true,{schedule:d.run('auto')});
+        if(mode==='旧批先签收') assert.equal(await read(),true);
+        d.advance(3000);
+        const host={username:'甲',uid:'100000001'};
+        const rideInfo={host,members:['乙','丙','丁'].map((username,i)=>({username,uid:'10000000'+(i+2)})),
+            room:'新房',roomType:mode==='盗罐'?'jar':'group',route:'winter-1'};
+        await d.run('handleRideMessage1')({rideInfo,rideId:'下一车',seatUid:host.uid,placeholderProtocol:1});
+        assert.equal(d.sent.at(-1).ready,true);
+        if(mode==='准备中') assert.equal(await read(),true);
+        await d.run('handleRideMessage2')({rideId:'下一车',seatUid:host.uid,requireLaunchAck:true,cancelCleanup:true});
+        assert.equal(d.sent.at(-1).success,true);
+        if(mode==='取消') await d.run('handleRideCancel')({rideId:'下一车',seatUid:host.uid,cleanup:false});
+        d.advance(2000);
+        if(!['旧批先签收','准备中'].includes(mode)) assert.equal(await read(),true);
+        d.actions.length=d.sent.length=0;
+        d.release();
+        if(mode==='盗罐') {
+            const task=d.run('stored().task');
+            d.put('command.json',{'mojiang-command':true,command:'jar-returned',
+                params:{rideId:'下一车',uid:host.uid,channel:task.channel}});
+        }
+        await d.cycle();
+        assert.equal(d.run('stored().plan'),undefined,mode);
+        assert.deepEqual(d.actions,[]);
+        assert.equal(d.sent.some(m=>m.action==='query'||m.type==='user-online'),false);
+        if(!['盗罐','取消'].includes(mode)) {
+            assert.equal(d.run('stored().group.rideId'),'下一车');
+            d.run("jarClient.groupStarted('下一车')");
+            d.advance(2000);
+            await d.batch('新批');
+            assert.equal(d.run('stored().plan.rideId'),'下一车');
+        }
+    }
+});
+
+test('盗罐独立新日常不借旧车重排，合法短车重试同时核对文件调度和发车调度',async()=>{
+    for(const mode of ['独立新日常','正常重读','发车调度先删','发车调度后删','文件调度后删','改盗罐调度']) {
+        const d=await jarDesktop();
+        await d.cmd('returned');
+        await d.poll('ended');
+        d.release();
+        if(mode==='独立新日常') {
+            assert.equal(d.run("addDragonTask('另一日常')"),true);
+            await d.run('activeDragonLaunch');
+            await new Promise(setImmediate);
+            d.advance(31000);
+            d.run('endProtection()');
+        }
+        await d.batch();
+        await d.cycle();
+        await d.reply(d.sent.findLast(m=>m.action==='query'),{member:true});
+        const request=d.sent.find(m=>m.type==='user-online');
+        assert.ok(request,mode);
+        if(mode==='独立新日常') {
+            assert.equal(request.rideIdentifier,undefined);
+            assert.equal(request.autoOnlineRequestId,undefined);
+            continue;
+        }
+        assert.equal(request.rideIdentifier,'本车');
+        assert.ok(request.autoOnlineRequestId);
+        const drop=id=>d.run('schedules=schedules.filter(s=>s.id!=='+JSON.stringify(id)+')');
+        if(mode==='发车调度先删') drop('jar');
+        d.run('deferAutoOnline')({accountId:'甲',data:request,retryAfterMs:10000,autoOnlineRequestId:request.autoOnlineRequestId});
+        if(mode==='发车调度后删') drop('jar');
+        if(mode==='文件调度后删') drop('自动');
+        if(mode==='正常重读') d.run('schedules=JSON.parse(JSON.stringify(schedules))');
+        if(mode==='改盗罐调度') d.run("schedules=JSON.parse(JSON.stringify(schedules));schedules[1].action.config.configName='其他'");
+        d.advance(10001);
+        d.run('drainFileControls(); drainFileControls()');
+        assert.equal(d.sent.filter(r=>r.cooldownRetry).length,Number(mode==='正常重读'),mode);
+        assert.equal(d.run('pendingFileControls.size'),0);
+    }
+});

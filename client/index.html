@@ -3031,7 +3031,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             }
         }
 
-        function dispatchFileCommand(cmdType, params, reportsSaved, index, schedule) {
+        function dispatchFileCommand(cmdType, params, reportsSaved, index, schedule, rideSchedule) {
             switch (cmdType) {
                 case 'online': {
                     // 上线指令
@@ -3067,7 +3067,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                         if (autoOnlineRequestId) {
                             const id = autoOnlineKey(uid, room);
                             removeFileControl(id);
-                            autoOnlineSources.set(id, { requestId: autoOnlineRequestId, schedule, ride: params.rideIdentifier });
+                            autoOnlineSources.set(id, { requestId: autoOnlineRequestId, schedule, rideSchedule, ride: params.rideIdentifier });
                             setTimeout(() => {
                                 if (autoOnlineSources.get(id)?.requestId === autoOnlineRequestId) autoOnlineSources.delete(id);
                             }, FILE_CONTROL_TTL);
@@ -3265,6 +3265,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 saved = { owner:accountId, seen:saved.seen };
                 nextPoll = 0;
                 const info = { rideId:ride.rideId, uid:String(ride.uid), schedule:ride.schedule, created:Date.now(), protectedUntil:dragonProtectedUntil };
+                saved.batchAfter = info.created;
                 if (ride.roomType === 'jar') {
                     saved.task = { ...info, owner:accountId, roomType:'jar', channel:ride.channel, key:ride.readyReply.placeholderKey,
                         folder:ride.folder, jsFolder:ride.jsFolder, hostOnly:ride.host && ride.hostOnly, deadline:Date.now()+5400000 };
@@ -3274,8 +3275,10 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             }
 
             function cancel(rideId) {
+                // 没有车次号的自动莫酱批次也不得跨过下一车或取消边界。
+                saved.batchAfter = Date.now();
                 if (!rideId || saved.task?.rideId === rideId) delete saved.task;
-                if (!rideId || saved.plan?.rideId === rideId) delete saved.plan;
+                delete saved.plan;
                 if (!rideId || saved.group?.rideId === rideId) delete saved.group;
                 if (saved.owner) persist();
                 render();
@@ -3427,7 +3430,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                     if (!result.ok || (!result.host && !result.member)) {
                         plan.online = false;
                         addLog((result.reason || '本次没有可用的盗罐身份') + '，跳过上线，日常照常执行','info');
-                    } else if (dispatchFileCommand('online',plan.params,true,1,plan.schedule)) plan.online = false;
+                    } else if (dispatchFileCommand('online',plan.params,true,1,plan.schedule,plan.origin)) plan.online = false;
                     persist();
                     updateOnlineList();
                     wake();
@@ -3472,16 +3475,27 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
 
             // 团购的“联机后”仅在带本车标识的一条龙确实启动后建立来源。
             function groupStarted(rideId) {
+                if (!saved.owner) return;
+                saved.batchAfter = Date.now();
                 if (rideId && saved.group?.rideId === rideId && currentRideIdentifier === rideId) {
-                    saved.group.after = Date.now();
-                    persist();
-                } else delete saved.group;
+                    saved.group.after = saved.batchAfter;
+                } else {
+                    delete saved.group;
+                    // 独立启动的日常不能继承上一车的冷却豁免来源。
+                    if (current(saved.task)) saved.task.used = true;
+                }
+                persist();
             }
 
             async function batch(file, snapshot, command, schedule, isCurrent) {
                 const params = command.params;
                 if (!isCurrent()) return false;
                 const generation = loginGeneration;
+                if (!Number.isFinite(snapshot.modified) || snapshot.modified < (saved.batchAfter || 0) ||
+                    launchRecovery || (preparedRide && !preparedRide.launchResult?.success)) {
+                    addLog('已跳过发车或取消前的盗罐上线批次', 'info');
+                    return window.electronAPI.consumeCommand(file,snapshot.id);
+                }
                 if (snapshot.modified < desktopStartedAt && command.batchId !== saved.plan?.batchId)
                     return window.electronAPI.consumeCommand(file,snapshot.id);
                 if (typeof params.hostOnly !== 'boolean' || !command.batchId || !params.username || !params.room || !/^\d{8,10}$/.test(params.uid) ||
@@ -3756,10 +3770,10 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             if (autoOnlineRequestId != null && source?.requestId !== autoOnlineRequestId) return;
             if (source && source.ride !== ride) return;
             autoOnlineSources.delete(id);
-            if (!isScheduleCurrent(source?.schedule)) return;
+            if (!isScheduleCurrent(source?.schedule) || !isScheduleCurrent(source?.rideSchedule)) return;
             const nextAt = Date.now() + retryAfterMs;
             pendingFileControls.set(id, { owner, generation: loginGeneration, ride, nextAt, next: 0,
-                outcome: { schedule: source?.schedule },
+                outcome: { schedule: source?.schedule, rideSchedule: source?.rideSchedule },
                 expires: nextAt + RETRY_INTERVAL,
                 actions: [{ type: 'online', params: { ...data, cooldownRetry: true } }] });
             addLog(`UID ${data.uid} 发车冷却中，${Math.ceil(retryAfterMs / 1000)} 秒后自动重试上线一次`, 'info');
@@ -3779,7 +3793,8 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             for (const [id, entry] of pendingFileControls) {
                 const activeRideId = preparedRide?.rideId || currentRideIdentifier;
                 if (entry.owner !== accountId || entry.generation !== loginGeneration ||
-                    entry.ride !== activeRideId || !isScheduleCurrent(entry.outcome?.schedule) || Date.now() >= entry.expires) {
+                    entry.ride !== activeRideId || !isScheduleCurrent(entry.outcome?.schedule) ||
+                    !isScheduleCurrent(entry.outcome?.rideSchedule) || Date.now() >= entry.expires) {
                     removeFileControl(id);
                     if (entry.outcome) entry.outcome.problem = '账号、调度、车次已变更或控制指令已过期';
                     addLog('已放弃失效的文件调度动作', 'warning');
@@ -4999,7 +5014,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             activeDragonLaunch = executeDragonLaunch(task);
             try {
                 await activeDragonLaunch;
-                if (!isRideTask) jarClient.groupStarted(task.groupRide);
+                if (!isRideTask && !task.jarTask && !task.jarPlan) jarClient.groupStarted(task.groupRide);
             } catch (error) {
                 activeDragonLaunch = null;
                 timerType = null;
