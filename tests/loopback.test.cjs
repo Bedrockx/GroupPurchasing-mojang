@@ -1205,10 +1205,9 @@ if (process.env.MOJANG_REAL_CLOCK === '1') {
         listImageMetadata: async () => ({ success:true, files:[] }),
         readImageMetadata: async () => ({ success:false }),
         checkRideSetup: async () => '',
-        closeProcess: async (name,verify) => {
-          if (verify) { events.push('复核 '+name); return true; }
+        closeProcess: async name => {
           events.push(name);
-          if (i === 2 && name === 'BetterGI.exe') return events.length === 1 ? closing : false;
+          if (i === 2 && name === 'both') return events.length === 1 ? closing : false;
           return true;
         },
         startProcess: async () => {
@@ -1266,14 +1265,16 @@ if (process.env.MOJANG_REAL_CLOCK === '1') {
     await new Promise(resolve => setTimeout(resolve, 1600));
     for (const [i, pc] of [...pcs.entries()].reverse()) {
       const cleanup = pc.run('handleRideCancel')(cancels[i]);
-      const closes = i % 2 === 0 ? ['BetterGI.exe', 'YuanShen.exe', '复核 BetterGI.exe'] : ['BetterGI.exe'];
+      const closes = i % 2 === 0 ? ['both'] : ['BetterGI.exe'];
       if (i === 2) {
-        assert.deepEqual(pc.events,['BetterGI.exe']);
-        finishClose(true);
+        assert.deepEqual(pc.events,['both']);
+        // 3 号席复核持续未确认，等本次 10 秒到期才回成功，后续重排仍用原车的保护时间。
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, until - 110000 - Date.now())));
+        finishClose({closed:true,queryRetried:true,timedOut:true});
         await pendingLaunch;
       }
       await cleanup;
-      assert.deepEqual(pc.events, i === 2 ? closes : [...closes, '启动', ...(i === 3 ? ['复核 BetterGI.exe'] : closes)]);
+      assert.deepEqual(pc.events, i === 2 ? closes : [...closes, '启动', ...closes]);
       team[i].send({ type:'get-current-user-info' });
       await team[i].next('user-info');
       assert.equal(app.get('RideManager').launchRecoveries.get(team[i].uid).cleaned, true);

@@ -155,7 +155,7 @@ function adminBrowser() {
         sessionStorage: mockStorage(),
         crypto: webcrypto,
         CryptoJS: { SHA256: digest },
-        Blob, Response, DecompressionStream,
+        Blob, Response, DecompressionStream, TextDecoder,
         FileReader: class {
             readAsDataURL() { readers.push(this); }
         },
@@ -368,6 +368,155 @@ test('主动退出后不接受旧 Socket 的迟到连接和管理员认证结果
     assert.equal(browser.mainVisible(), false);
     assert.equal(browser.loginVisible(), true);
     assert.equal(socket.outbound.length, sentBefore);
+});
+
+// 在内存中生成单文件 ZIP，不依赖本地的发布目录。
+function versionPackage(kind, version, { name, stored = false, entry, body } = {}) {
+    const { crc32, deflateRawSync } = require('node:zlib');
+    const client = kind === 'client';
+    const fileName = name ?? (client ? 'mojang.zip' : 'ArtifactsGroupPurchasing.zip');
+    const path = Buffer.from(entry ?? (client ? 'resources/app.asar' : 'manifest.json'));
+    let bytes = Buffer.from(JSON.stringify({ version }));
+    if (client) {
+        const tree = Buffer.from(JSON.stringify({ files: { 'package.json': { offset: '3', size: bytes.length } } }));
+        const header = Buffer.alloc(16 + Math.ceil(tree.length / 4) * 4);
+        header.writeUInt32LE(4);
+        header.writeUInt32LE(header.length - 8, 4);
+        header.writeUInt32LE(header.length - 12, 8);
+        header.writeUInt32LE(tree.length, 12);
+        tree.copy(header, 16);
+        bytes = Buffer.concat([header, Buffer.from('...'), bytes]);
+    }
+    if (body) bytes = body;
+    const packed = stored ? bytes : deflateRawSync(bytes);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(stored ? 0 : 8, 8);
+    local.writeUInt32LE(crc32(bytes), 14);
+    local.writeUInt32LE(packed.length, 18);
+    local.writeUInt32LE(bytes.length, 22);
+    local.writeUInt16LE(path.length, 26);
+    const directory = Buffer.alloc(46);
+    directory.writeUInt32LE(0x02014b50);
+    local.copy(directory, 6, 4);
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50);
+    end.writeUInt16LE(1, 8);
+    end.writeUInt16LE(1, 10);
+    end.writeUInt32LE(directory.length + path.length, 12);
+    end.writeUInt32LE(local.length + path.length + packed.length, 16);
+    return new File([local, path, packed, directory, path, end], fileName);
+}
+
+function versionForm() {
+    const { element, evaluate, readers, ...browser } = adminBrowser();
+    const socket = startAdminSession(browser);
+    const report = (clientVersion, groupPurchasingVersion, type = 'versions-result') =>
+        socket.receiveMessage({ type, data: { clientVersion, groupPurchasingVersion, success: true } });
+    const select = (kind, file) => {
+        const picker = element(kind + '-package-file');
+        picker.files = file ? [file] : [];
+        picker.value = file?.name ?? '';
+        return picker.events.change();
+    };
+    const edit = (kind, version) => {
+        const input = element('new-' + kind + '-version');
+        input.value = version;
+        input.events.input();
+    };
+    const sent = () => socket.outbound.map(item => item.message).filter(m => m.type === 'update-versions');
+    report('2.3.5', '2.9.2');
+    return { socket, element, evaluate, readers, report, select, edit, sent,
+        client: element('new-client-version'), group: element('new-group-version') };
+}
+
+test('管理端读取用户端 ASAR 及团购清单，选包和上传均不自动保存，手动保存只提交变动项', async () => {
+    const { socket, element, evaluate, readers, report, select, sent, client, group } = versionForm();
+    const before = socket.outbound.length;
+    await select('client', versionPackage('client', '2.3.6'));
+    assert.equal(client.value, '2.3.6');
+    assert.equal(group.value, '2.9.2');
+    assert.equal(element('current-client-version').textContent, '2.3.5');
+    assert.equal(socket.outbound.length, before);
+    assert.equal(readers.length, 0);
+    evaluate("uploadPackage('client')");
+    readers[0].onload({ target: { result: 'data:application/zip;base64,QQ==' } });
+    assert.equal(socket.outbound.at(-1).message.type, 'upload-client-package');
+    evaluate('updateVersions()');
+    socket.receiveMessage({ type: 'upload-client-package-result', data: { success: true } });
+    assert.equal(element('client-package-file').value, '');
+    assert.equal(client.value, '2.3.6');
+    assert.deepEqual(sent(), []);
+    evaluate('updateVersions()');
+    assert.deepEqual(sent(), [{ type: 'update-versions', clientVersion: '2.3.6' }]);
+    await select('group', versionPackage('group', '2.9.3', { stored: true }));
+    report('2.3.6', '2.9.2', 'update-versions-result');
+    assert.equal(group.value, '2.9.3');
+    assert.equal(client.value, '2.3.6');
+    evaluate('updateVersions()');
+    assert.deepEqual(sent()[1], { type: 'update-versions', groupPurchasingVersion: '2.9.3' });
+});
+
+test('版本读取保留手动修改，刷新不覆盖待保存项，换包、清空和退出登录使旧读取失效', async () => {
+    const { select, edit, evaluate, report, sent, client, group, element } = versionForm();
+    const first = select('client', versionPackage('client', '2.3.6'));
+    const last = select('client', versionPackage('client', '2.3.7', { stored: true }));
+    const other = select('group', versionPackage('group', '2.9.3'));
+    edit('group', '2.9.4');
+    evaluate('updateVersions()');
+    assert.deepEqual(sent(), []);
+    await Promise.all([first, last, other]);
+    report('2.3.5', '2.9.2');
+    assert.equal(client.value, '2.3.7');
+    assert.equal(group.value, '2.9.4');
+    assert.match(element('group-package-version').textContent, /2\.9\.3/);
+    await select('client', null);
+    assert.equal(client.value, '2.3.5');
+    const pending = select('client', versionPackage('client', '2.3.8'));
+    evaluate('logout()');
+    await pending;
+    assert.equal(client.value, '');
+    assert.equal(group.value, '');
+    assert.equal(element('client-package-version').textContent, '');
+});
+
+test('版本文件损坏、错包和不支持的浏览器都不残留前一个自动填入值，支持手填', async () => {
+    const { select, edit, evaluate, element, sent, group } = versionForm();
+    for (const invalid of [
+        new File(['bad'], 'ArtifactsGroupPurchasing.zip'),
+        versionPackage('group', '9.9.9', { entry: 'sub/manifest.json' }),
+        versionPackage('group', '9.9.9', { name: 'mojang.zip' }),
+        versionPackage('group', '9.9.9', { body: Buffer.from('{') }),
+        versionPackage('group', 'v2.9.3'),
+        versionPackage('group', '2.' + '1'.repeat(31))
+    ]) {
+        await select('group', versionPackage('group', '2.9.3'));
+        assert.equal(group.value, '2.9.3');
+        await select('group', invalid);
+        assert.equal(group.value, '2.9.2');
+        assert.match(element('group-package-version').textContent, /请选择|手动输入/);
+    }
+    evaluate('DecompressionStream = undefined');
+    await select('group', versionPackage('group', '2.9.3'));
+    assert.match(element('group-package-version').textContent, /手动输入/);
+    edit('group', '2.9.3');
+    evaluate('updateVersions()');
+    assert.deepEqual(sent(), [{ type: 'update-versions', groupPurchasingVersion: '2.9.3' }]);
+});
+
+test('上传期间改选下一包，旧上传结果不清空新选择，上传失败也不自动保存', async () => {
+    const { select, evaluate, element, socket, sent, client } = versionForm();
+    await select('client', versionPackage('client', '2.3.6'));
+    evaluate("uploadPackage('client')");
+    await select('client', versionPackage('client', '2.3.7'));
+    socket.receiveMessage({ type: 'upload-client-package-result', data: { success: true } });
+    assert.equal(element('client-package-file').value, 'mojang.zip');
+    assert.equal(client.value, '2.3.7');
+    evaluate("uploadPackage('client')");
+    socket.receiveMessage({ type: 'upload-client-package-result', data: { success: false } });
+    assert.deepEqual(sent(), []);
+    assert.equal(client.value, '2.3.7');
 });
 
 test('断线前开始读取的上传分片不会在重新认证后进入新连接', () => {

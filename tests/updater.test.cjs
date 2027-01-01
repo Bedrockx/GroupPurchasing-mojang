@@ -14,12 +14,15 @@ const html = fs.readFileSync(path.join(client, 'index.html'), 'utf8');
 const version = require('../client/package.json').version;
 const session = '.mojang-abcdef012345';
 const init = main.slice(main.indexOf('const updateSession ='), main.indexOf('function createWindow()'));
+const minimize = main.slice(main.indexOf("ipcMain.on('minimize-window'"), main.indexOf("app.on('window-all-closed'"));
 const onload = html.slice(html.indexOf('window.onload = function()'), html.indexOf('async function executeFileCommand('));
 
 function launch(options = {}) {
     const writes = [], exits = [], env = { MOJANG_UPDATE_SESSION: options.session ?? session };
     const win = Object.assign(new EventEmitter(), {
         isDestroyed: () => !!options.destroyed,
+        isMinimized: () => !!win.minimized,
+        minimize() { win.minimized = true; },
         loadFile: async file => {
             assert.equal(file, path.join(client, 'index.html'));
             if (options.failLoad) throw new Error('模拟页面加载失败');
@@ -32,25 +35,31 @@ function launch(options = {}) {
             }
         })
     });
-    let waitForStartup;
+    let waitForStartup, requestMinimize;
     const context = vm.createContext({
         app: { getAppPath: () => client, getVersion: () => version, isPackaged: options.packaged ?? true, exit: code => exits.push(code) },
         process: { platform: 'win32', env, pid: 1234 }, path, clientFolder: client, win,
         console: { error() {} }, setTimeout,
-        ipcMain: { handle(channel, handler) {
-            assert.equal(channel, 'wait-client-startup');
-            waitForStartup = handler;
-        } },
+        ipcMain: {
+            handle(channel, handler) {
+                assert.equal(channel, 'wait-client-startup');
+                waitForStartup = handler;
+            },
+            on(channel, handler) {
+                assert.equal(channel, 'minimize-window');
+                requestMinimize = () => handler({sender:win.webContents});
+            }
+        },
         fs: {
             lstatSync: () => ({ isDirectory: () => true, isSymbolicLink: () => !!options.link }),
             writeFileSync: (...args) => writes.push(args),
             existsSync: () => !!options.waiting
         }
     });
-    vm.runInContext(init + '\nclientStartup = loadClientWindow(win)', context);
+    vm.runInContext(init + minimize + '\nlet mainWindow = win; clientStartup = loadClientWindow(win)', context);
     const job = waitForStartup();
     assert.equal(env.MOJANG_UPDATE_SESSION, undefined);
-    return { win, job, writes, exits };
+    return { win, job, writes, exits, requestMinimize };
 }
 
 test('桌面更新等首次绘制、配置和登录页就绪后，只在本次目录内确认一次 PID', async () => {
@@ -70,6 +79,39 @@ test('桌面更新等首次绘制、配置和登录页就绪后，只在本次�
     assert.equal(pid, '1234');
     assert.equal(options.flag, 'wx');
     assert.deepEqual(entry.exits, []);
+});
+
+test('启动最小化让首次绘制先完成，更新器取走回执后才最小化', async () => {
+    const state = { waiting:true };
+    const entry = launch(state);
+    const requested = entry.requestMinimize();
+    await delay(0);
+    assert.equal(entry.win.isMinimized(), false);
+    entry.win.emit('ready-to-show');
+    await delay(0);
+    assert.equal(entry.writes.length, 1);
+    assert.equal(entry.win.isMinimized(), false);
+    state.waiting = false;
+    await requested;
+    assert.equal(entry.win.isMinimized(), true);
+});
+
+test('普通启动立即最小化，更新失败或等待中关闭的窗口不执行最小化', async () => {
+    const normal = launch({session:''});
+    normal.requestMinimize();
+    assert.equal(normal.win.isMinimized(), true);
+    for (const state of [{startup:'版本不符'}, {waiting:true}]) {
+        const entry = launch(state);
+        const requested = entry.requestMinimize();
+        entry.win.emit('ready-to-show');
+        await delay(0);
+        if (state.waiting) {
+            state.destroyed = true;
+            state.waiting = false;
+        }
+        await requested;
+        assert.equal(entry.win.isMinimized(), false);
+    }
 });
 
 test('更新器未取走回执时，渲染进程单独崩溃也会让新客户端退出', async () => {

@@ -25,7 +25,7 @@ node .\packaging\pack.cjs
 
 `mojang.zip` 的根目录直接包含 `resources/app.asar`、`resources/mojang-process-query.exe`、`updater.ps1` 和 `modelUser/`。更新器会将这些文件安装到已有客户端目录，复用原来的 `mojang.exe` 和运行库。首次安装请使用上方的完整包。
 
-上传完成后，在管理页填写脚本输出的桌面版本和团购版本。重新打包会替换上传目录中的上一批发布文件。Git 忽略整个 `packaging/out/`。
+选包后，管理页在本地读取包内版本号，自动填入对应的输入框，也可以手动修改。若读取失败，请按打包脚本的输出手动填写。上传成功后，核对版本号并点击“保存版本号”。选包和上传不会自动保存版本号。重新打包会替换上传目录中的上一批发布文件。Git 忽略整个 `packaging/out/`。
 
 ## 从旧版升级
 
