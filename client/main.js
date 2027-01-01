@@ -896,7 +896,10 @@ async function closeLocalProcess(name, verifyOnly = false, expectedPid, requeste
   async function query(verify) {
     const phase = verify ? '退出复核' : '首次查询';
     const reason = verify ? 'VERIFY' : 'QUERY';
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    // 只有发过关闭命令后持续未确认，才延长只读复核。独立检查仍只补查一次。
+    const waits = verify && !verifyOnly ? [1000, 2000, 4000] : [1000];
+    let canRetryExit = verify;
+    for (let attempt = 1; attempt <= waits.length + 1; attempt++) {
       const start = processClock();
       const timeout = Math.min(PROCESS_TIMEOUT, remaining());
       const result = timeout > 0
@@ -906,12 +909,14 @@ async function closeLocalProcess(name, verifyOnly = false, expectedPid, requeste
       const late = result.timeout || remaining() < 0;
       logStage('系统快照' + phase, verify ? ++verifyCount : attempt, start,
         late ? '超时' : snapshot ? '确认 ' + snapshot.size + ' 个进程' : result.error || '结果无效', late || !snapshot);
-      // 进程退出时，系统可能仍列出它，但已无法核对归属或启动时间。只给退出复核一次延迟重查。
-      const retryExit = verify && result.unconfirmed && !late;
-      if ((late || retryExit) && attempt === 1 && remaining() > 0) {
+      // 关闭返回成功时，进程仍可能处于退出中。只对连续的未确认结果退避，不混用超时补查。
+      if (late) canRetryExit = false;
+      const waitMs = canRetryExit && result.unconfirmed ? (waits[attempt - 1] ?? 0) : 0;
+      const retryTimeout = late && attempt === 1;
+      if ((retryTimeout || waitMs > 0) && remaining() > waitMs) {
         queryRetried = true;
         if (validate && !await validate(true, remaining())) return { cancelled: true };
-        if (retryExit) await new Promise(resolve => setTimeout(resolve, Math.min(1000, Math.max(0, remaining()))));
+        if (waitMs) await new Promise(resolve => setTimeout(resolve, Math.min(waitMs, Math.max(0, remaining()))));
         continue;
       }
       if (late) return failure(reason + '_TIMEOUT', phase + '超时');

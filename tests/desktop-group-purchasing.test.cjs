@@ -872,7 +872,7 @@ test('主进程仅按目标名筛选当前用户，退出码异常先确认、�
       path, app:{isPackaged:true}, process: { pid:101, resourcesPath:'客户端 目录/resources', env:{USERNAME:'模拟用户'} }, performance:{now:()=>now},
       ipcMain: {handle(_channel, handler){close = handler;}},
       writeClientLog: (_level, msg) => logs.push(msg),
-      setTimeout(fn, ms) { assert.ok(ms >= 0 && ms <= 1000); waits.push(ms); now += ms; fn(); },
+      setTimeout(fn, ms) { assert.ok(ms >= 0 && ms <= 4000); waits.push(ms); now += ms; fn(); },
       execFile(file, args, options, done) {
         const command = path.basename(file);
         calls.push(command);
@@ -931,9 +931,28 @@ test('主进程仅按目标名筛选当前用户，退出码异常先确认、�
     assert.deepEqual(goneAfterExit.killed,[['201']]);
     assert.match(goneAfterExit.logs.join(' '),/进程归属或启动时间未确认.*退出复核 第 2 次.*确认 0 个/);
   }
-  assert.deepEqual((await simulate([bgi,{code:5},{code:5}],[0],'BGI_VERIFY_FAILED')).killed,[['201']]);
+  // 2.3.5 的定时调度：关闭成功后两次都未确认。后续空表为模拟对照，真实日志到手动重试才再次查询。
+  const uncertain = {code:5};
+  const delayed = await simulate([bgi,uncertain,uncertain,empty],[0],null,'YuanShen.exe',[74,606,72,55,47]);
+  assert.deepEqual(delayed.waits,[1000,2000]);
+  assert.deepEqual(delayed.killed,[['201']]);
+  const lastCheck = await simulate([bgi,uncertain,uncertain,uncertain,empty],[0]);
+  assert.deepEqual(lastCheck.waits,[1000,2000,4000]);
+  assert.deepEqual(lastCheck.killed,[['201']]);
+  const failed = await simulate([bgi,uncertain,uncertain,uncertain,uncertain],[0],'BGI_VERIFY_FAILED');
+  assert.deepEqual(failed.waits,[1000,2000,4000]);
+  assert.deepEqual(failed.killed,[['201']]);
+  const short = await simulate([bgi,uncertain,uncertain],[0],'BGI_VERIFY_FAILED','BetterGI.exe',[4800,4800,2400,1500]);
+  assert.deepEqual(short.waits,[1000]);
+  assert.deepEqual(short.limits,[5000,5000,5000,2000]);
+  for (const current of [other,'OK:101:1:201:11']) {
+    const changed = await simulate([bgi,uncertain,uncertain,current],[0],'BGI_CHANGED');
+    assert.deepEqual(changed.killed,[['201']]);
+  }
   assert.deepEqual((await simulate([bgi,{code:5},other],[0],'BGI_CHANGED')).killed,[['201']]);
   assert.deepEqual((await simulate([bgi,{code:4}],[0],'BGI_VERIFY_FAILED')).waits,[]);
+  assert.deepEqual((await simulate([bgi,'超时',uncertain],[0],'BGI_VERIFY_FAILED')).waits,[]);
+  assert.deepEqual((await simulate([bgi,uncertain,'超时'],[0],'BGI_VERIFY_TIMEOUT')).waits,[1000]);
   for (const invalid of ['私有清单','OK:102:0:', 'OK:101:1:', 'OK:101:2:201:10,201:10', 'OK:101:1:201:1100,201:100', 'OK:101:1:0:10']) {
     await simulate([invalid], [], 'BGI_QUERY_FAILED');
   }
@@ -1338,6 +1357,37 @@ for (const early of [false,true]) {
     }
   });
 }
+
+test('锄地调度关闭原神后连续两次未确认，第三次查空才启动，换实例或撤销不启动', async () => {
+  await Promise.all(['已退出','已更换','已撤销'].map(async mode => {
+    const mock = processHandoffDesktop();
+    const {d} = mock;
+    mock.pids.delete('BetterGI.exe');
+    let gameQueries = 0;
+    mock.onQuery = name => {
+      if (name !== 'YuanShen.exe') return;
+      gameQueries++;
+      if (gameQueries === 2 || gameQueries === 3) {
+        if (gameQueries === 3 && mode === '已撤销') setImmediate(() => d.run('schedules = []'));
+        return '未确认';
+      }
+      if (gameQueries === 4 && mode === '已更换') mock.pids.set(name,'409');
+    };
+    await d.run(`
+      document.getElementById('close-genshin-checkbox').checked = true;
+      schedules = [{id:'farm', name:'锄地', trigger:{type:'cron'}, action:{type:'start-dragon',config:{configName:'锄地'}}}];
+      executeSchedule(schedules[0]);
+    `);
+    const launch = d.run('activeDragonLaunch');
+    if (mode === '已退出') await launch;
+    else await assert.rejects(launch, {reasonCode:mode === '已更换' ? 'GAME_CHANGED' : 'CONFIG_CHANGED'});
+    await new Promise(setImmediate);
+    assert.equal(gameQueries,4);
+    assert.deepEqual(mock.actions,mode === '已退出' ? ['关301','开202'] : ['关301']);
+    if (mode === '已退出') assert.equal(mock.queries.at(-1),'双目标');
+    if (mode === '已更换') assert.equal(mock.pids.get('YuanShen.exe'),'409');
+  }));
+});
 
 test('退出瞬间未确认只补查，旧实例退出后才能启动，持续失败或换实例不启动也不重排', async () => {
   await Promise.all(['已退出','仍未确认','已更换'].map(async mode => {
