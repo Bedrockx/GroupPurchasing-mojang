@@ -3217,6 +3217,13 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             const inflight = new Map();
             const samePath = (a,b) => String(a).replace(/\\/g,'/').toLowerCase() === String(b).replace(/\\/g,'/').toLowerCase();
             const storage = 'mojang-jar-v1';
+            // 退出账号时撤销自动任务，已签收的激活与获得事件按原账号独立保留到服务端回执。
+            const reportKey = () => 'pendingJarReports:' + accountId;
+            const pendingReports = () => JSON.parse(localStorage.getItem(reportKey()) || '[]');
+            function saveReports(reports) {
+                if (reports.length) localStorage.setItem(reportKey(), JSON.stringify(reports));
+                else localStorage.removeItem(reportKey());
+            }
             const current = task => task && task === saved.task && task.owner === accountId &&
                 task.rideId === currentRideIdentifier && task.folder === getBgiFolderPath() && isScheduleCurrent(task.schedule);
             const busy = () => current(saved.task) && !saved.task.returned && Date.now() < saved.task.deadline;
@@ -3253,7 +3260,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
 
             function begin(ride) {
                 if (!window.electronAPI?.jarInbox) return;
-                saved = { owner:accountId, reports:saved.reports, seen:saved.seen };
+                saved = { owner:accountId, seen:saved.seen };
                 nextPoll = 0;
                 const info = { rideId:ride.rideId, uid:String(ride.uid), schedule:ride.schedule, created:Date.now(), protectedUntil:dragonProtectedUntil };
                 if (ride.roomType === 'jar') {
@@ -3313,9 +3320,9 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             }
 
             function queueReport(report, task) {
-                saved.reports ||= [];
-                if ((!task || task.proofId !== report.requestId) && !saved.reports.some(r => r.requestId === report.requestId)) {
-                    saved.reports.push(report);
+                const reports = pendingReports();
+                if ((!task || task.proofId !== report.requestId) && !reports.some(r => r.requestId === report.requestId)) {
+                    saveReports([...reports, report]);
                     if (task) task.proofId = report.requestId;
                 }
                 persist();
@@ -3406,8 +3413,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 const { task, row, report } = meta;
                 if (result.retry || result.reason === '等待四端启动') return;
                 if (report) {
-                    if (saved.reports) saved.reports = saved.reports.filter(r=>r.requestId !== result.requestId);
-                    persist();
+                    saveReports(pendingReports().filter(r=>r.requestId !== result.requestId));
                     addLog(result.ok ? (report.action === 'activate' ? '至冬激活已登记' : '盗罐获得证据已签收') : result.reason,
                         result.ok ? 'info' : 'warning');
                     return;
@@ -3558,7 +3564,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                         catch (error) { if (!(error instanceof SyntaxError)) throw error; }
                     }
                     if (generation !== loginGeneration) return;
-                    for (const report of saved.reports || []) send(report,{report});
+                    for (const report of pendingReports()) send(report,{report});
                     const task = saved.task;
                     if (task && !current(task)) cancel(task.rideId);
                     if (current(task)) {

@@ -3816,6 +3816,7 @@ async function jarDesktop({storage=new Map(),host=false,reverse=false,restore=fa
         jarClient.restore();
         const endProtection=()=>{dragonTimer=timerType=null;resetPreparedRide();};
         const stored=()=>JSON.parse(localStorage.getItem('mojang-jar-v1'));
+        const pendingJarReports=()=>JSON.parse(localStorage.getItem('pendingJarReports:'+accountId)||'[]');
     `);
     if(reverse) d.run('schedules.reverse()');
     if(!restore) {
@@ -3964,11 +3965,11 @@ test('盗罐脚本回执精确对应原文件，旧车不出证，断网证据�
     const proof={...d.fields(),requestId:'证据一',action:'proof',source:'obtained',route:'winter-1',item:'游医的药壶',stage:1};
     d.put('jar-proof.json',{...proof,rideId:'旧车'});
     await d.cycle();
-    assert.equal(d.run('stored().reports?.length || 0'),0);
+    assert.equal(d.run('pendingJarReports()?.length || 0'),0);
     d.put('jar-proof.json',proof);
     await d.cycle();
     assert.equal(d.rows.size,0);
-    assert.equal(d.run('stored().reports.length'),1);
+    assert.equal(d.run('pendingJarReports().length'),1);
     d.run('isLoggedIn=socket.connected=true');
     await d.cycle();
     const sent=d.sent.find(r=>r.action==='proof');
@@ -3978,7 +3979,7 @@ test('盗罐脚本回执精确对应原文件，旧车不出证，断网证据�
     d.advance(5000);
     await d.cycle();
     assert.equal(d.sent.filter(r=>r.action==='proof').length,2);
-    assert.equal(d.run('stored().reports.length'),0);
+    assert.equal(d.run('pendingJarReports().length'),0);
 });
 
 test('盗罐主进程按清单隔离目录、同 UID 调度与团购更新，接管按内部名称校验并保留原车关停回执',async t=>{
@@ -4065,12 +4066,12 @@ test('盗罐离场和完成请求先保存待报，换车不串报，重新连�
         for(const wrong of [{rideId:'上车'},{channel:'上车'},{uid:'100000009'}]) {
             row({...proof,...wrong});
             await d.cycle();
-            assert.equal(d.run('stored().reports?.length || 0'),0);
+            assert.equal(d.run('pendingJarReports()?.length || 0'),0);
         }
         row(proof);
         await d.cycle();
         await d.cycle();
-        assert.equal(d.run('stored().reports.length'),1);
+        assert.equal(d.run('pendingJarReports().length'),1);
         assert.equal(d.rows.size,1);
         assert.equal(d.sent.length,0);
         const again=await jarDesktop({storage,restore:true});
@@ -4089,6 +4090,43 @@ test('盗罐离场和完成请求先保存待报，换车不串报，重新连�
         again.advance(5000);
         await again.cycle();
         assert.equal(again.sent.filter(r=>r.action==='proof').length,1);
-        assert.equal(again.run('stored().reports.length'),0);
+        assert.equal(again.run('pendingJarReports().length'),0);
+    }
+});
+
+test('盗罐激活与证据在服务端要求重试后退出或切号，只在原号恢复，保留时间和事件号',async()=>{
+    for(const mode of ['主动退出','切号','重新打开']) {
+        const storage=new Map(), d=await jarDesktop({storage});
+        const proof={...d.fields(),action:'proof',requestId:'证据一',stage:2,source:'obtained',route:'winter-1',item:'游医的药壶'};
+        const active={action:'activate',requestId:'激活一',uid:proof.uid,source:'jar',route:'winter-1',success:true,start:1000,end:2000};
+        d.put('jar-proof.json',proof);
+        d.put('jar-activation.json',active);
+        await d.cycle();
+        assert.equal(d.rows.size,0);
+        const getReports=view=>view.sent.filter(r=>['proof','activate'].includes(r.action));
+        const original=getReports(d);
+        assert.equal(original.length,2);
+        for(const item of original) await d.reply(item,{retry:true});
+        d.sent.length=0;
+        if(mode==='主动退出'||mode==='重新打开') {
+            d.run("const socketMock=socket;socket=null; document.getElementById('main-container').classList.add=()=>{}; document.getElementById('login-container').classList.remove=()=>{}; logout();socket=socketMock");
+        } else {
+            d.run("bindCommandAccount('乙');fileWatcherState.isRunning=true;jarClient.restore()");
+            await d.cycle();
+            assert.equal(getReports(d).length,0);
+            assert.equal(d.run('pendingJarReports().length'),0);
+        }
+        assert.equal(storage.has('mojang-jar-v1'),false);
+        const again=mode==='重新打开'?await jarDesktop({storage,restore:true}):d;
+        if(again===d) d.run("bindCommandAccount('甲');isLoggedIn=socket.connected=fileWatcherState.isRunning=true;jarClient.restore()");
+        await again.cycle();
+        assert.deepEqual(JSON.parse(JSON.stringify(getReports(again))),JSON.parse(JSON.stringify(original)));
+        assert.equal(again.run('jarClient.busy()||false'),false);
+        assert.equal(again.sent.some(item=>item.action==='poll'),false);
+        for(const report of getReports(again)) await again.reply(report);
+        assert.equal(again.run('pendingJarReports().length'),0);
+        const resumed=await jarDesktop({storage,restore:true});
+        await resumed.cycle();
+        assert.equal(getReports(resumed).length,0);
     }
 });
