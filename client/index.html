@@ -1419,21 +1419,24 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                     </div>
                     <div class="form-group">
                         <label for="online-uid">UID：</label>
-                        <input type="text" id="online-uid" placeholder="请输入UID">
+                        <input type="text" id="online-uid" onchange="syncJarOptions()" placeholder="请输入UID">
                     </div>
                     <div class="form-group">
                         <label for="online-room">选择房间：</label>
-                        <select id="online-room">
+                        <select id="online-room" onchange="syncJarOptions(true)">
                             <option value="大澡堂">大澡堂</option>
                         </select>
                     </div>
                     <div class="online-options">
                         <div>
-                            <label for="not-host">不当房主：</label>
+                            <label id="not-host-label" for="not-host">不当房主：</label>
                             <input type="checkbox" id="not-host">
                         </div>
                         <button class="button button-success" onclick="goOnline()" id="online-button">上线</button>
                     </div>
+                    <small id="jar-quota" hidden></small>
+                    <small id="jar-status" role="status"></small>
+                    <button type="button" class="button" id="jar-cancel" onclick="jarClient.cancelHandoff()" hidden>取消地主接管</button>
                     <p id="ride-problem" role="alert" hidden></p>
                 </div>
                 <!-- 已上线列表 -->
@@ -1581,6 +1584,11 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                             <option value="completed">已完成</option>
                             <option value="collecting">炸车收证中</option>
                             <option value="waiting_for_ready">等待中</option>
+                            <option value="jar-entering">盗罐 · 接人中</option>
+                            <option value="jar-running">盗罐 · 跑图中</option>
+                            <option value="jar-leaving">盗罐 · 等待离场</option>
+                            <option value="jar-cancelled">盗罐 · 入场取消</option>
+                            <option value="jar-reporting">盗罐 · 等待补报</option>
                             <option value="crashed">已炸车</option>
                             <option value="cancelled">已取消</option>
                         </select>
@@ -1827,6 +1835,10 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 <div id="trigger-ride-config" style="display: none;">
                     <h4>触发发车配置</h4>
                     <div class="form-group">
+                        <label for="ride-type">房间类型</label>
+                        <select id="ride-type"><option value="group">团购</option><option value="jar">盗罐</option></select>
+                    </div>
+                    <div class="form-group">
                         <label for="ride-username">名称：</label>
                         <input type="text" id="ride-username" placeholder="请输入名称">
                     </div>
@@ -1872,12 +1884,12 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                     </div>
                     <div class="form-group">
                         <label for="schedule-online-room">选择房间：</label>
-                        <select id="schedule-online-room">
+                        <select id="schedule-online-room" onchange="syncJarOptions(true)">
                             <option value="大澡堂">大澡堂</option>
                         </select>
                     </div>
                     <div class="form-group">
-                        <label for="online-not-host">不当房主：</label>
+                        <label id="online-not-host-label" for="online-not-host">不当房主：</label>
                         <input type="checkbox" id="online-not-host">
                     </div>
                 </div>
@@ -1944,6 +1956,10 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 <div>
                     <label for="modal-dragon">5. 包含联机js的一条龙（默认为“联机团购”）</label>
                     <input type="text" id="modal-dragon" value="联机团购">
+                </div>
+                <div>
+                    <label for="modal-jar-room">6. 盗罐房间（可选，留空保持原流程）</label>
+                    <input type="text" id="modal-jar-room" placeholder="填写房名后加入盗罐和联机等待循环">
                 </div>
                 <div class="dialog-actions">
                     <button type="button" class="button" onclick="closePresetModal()">取消</button>
@@ -2312,6 +2328,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                     accountId: account,
                     isAdminLogin: false,
                     supportsRidePrecheck: typeof window.electronAPI?.checkRideSetup === 'function',
+                    jarProtocol: window.electronAPI?.jarInbox ? 1 : 0,
                     connectionName: connectionName,
                     version: VERSION
                 });
@@ -2359,6 +2376,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                             username: user.username,
                             uid: user.uid,
                             room: user.room,
+                            ...jarIdentity(user),
                             memberOnly: user.memberOnly,
                             notHost: user.notHost || false
                         }));
@@ -2428,6 +2446,10 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                     // 先设置socket消息监听器
                     socket.on('message', function(data) {
                         if (socket !== loginSocket || !isLoggedIn) return;
+                        if (data.type === 'jar-result') {
+                            jarClient.reply(data).catch(error => addLog('盗罐回执失败 ' + error.message, 'error'));
+                            return;
+                        }
                         if (data.type === 'report-ack') {
                             handleReportAck(data);
                         } else if (data.type === 'account-state') {
@@ -2495,9 +2517,12 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                                     }
                                 }
                             });
+                            syncJarOptions();
                         } else if (data.type === 'rooms-status') {
                             
                             const rooms = data.data;
+                            roomCatalog = rooms;
+                            syncJarOptions(true);
                             updateRoomsDisplay(rooms);
                             
                             // 同时更新已上线用户列表
@@ -2706,6 +2731,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                     uid: user.uid,
                     room: user.room,
                     username: user.username,
+                    ...jarIdentity(user),
                     memberOnly: user.memberOnly,
                     notHost: user.notHost,
                     operatorAccountId: accountId
@@ -3029,6 +3055,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                         username: username,
                         uid: uid,
                         room: room,
+                        ...jarIdentity(params),
                         memberOnly: typeof params.memberOnly === 'boolean' ? params.memberOnly : undefined,
                         rideIdentifier: params.rideIdentifier || undefined,
                         autoOnlineRequestId,
@@ -3065,7 +3092,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
 
                     // 调用启动一条龙函数
                     document.getElementById('dragon-name').value = dragonName;
-                    if (!addDragonTask(dragonName.trim(), false, { schedule })) throw new Error('联机保护或现有任务阻止启动一条龙');
+                    if (!addDragonTask(dragonName.trim(), false, { schedule, groupRide:params.rideIdentifier })) throw new Error('联机保护或现有任务阻止启动一条龙');
                     break;
                 }
 
@@ -3162,7 +3189,10 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                     document.getElementById('online-username').value = config.username;
                     document.getElementById('online-uid').value = config.uid;
                     document.getElementById('online-room').value = config.room || '大澡堂';
-                    document.getElementById('not-host').checked = config.notHost || false;
+                    if ((config.roomType === 'jar') !== (roomCatalog[config.room]?.type === 'jar') ||
+                        (config.roomType === 'jar' && typeof config.hostOnly !== 'boolean')) return result(false, '请确认当前房间玩法和跟跑设置');
+                    syncJarOptions();
+                    document.getElementById('not-host').checked = config.roomType === 'jar' ? config.hostOnly : config.notHost || false;
                     if (!document.getElementById('online-room').value) return result(false, '配置的房间不可用');
                     const sent = Boolean(goOnline());
                     return result(sent, sent ? '已提交上线申请' : '上线申请未发送');
@@ -3181,6 +3211,418 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
         }
 
         // 启动文件监听（轮询方式）
+        // 盗罐内置通信只处理自己的目录。按账号保留待确认报告和待执行的一条龙。
+        const jarClient = (() => {
+            let saved = {}, timer, processing = false, nextPoll = 0;
+            const inflight = new Map();
+            const samePath = (a,b) => String(a).replace(/\\/g,'/').toLowerCase() === String(b).replace(/\\/g,'/').toLowerCase();
+            const storage = 'mojang-jar-v1';
+            const current = task => task && task === saved.task && task.owner === accountId &&
+                task.rideId === currentRideIdentifier && task.folder === getBgiFolderPath() && isScheduleCurrent(task.schedule);
+            const busy = () => current(saved.task) && !saved.task.returned && Date.now() < saved.task.deadline;
+            const validPlan = plan => plan && plan === saved.plan && plan.owner === accountId &&
+                (!plan.rideId || plan.rideId === currentRideIdentifier) && plan.folder === getBgiFolderPath() &&
+                (!plan.fromJar || current(saved.task)) && isScheduleCurrent(plan.schedule) && isScheduleCurrent(plan.origin) && !launchRecovery && Date.now() < plan.until;
+
+            function persist() {
+                localStorage.setItem(storage, JSON.stringify(saved));
+            }
+
+            function stop() {
+                clearTimeout(timer);
+                inflight.clear();
+                nextPoll = 0;
+                saved = {};
+                try { localStorage.removeItem(storage); } catch {}
+            }
+
+            function restore() {
+                if (!window.electronAPI?.jarInbox || !accountId) return;
+                try {
+                    const previous = JSON.parse(localStorage.getItem(storage) || 'null');
+                    if (previous?.owner === accountId && saved.owner !== accountId) {
+                        saved = previous;
+                        currentRideIdentifier ||= saved.task?.rideId || saved.plan?.rideId || '';
+                        if (saved.task?.handoff === 'starting' || saved.plan?.starting && saved.plan.dragonName)
+                            addLog('上次一条龙启动回执未确认，请手工核实，暂不重复执行', 'warning');
+                    }
+                } catch { addLog('盗罐恢复记录读取失败', 'warning'); }
+                saved.owner = accountId;
+                wake();
+            }
+
+            function begin(ride) {
+                if (!window.electronAPI?.jarInbox) return;
+                saved = { owner:accountId, reports:saved.reports, seen:saved.seen };
+                nextPoll = 0;
+                const info = { rideId:ride.rideId, uid:String(ride.uid), schedule:ride.schedule, created:Date.now(), protectedUntil:dragonProtectedUntil };
+                if (ride.roomType === 'jar') {
+                    saved.task = { ...info, owner:accountId, roomType:'jar', channel:ride.channel, key:ride.readyReply.placeholderKey,
+                        folder:ride.folder, jsFolder:ride.jsFolder, hostOnly:ride.host && ride.hostOnly, deadline:Date.now()+5400000 };
+                } else saved.group = info;
+                persist();
+                wake();
+            }
+
+            function cancel(rideId) {
+                if (!rideId || saved.task?.rideId === rideId) delete saved.task;
+                if (!rideId || saved.plan?.rideId === rideId) delete saved.plan;
+                if (!rideId || saved.group?.rideId === rideId) delete saved.group;
+                if (saved.owner) persist();
+                render();
+            }
+
+            function render(result) {
+                const label = document.getElementById('jar-status');
+                const task = saved.task;
+                if (result?.jar && current(task)) {
+                    const j = result.jar;
+                    if (task.settled && !['ended','cancelled'].includes(j.phase)) return;
+                    task.phase = j.phase;
+                    task.step = j.stages?.length || 0;
+                    task.deadline = Math.min(task.deadline, j.expires || task.deadline);
+                    task.count = result.count;
+                    task.preview = !j.scoring;
+                    task.ended = !['running','entering','leaving'].includes(j.phase);
+                    if (task.handoff === 'holding' && j.handoff === 'registered' && j.phase === 'running')
+                        remote(task,'handoff',{state:'closed'});
+                    task.settled = j.phase === 'ended' || j.phase === 'cancelled';
+                    persist();
+                }
+                if (!label) return;
+                const phase = { entering:'接人中', running:'第 ' + (task?.step || 1) + '/7 段', leaving:'等待离场',
+                    reporting:'等待补报', ended:'已结束', cancelled:'入场取消' };
+                label.textContent = current(task) ? ['盗罐', task.hostOnly ? '地主不跟跑' : '跟跑',
+                    phase[task.phase] || '准备中', ({holding:'已接管',taking:'正在接管',starting:'启动待核实',fallback:'未接管，由脚本留守',failed:'后续启动失败',cancelled:'已取消接管'})[task.handoff] || '',
+                    '今日 ' + (task.count ?? 0) + '/6', task.preview ? '试运行' : ''].filter(Boolean).join(' · ') : '';
+                const cancelButton = document.getElementById('jar-cancel');
+                if (cancelButton) cancelButton.hidden = !(current(task) && !task.returned && task.hostOnly && task.dragonName);
+            }
+
+            function send(payload, meta = {}) {
+                if (!isLoggedIn || !socket?.connected) return;
+                const id = payload.requestId || crypto.randomUUID();
+                const prior = inflight.get(id);
+                if (prior && Date.now() < prior.until) return;
+                inflight.set(id, { ...meta, payload, owner:accountId, until:Date.now()+4000 });
+                socket.emit('message', { ...payload, type:'jar', requestId:id });
+            }
+
+            function remote(task, action, extra, meta) {
+                if (current(task)) send({ uid:task.uid, rideId:task.rideId, key:task.key, action, ...extra },{...meta,task});
+            }
+
+            async function accept(row, generation) {
+                const { file, name, folder, source, content, modified, id } = row;
+                const task = saved.task;
+                const payload = JSON.parse(content.replace(/^\uFEFF/,''));
+                const consume = () => window.electronAPI.consumeCommand(file, id);
+                const active = () => generation === loginGeneration && accountId && saved.owner === accountId;
+                const uid = String(payload.uid || '');
+                if (!active()) return;
+                if (modified < commandAccountSince) return consume();
+                // 发车启动回执落地前，不能把刚启动的脚本声明当作旧车丢弃。
+                if (preparedRide?.roomType === 'jar' && preparedRide.launching && !preparedRide.launchResult &&
+                    samePath(folder,preparedRide.jsFolder)) return;
+                const matches = data => current(task) && samePath(task.jsFolder, folder) &&
+                    data?.channel === task.channel && data.uid === task.uid && data.rideId === task.rideId;
+                if (name === 'command.json') {
+                    const {command,params} = payload;
+                    if (!matches(params) || !payload['mojiang-command']) return consume();
+                    if (command === 'jar-declare' && task.hostOnly) task.dragonName = String(params.dragonName || '').trim();
+                    if (command === 'jar-ready' && task.hostOnly && task.dragonName && !task.handoff && Number.isFinite(params.startedAt) && params.startedAt >= task.created && params.startedAt <= Date.now()) {
+                        task.startedAt = params.startedAt;
+                        task.handoff = 'registering';
+                    }
+                    if (command === 'jar-returned' && !['holding','starting','started'].includes(task.handoff)) {
+                        task.returned = true;
+                        task.returnedAt = Date.now();
+                        resumePendingDragonTask();
+                    }
+                    persist();
+                    await consume();
+                    render();
+                    return;
+                }
+
+                if (!payload.requestId || !/^\d{8,10}$/.test(uid)) return consume();
+                if (name === 'jar-activation.json' || name === 'jar-proof.json') {
+                    const proof = name === 'jar-proof.json';
+                    if (proof ? !matches(payload) : !schedules.some(s => s.trigger?.type === 'trigger-ride' &&
+                        s.trigger.config?.roomType === 'jar' && (source === 'bulk' || samePath(s.action?.config?.jsFolder,folder)) && String(s.trigger.config.uid) === uid)) {
+                        addLog('盗罐报告与本机 UID 或车次不符，未上报', 'warning');
+                        return consume();
+                    }
+                    const { requestId, item, stage, route, success, start, end } = payload;
+                    saved.reports ||= [];
+                    if (!saved.reports.some(r => r.requestId === requestId)) {
+                        saved.reports.push(proof ? { requestId, action:'proof', uid, rideId:task.rideId, key:task.key, stage,
+                            route, item, source:payload.source } : { requestId, action:'activate', uid, route, success, source, start, end });
+                    }
+                    persist();
+                    return consume();
+                }
+
+                if (name !== 'jar-request.json') return;
+                const query = payload.action === 'query';
+                if (!query && !matches(payload)) return consume();
+                if (query && !schedules.some(s => s.trigger?.type === 'trigger-ride' && s.trigger.config?.roomType === 'jar' &&
+                    samePath(s.action?.config?.jsFolder,folder) && String(s.trigger.config.uid) === uid))
+                    return respondFile(row,{requestId:payload.requestId,uid,ok:false,reason:'请先配置对应 UID 的盗罐发车调度'});
+                if (query) send({uid, action:'query',requestId:payload.requestId},{row});
+                else remote(task, payload.action, {...payload,key:task.key}, {row});
+            }
+
+            async function respondFile(row, response) {
+                const { file, id, folder } = row;
+                if ((await window.electronAPI.readCommand(file))?.id !== id) return;
+                const { key, ...safe } = response;
+                await new Promise((resolve,reject) => window.electronAPI.writeFile(folder + '/jar-response.json',
+                    JSON.stringify(safe), (error,ok) => error || !ok ? reject(Error(error || '写入失败')) : resolve()));
+                await window.electronAPI.consumeCommand(file,id);
+            }
+
+            async function reply(result) {
+                const meta = inflight.get(result.requestId);
+                if (!meta || meta.owner !== accountId || meta.payload.uid !== result.uid || meta.payload.rideId !== result.rideId) return;
+                inflight.delete(result.requestId);
+                const { task, row, report } = meta;
+                if (result.retry || result.reason === '等待四端启动') return;
+                if (report) {
+                    if (saved.reports) saved.reports = saved.reports.filter(r=>r.requestId !== result.requestId);
+                    persist();
+                    addLog(result.ok ? (report.action === 'activate' ? '至冬激活已登记' : '盗罐获得证据已签收') : result.reason,
+                        result.ok ? 'info' : 'warning');
+                    return;
+                }
+                if (task && !current(task)) return;
+                if (meta.plan) {
+                    const plan = meta.plan;
+                    if (!validPlan(plan) || !plan.online || !plan.accepted || busy() || preparedRide) return;
+                    if (!result.ok || (!result.host && !result.member)) {
+                        plan.online = false;
+                        addLog((result.reason || '本次没有可用的盗罐身份') + '，跳过上线，日常照常执行','info');
+                    } else if (dispatchFileCommand('online',plan.params,true,1,plan.schedule)) plan.online = false;
+                    persist();
+                    updateOnlineList();
+                    wake();
+                    return;
+                }
+                if (meta.query) {
+                    const label = document.getElementById('jar-quota');
+                    if (label && meta.query === document.getElementById('online-uid').value.trim() && result.ok)
+                        label.textContent = '今日 ' + result.count + '/6 · ' + (result.used ? '已当地主' : result.activated ? '已激活' : '未激活') +
+                            ' · ' + (result.member ? '可当队员' : '不可当队员');
+                    return;
+                }
+                if (task && result.ok) render(result);
+                if (row) await respondFile(row,result);
+                if (meta.register && result.canClose && !task.returned && !task.ended && task.handoff === 'registering' && Date.now()-task.startedAt < 45000) {
+                    task.handoff = 'taking';
+                    persist();
+                    await take(task);
+                }
+            }
+
+            let taking = false;
+            async function take(task) {
+                if (taking || !current(task) || task.handoff !== 'taking') return;
+                taking = true;
+                try {
+                    if (!await window.electronAPI.takePlaceholder(task)) throw Error('本车 BGI 关闭未确认');
+                    if (!current(task) || task.handoff !== 'taking') return;
+                    task.handoff = 'holding';
+                    persist();
+                    remote(task,'handoff',{state:'closed'});
+                    render();
+                } catch (error) {
+                    if (!current(task) || task.handoff !== 'taking') return;
+                    task.handoff = 'fallback';
+                    persist();
+                    remote(task,'handoff',{state:'fallback'});
+                    addLog('地主交接未确认，请检查 BGI，存活脚本将继续留守。' + error.message, 'warning');
+                } finally { taking = false; }
+            }
+
+            // 团购的“联机后”仅在带本车标识的一条龙确实启动后建立来源。
+            function groupStarted(rideId) {
+                if (rideId && saved.group?.rideId === rideId && currentRideIdentifier === rideId) {
+                    saved.group.after = Date.now();
+                    persist();
+                } else delete saved.group;
+            }
+
+            async function batch(file, snapshot, command, schedule, isCurrent) {
+                const params = command.params;
+                if (!isCurrent()) return false;
+                const generation = loginGeneration;
+                if (snapshot.modified < desktopStartedAt && command.batchId !== saved.plan?.batchId)
+                    return window.electronAPI.consumeCommand(file,snapshot.id);
+                if (typeof params.hostOnly !== 'boolean' || !command.batchId || !params.username || !params.room || !/^\d{8,10}$/.test(params.uid) ||
+                    !isScheduleCurrent(schedule)) throw Error('盗罐上线指令不完整');
+                if (!saved.seen?.includes(command.batchId)) {
+                    const setup = rideSetup(params.username,params.uid,'jar');
+                    // 两个文件由不同的监听器读取，批次可以先于本车的回单人通知到达。
+                    const task = current(saved.task) && !saved.task.used && saved.task.uid === String(params.uid) &&
+                        saved.task.created <= snapshot.modified && snapshot.modified < saved.task.deadline &&
+                        (!saved.task.returnedAt || snapshot.modified < saved.task.returnedAt + FILE_CONTROL_TTL) ? saved.task : null;
+                    const group = saved.group;
+                    const linked = group?.after && group.uid === String(params.uid) && group.rideId === currentRideIdentifier &&
+                        snapshot.modified >= group.after && Date.now()-group.after < 5400000 && isScheduleCurrent(group.schedule);
+                    const rideId = task?.rideId || (linked ? group.rideId : '');
+                    const owner = accountId;
+                    saved.owner = owner;
+                    saved.plan = { owner, rideId, fromJar:!!task, protectedUntil:task?.protectedUntil || (linked ? group.protectedUntil : 0),
+                        batchId:command.batchId, queryId:crypto.randomUUID(), folder:getBgiFolderPath(), schedule, origin:setup.schedule,
+                        params:{ ...params, rideIdentifier:rideId || undefined }, online:!setup.reasonCode,
+                        dragonName:command['command*'] === 'start-dragon' ? command['params*']?.dragonName?.trim() : '',
+                        until:Date.now()+5400000 };
+                    if (setup.reasonCode) addLog('盗罐发车调度不可用，仅执行日常', 'warning');
+                    if (task) task.used = true;
+                    saved.seen = [...(saved.seen || []),command.batchId].slice(-24);
+                    delete saved.group;
+                }
+                persist();
+                if (!await window.electronAPI.consumeCommand(file,snapshot.id) || generation !== loginGeneration) return false;
+                if (saved.plan?.batchId !== command.batchId) return true;
+                if (!isCurrent() || !validPlan(saved.plan)) delete saved.plan;
+                else saved.plan.accepted = true;
+                persist();
+                updateOnlineList();
+                wake();
+                return true;
+            }
+
+            async function launch(plan, name, task) {
+                if (Date.now() < (task || plan).protectedUntil || dragonTimer || activeDragonLaunch || pendingDragonTask || launchRecovery || preparedRide || placeholderBusyGroup()) return;
+                if (task) {
+                    if (!current(task) || task.handoff !== 'holding') return;
+                    try {
+                        await window.electronAPI.finishPlaceholder(task);
+                    } catch (error) {
+                        if (current(task) && task.handoff === 'holding') {
+                            task.handoff = 'failed';
+                            persist();
+                            render();
+                            addLog('地主结束配置核对失败，请手工处理 ' + error.message,'error');
+                        }
+                        return;
+                    }
+                    if (!current(task) || task.handoff !== 'holding' || preparedRide || activeDragonLaunch || dragonTimer || pendingDragonTask || launchRecovery) return;
+                    task.handoff = 'starting';
+                } else if (!validPlan(plan) || plan.starting || busy() || (plan.fromJar && !saved.task.returned)) return;
+                else plan.starting = true;
+                persist();
+                try {
+                    await executeDragonWithTimer({configName:name,closeGame:Boolean(document.getElementById('close-genshin-checkbox')?.checked),
+                        schedule:task?.schedule || plan.schedule,jarPlan:plan,jarTask:task});
+                    if (task && current(task)) { task.handoff = 'started'; task.returned = true; }
+                    if (plan && validPlan(plan)) plan.dragonName = '';
+                    if (task ? current(task) : validPlan(plan)) addLog('盗罐后续一条龙已启动 ' + name,'success');
+                } catch (error) {
+                    if (task ? !current(task) : !validPlan(plan)) return;
+                    if (task && task.handoff === 'starting') task.handoff = 'failed';
+                    if (plan) { plan.starting = false; plan.dragonName = ''; }
+                    addLog('盗罐后续启动失败，请检查设置 ' + error.message,'error');
+                }
+                persist();
+                render();
+            }
+
+            async function cycle() {
+                if (processing || !accountId || !window.electronAPI?.jarInbox || !fileWatcherState.isRunning) return;
+                processing = true;
+                const generation = loginGeneration;
+                try {
+                    const rows = await window.electronAPI.jarInbox();
+                    if (generation !== loginGeneration) return;
+                    for (const row of rows) {
+                        try { await accept(row,generation); }
+                        catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+                    }
+                    if (generation !== loginGeneration) return;
+                    for (const report of saved.reports || []) send(report,{report});
+                    const task = saved.task;
+                    if (task && !current(task)) cancel(task.rideId);
+                    if (current(task)) {
+                        if (task.handoff === 'taking' && !task.returned) await take(task);
+                        if (task.handoff === 'registering' && Date.now()-task.startedAt >= 45000) task.handoff = 'fallback';
+                        if (Date.now() >= nextPoll && !task.settled && Date.now() < task.deadline) {
+                            const register = task.handoff === 'registering' && !task.returned;
+                            remote(task,register ? 'handoff' : 'poll',register ? {state:'registered'} : {},{register});
+                            nextPoll = Date.now() + 2500;
+                        }
+                        if (task.handoff === 'holding' && (task.ended || Date.now() >= task.deadline)) await launch(null, task.dragonName, task);
+                    }
+                    const plan = saved.plan;
+                    if (plan && !validPlan(plan)) { delete saved.plan; persist(); }
+                    if (validPlan(plan) && plan.accepted && !busy() && !preparedRide && !(Date.now() < plan.protectedUntil) && (!plan.fromJar || task.returned)) {
+                        if (plan.online && isLoggedIn && socket?.connected && (!current(task) || task.settled)) {
+                            const {uid,hostOnly} = plan.params;
+                            send({action:'query',uid,hostOnly,requestId:plan.queryId},{plan});
+                        }
+                        if (plan.dragonName && !plan.starting) await launch(plan,plan.dragonName);
+                        if (plan === saved.plan && !plan.online && !plan.dragonName) { delete saved.plan; persist(); }
+                    }
+                    for (const [id,entry] of inflight) if (Date.now() > entry.until + 5000) inflight.delete(id);
+                } catch (error) {
+                    if (generation === loginGeneration && !(error instanceof SyntaxError)) addLog('盗罐通信异常 ' + error.message, 'warning');
+                } finally {
+                    processing = false;
+                    if (fileWatcherState.isRunning) wake(400);
+                }
+            }
+
+            function wake(delay = 0) {
+                clearTimeout(timer);
+                if (window.electronAPI?.jarInbox && accountId) timer = setTimeout(cycle,delay);
+            }
+
+            return { begin, stop, cancel, restore, busy, batch, reply, wake, groupStarted,
+                query(uid) { if (/^\d{8,10}$/.test(uid)) send({uid, action:'query'},{query:uid}); },
+                cancelHandoff() {
+                    const task = saved.task;
+                    if (!current(task)) return;
+                    task.handoff = 'cancelled';
+                    task.dragonName = '';
+                    persist();
+                    render();
+                    addLog('已取消地主自动接管和后续启动，原神请自行处理','info');
+                },
+                waiting(show) {
+                    const plan = saved.plan;
+                    if (validPlan(plan) && plan.online) show(plan.params, '等待本车结束后上线', () => {
+                        plan.online = false; persist(); updateOnlineList();
+                    });
+                },
+                allowed(plan, task) { return !preparedRide && !launchRecovery && (task ? current(task) && task.handoff === 'starting' : validPlan(plan)); }
+            };
+        })();
+
+        let roomCatalog = {};
+        function jarIdentity(value) {
+            return value?.roomType === 'jar' ? {roomType:'jar',hostOnly:value.hostOnly} : {};
+        }
+
+        function syncJarOptions(reset = false) {
+            for (const [id,check] of [['online-room','not-host'],['schedule-online-room','online-not-host']]) {
+                const jar = roomCatalog[document.getElementById(id)?.value]?.type === 'jar';
+                const input = document.getElementById(check);
+                if (reset && input && input.dataset?.jar !== String(jar)) input.checked = false;
+                if (input?.dataset) input.dataset.jar = String(jar);
+                const label = document.getElementById(check + '-label');
+                if (label) label.textContent = jar ? '不当队员（地主不跟跑）' : '不当房主';
+                if (id === 'online-room') {
+                    const hint = document.getElementById('jar-quota');
+                    if (hint) {
+                        hint.hidden = !jar;
+                        if (!jar) hint.textContent = '';
+                    }
+                    if (jar) jarClient.query(document.getElementById('online-uid').value.trim());
+                }
+            }
+        }
+
         function startFileWatchers() {
             if (!accountId) return;
             if (!window.electronAPI || !window.electronAPI.getFileContent) {
@@ -3194,6 +3636,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             // 初始化文件内容缓存
             fileWatcherState.lastContents.clear();
             fileWatcherState.isRunning = true;
+            jarClient.restore();
             
             // 重置计时器，进入10秒冷却
             fileWatcherState.cooldownEndTime = Date.now() + 10000;
@@ -3228,6 +3671,8 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             clearRideProblem();
             cancelStartupUpdate();
             stopPlaceholder(placeholderTask);
+            jarClient.stop();
+            roomCatalog = {};
             stopRideProgress();
             loginGeneration++;
             pendingDragonTask = null;
@@ -3348,6 +3793,9 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
         async function handleCommandSnapshot(filePath, snapshot, isCurrent, outcome) {
             if (snapshot.modified < commandAccountSince) return window.electronAPI.consumeCommand(filePath, snapshot.id);
             const command = JSON.parse(snapshot.content);
+            if (command['mojiang-command'] === true && command.command === 'online' && command.params?.roomType === 'jar') {
+                return jarClient.batch(filePath, snapshot, command, outcome.schedule, isCurrent);
+            }
             if (command['mojiang-command'] !== true || ['placeholder-declare', 'placeholder-ready', 'placeholder-release'].includes(command.command)) return false;
             if (command.placeholderRelease) rememberHostRelease(filePath, snapshot.id, command.placeholderRelease);
             const ids = [];
@@ -3787,7 +4235,8 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 username: username,
                 uid: uid,
                 room: room,
-                notHost: document.getElementById('not-host').checked,
+                ...(roomCatalog[room]?.type === 'jar' ?
+                    {roomType:'jar',hostOnly:document.getElementById('not-host').checked} : {notHost:document.getElementById('not-host').checked}),
                 operatorAccountId: accountId
             };
             return sendMessageToServer(onlineMessage);
@@ -3815,6 +4264,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 username: username || '移动端',
                 uid: uid,
                 room: roomName,
+                ...jarIdentity(data),
                 notHost: notHost || false,
                 operatorAccountId: accountId
             };
@@ -3876,7 +4326,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             for (const user of own) {
                 const item = document.createElement('div');
                 item.className = 'subuser-item';
-                const hostIcon = user.notHost ? '' : ' 👑';
+                const hostIcon = user.roomType === 'jar' ? (user.hostOnly ? ' · 地主不跟跑' : ' · 跟跑') : user.notHost ? '' : ' 👑';
                 item.innerHTML = `
                     <span>${userText(user.username)} (UID: ${escapeText(maskUid(user.uid))}) - ${userText(user.room)}${hostIcon}</span>
                     <span class="subuser-delete" data-action="offline">下线</span>
@@ -3923,6 +4373,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                     addLog('已取消自动上线：' + params.username + '，' + params.room, 'info');
                 });
             }
+            jarClient.waiting(showWaiting);
             if (!own.length && !waiting) {
                 listContainer.innerHTML = '<div style="padding: 0.625rem; color: #999; text-align: center;">暂无上线用户</div>';
             }
@@ -4001,7 +4452,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 const permissionColor = hasPermission ? '#2f8bd1' : '#f44336';
                 
                 // 根据房间模式决定是否显示发车人数
-                let roomPropertiesHTML = `<span>${modeText}</span>`;
+                let roomPropertiesHTML = `<span>${roomInfo.type === 'jar' ? '盗罐 · ' : ''}${modeText}</span>`;
                 if (roomInfo.mode !== 'none') {
                     roomPropertiesHTML += `<span>${Number(roomInfo.count)}人发车</span>`;
                 }
@@ -4030,7 +4481,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                         item.className = 'room-user-item';
                         
                         // 显示房主图标：用👑表示房主，无标记表示队员
-                        const hostIcon = user.notHost ? '' : ' 👑';
+                        const hostIcon = user.roomType === 'jar' ? (user.hostOnly ? ' · 地主不跟跑' : ' · 跟跑') : user.notHost ? '' : ' 👑';
                         
                         // 处理UID显示，只显示前3位和后3位，中间用*号代替
                         const maskedUid = maskUid(user.uid);
@@ -4258,6 +4709,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
 
         // 处理移动端控制命令
         async function handleMobileControlCommand(command, params, requestId) {
+            const mobileIdentity = jarIdentity(params);
             const { uid, roomName, username, notHost, dragonName, closeGame, scheduleId } = params || {};
             switch(command) {
                 case 'online':
@@ -4267,6 +4719,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                             username: username || '移动端',
                             uid: uid,
                             room: roomName,
+                            ...mobileIdentity,
                             notHost: notHost || false,
                             operatorAccountId: accountId
                         };
@@ -4476,7 +4929,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             const closeGame = options.closeGame !== undefined
                 ? Boolean(options.closeGame)
                 : Boolean(document.getElementById('close-genshin-checkbox')?.checked);
-            const task = { configName, isRideTask, closeGame, schedule: options.schedule, placeholder: options.placeholder };
+            const task = { configName, isRideTask, closeGame, groupRide:options.groupRide, schedule: options.schedule, placeholder: options.placeholder };
             // 如果存在计时器，根据计时器类型处理
             if (dragonTimer || activeDragonLaunch) {
                 if (options.placeholder) return false;
@@ -4520,6 +4973,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             activeDragonLaunch = executeDragonLaunch(task);
             try {
                 await activeDragonLaunch;
+                if (!isRideTask) jarClient.groupStarted(task.groupRide);
             } catch (error) {
                 activeDragonLaunch = null;
                 timerType = null;
@@ -4540,6 +4994,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 if (isRideTask && isLoggedIn) recoverOnlineUsers();
 
                 resumePendingDragonTask();
+                jarClient.wake();
             }, timerMs);
         }
 
@@ -4552,7 +5007,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
         }
 
         // 实际执行一条龙启动
-        async function executeDragonLaunch({ configName, closeGame, ride, schedule, placeholder, isRideTask }) {
+        async function executeDragonLaunch({ configName, closeGame, ride, schedule, placeholder, isRideTask, jarPlan, jarTask }) {
             const generation = loginGeneration;
             const retryEpoch = dragonRetryEpoch;
             const sourceRide = currentRideIdentifier;
@@ -4562,6 +5017,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             const closeRequestedAt = Date.now();
             const originalSchedule = schedule && JSON.parse(JSON.stringify(schedule));
             const checkActive = () => {
+                if ((jarPlan || jarTask) && !jarClient.allowed(jarPlan,jarTask)) throw Error('盗罐后续任务已撤销');
                 if (ride && preparedRide !== ride) throw new Error('发车已取消');
                 if ((ride?.folder ?? bgiFolder) !== getBgiFolderPath()) throw Object.assign(new Error('BGI 主目录已变更'), { reasonCode: 'CONFIG_CHANGED' });
                 if (generation !== loginGeneration || !isScheduleCurrent(ride?.schedule || originalSchedule) ||
@@ -4598,7 +5054,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 if (ride) ride.cleanupBlocker = pid.reasonCode;
                 throw Object.assign(new Error(RIDE_PROBLEMS[pid.reasonCode]), { reasonCode: pid.reasonCode });
             }
-            if (ride && (!Number.isSafeInteger(pid) || pid <= 0)) throw new Error('启动未返回有效的 BGI 进程 ID');
+            if ((ride || jarPlan || jarTask) && (!Number.isSafeInteger(pid) || pid <= 0)) throw new Error('启动未返回有效的 BGI 进程 ID');
             addLog('一条龙启动成功，进程 ID：' + pid, 'success');
         }
 
@@ -4939,7 +5395,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
         function pointRow(entry, showRide, supportsRideDetails = false) {
             const delta = entry.after - entry.before;
             const refund = delta < 0 ? '撤回基础加分' : delta > 0 ? '返还基础扣分' : '基础分冲回';
-            const labels = { ride: '发车结算', refund, compensation: '非过错方补偿', penalty: '过错方扣分', admin: '管理员调分' };
+            const labels = { jar: '盗罐' + (entry.seat === 1 ? '地主' : '队员') + ' · ' + Number(entry.seat) + ' 号席', ride: '发车结算', refund, compensation: '非过错方补偿', penalty: '过错方扣分', admin: '管理员调分' };
             const label = Object.hasOwn(labels, entry.kind) ? labels[entry.kind] : '积分变动';
             const time = new Date(entry.at).toLocaleString('zh-CN', { hour12: false });
             const split = entry.kind === 'ride' ? '基础 ' + signedPoints(entry.base) + '，首程奖励 ' + signedPoints(entry.bonus) :
@@ -5017,12 +5473,12 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
 
         function renderRidePointDetails(record) {
             if (record.status === 'cancelled') return '<div class="point-note">已取消，未结算发车积分</div>';
-            if (!['completed', 'crashed'].includes(record.status)) return '';
+            if (!record.jar && !['completed', 'crashed'].includes(record.status)) return '';
             const entries = record.myPointChanges;
-            if (!Array.isArray(entries) || !entries.length) return '<div class="point-note">未记录本车积分明细</div>';
+            if (!Array.isArray(entries) || !entries.length) return record.jar ? '' : '<div class="point-note">未记录本车积分明细</div>';
             // 期间可能有管理调分或其他车次，只合计本车实际提交的各笔变动。
             const net = entries.reduce((sum, row) => sum + (row.after - row.before), 0);
-            const complete = entries.some(row => row.kind === 'ride');
+            const complete = record.jar || entries.some(row => row.kind === 'ride');
             const label = complete ? '本车净变动 ' : '已记录变动（缺发车明细） ';
             const pending = rideDisplayStatus(record) === 'collecting' ? ' · 待归责' : '';
             return '<details class="ride-points"><summary>' + label + escapeText(signedPoints(net)) + ' 分' + pending +
@@ -5314,11 +5770,24 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             return state;
         }
 
+        function jarDetails(record) {
+            const j = record.jar;
+            if (!j) return '';
+            const conclusion = {pending:'等待队员获得', paid:'已按有效车结算', preview:'试运行已检出，未扣分',
+                previewCrash:'试运行已判责，未扣分', empty:'无有效证据，未计次', crashPending:'入场取消，正在收证', crashed:'已按炸车处理'};
+            const member = uid => (record.riders.findIndex(r => String(r.uid) === String(uid)) + 1) + ' 号席';
+            const proof = j.proof ? member(j.proof.uid) + '在第 ' + j.proof.stage + ' 段获得' + j.proof.item :
+                Object.values(j.detection || {}).includes('unavailable') ? '部分席位检测不可用' : '';
+            const owner = record.riders.flatMap((r,i) => r.accountId === accountId && j.counts ? [member(r.uid)+'当日第 '+j.counts[i]+' 次'] : []);
+            const line = [j.hostOnly ? '地主不跟跑' : '全员跟跑', conclusion[j.settlement],proof,...owner].filter(Boolean);
+            return '<div class="point-note">盗罐 · '+ escapeText(line.join(' · ')) +'</div>';
+        }
+
         function createRideCard(record) {
             const recordDiv = document.createElement('div');
             recordDiv.className = 'ride-card';
             const status = rideDisplayStatus(record);
-            const statusMap = { completed: '已完成', collecting: '炸车收证中', crashed: '已炸车', cancelled: '已取消', waiting_for_ready: '等待中', waiting_for_launch: '等待启动确认', starting: '启动中' };
+            const statusMap = { 'jar-entering':'接人中','jar-running':'跑图中','jar-leaving':'等待离场','jar-cancelled':'入场取消','jar-reporting':'等待补报', completed: '已完成', collecting: '炸车收证中', crashed: '已炸车', cancelled: '已取消', waiting_for_ready: '等待中', waiting_for_launch: '等待启动确认', starting: '启动中' };
             const knownStatus = Object.hasOwn(statusMap, status);
             const startTime = new Date(record.createdAt).toLocaleString('zh-CN', {
                 year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit',
@@ -5326,9 +5795,9 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             });
             const riders = record.riders || [];
             const roles = riders.flatMap((rider, index) =>
-                rider.accountId === accountId ? [index === 0 ? '房主' : '队员' + (index + 1)] : []);
+                rider.accountId === accountId ? [index === 0 ? (record.jar ? '地主' : '房主') : '队员' + (index + 1)] : []);
             const members = riders.map((rider, index) =>
-                '<div class="ride-person"><b>' + (index ? '队员' + (index + 1) : '房主') + '</b><span>' +
+                '<div class="ride-person"><b>' + (index ? '队员' + (index + 1) : (record.jar ? '地主' : '房主')) + '</b><span>' +
                 escapeText(rider.accountId || '未知') + ' · ' + escapeText(rider.username || '未知') +
                 '</span><small>UID ' + escapeText(maskUID(rider.uid)) + '</small></div>').join('');
             recordDiv.innerHTML = `
@@ -5338,6 +5807,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 </div>
                 <div class="ride-meta"><span>我的身份 · ${roles.join('、') || '未知席位'}</span><time>${startTime}</time></div>
                 <div class="ride-actions">
+                    ${jarDetails(record)}
                     ${renderRidePointDetails(record)}
                     ${renderRideCrashDetails(record, accountId)}
                 </div>
@@ -5507,6 +5977,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             const uid = document.getElementById('modal-uid').value.trim();
             const room = document.getElementById('modal-room').value;
             const dragon = document.getElementById('modal-dragon').value;
+            const jarRoom = document.getElementById('modal-jar-room')?.value?.trim();
             
             // 验证输入
             if (!bgiFolder || bgiFolder === BGI_FOLDER_PLACEHOLDER || bgiFolder === '未选择文件夹') {
@@ -5530,6 +6001,14 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             if (existing) {
                 alert('已存在同游戏名、同 UID 的发车调度“' + existing.name + '”，请先手工处理该调度。本次未填充预设。');
                 return;
+            }
+            if (jarRoom) {
+                if (jarRoom === room || (roomCatalog[jarRoom] && roomCatalog[jarRoom].type !== 'jar'))
+                    return alert('请为盗罐单独选择盗罐房间');
+                try {
+                    const problem = await window.electronAPI.checkJarPreset(bgiFolder);
+                    if (problem) return alert(problem);
+                } catch { return alert('检查盗罐预设目录失败，未保存'); }
             }
 
             // 关闭填充预设模态框
@@ -5626,6 +6105,11 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                     }
                 }
             });
+            if (jarRoom) presetSchedules.push({
+                id:(Date.now()+4).toString(), name:getUniqueName('盗罐启动'),
+                trigger:{type:'trigger-ride',config:{username:gameName,uid,roomType:'jar'}},
+                action:{type:'start-online-dragon',config:{configName:'盗罐',jsFolder:bgiFolder + '\\User\\JsScript\\ArtifactsJarRaiding'}}
+            });
             
             // 主进程只允许向已经选定并保存的 BGI 目录写入预设。
             if (!await persistSchedules([...schedules, ...presetSchedules], bgiFolder)) {
@@ -5653,6 +6137,10 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 'ScriptGroup\\异常处理.json',
                 'ScriptGroup\\狗粮批发.json'
             ];
+            if (jarRoom) {
+                oneDragonFiles.push('OneDragon\\盗罐.json');
+                scriptGroupFiles.push('ScriptGroup\\联机盗罐.json');
+            }
             
             // 读取文件内容
             function readFile(filePath) {
@@ -5699,7 +6187,22 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                         const project = data.projects.find(item => item.name === 'AAA狗粮批发');
                         if (!project?.jsScriptSettingsObject) throw new Error('缺少 AAA狗粮批发 脚本配置');
                         project.jsScriptSettingsObject.autoOnline = gameName + '-' + uid + '-' + room;
+                        if (jarRoom) project.jsScriptSettingsObject.activateJar = true;
                         content = JSON.stringify(data, null, 2);
+                    }
+                    if (jarRoom && file.startsWith('ScriptGroup\\')) {
+                        const data = JSON.parse(content);
+                        const projects = data.projects;
+                        const online = {commandType:'自动上线',param1:gameName,param2:uid,param3:jarRoom,
+                            roomType:'盗罐',hostOnly:false,waitDragon:'联机等待'};
+                        for (const item of projects) {
+                            if (item.folderName === 'ArtifactsGroupPurchasing') item.jsScriptSettingsObject.runExtraSnezhnaya = false;
+                            if (data.name === '联机盗罐' && item.folderName === 'AutoMojang') item.jsScriptSettingsObject = online;
+                        }
+                        if (data.name === '额外狗粮') projects.push({name:'自动莫酱',folderName:'AutoMojang',
+                            jsScriptSettingsObject:online,index:projects.length+1,type:'Javascript',status:'Enabled',
+                            schedule:'Daily',runNum:1,allowJsNotification:true,allowJsHTTPHash:''});
+                        content = JSON.stringify(data,null,2);
                     }
                     await writeFile(target, content);
                     addLog('已写入预设：' + file, 'info');
@@ -5802,6 +6305,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             } else if (schedule.trigger.type === 'cron') {
                 document.getElementById('cron-expression').value = schedule.trigger.config.expression || '';
             } else if (schedule.trigger.type === 'trigger-ride') {
+                document.getElementById('ride-type').value = schedule.trigger.config.roomType || 'group';
                 document.getElementById('ride-username').value = schedule.trigger.config.username || '';
                 document.getElementById('ride-uid').value = schedule.trigger.config.uid || '';
             }
@@ -5813,7 +6317,8 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 document.getElementById('schedule-online-username').value = action.config.username || '';
                 document.getElementById('schedule-online-uid').value = action.config.uid || '';
                 document.getElementById('schedule-online-room').value = action.config.room || '大澡堂';
-                document.getElementById('online-not-host').checked = action.config.notHost || false;
+                syncJarOptions();
+                document.getElementById('online-not-host').checked = action.config.roomType === 'jar' ? action.config.hostOnly : action.config.notHost || false;
             } else if (action?.type === 'start-online-dragon') {
                 document.getElementById('online-dragon-config').value = action.config.configName || '';
                 document.getElementById('online-js-folder').textContent = action.config.jsFolder || '未选择文件夹';
@@ -5938,7 +6443,9 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             }
         }
 
-        function placeholderBusy() {
+        function placeholderBusy() { return jarClient.busy() || placeholderBusyGroup(); }
+
+        function placeholderBusyGroup() {
             if (placeholderTask && !placeholderCurrent(placeholderTask)) stopPlaceholder(placeholderTask);
             return ['registering', 'taking', 'holding', 'finishing'].includes(placeholderTask?.stage) ||
                 (placeholderTask?.stage === 'host' && placeholderTask.guardUntil > Date.now() && !placeholderTask.release?.all);
@@ -6316,8 +6823,9 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
         }
 
         // 上线和发车共用同一套匹配规则。暂时的联机保护由撮合阶段处理，不能误拦同机其他排队项。
-        function rideSetup(username, uid) {
-            const triggers = schedules.filter(s => s?.trigger?.type === 'trigger-ride' && s.trigger.config);
+        function rideSetup(username, uid, roomType) {
+            const triggers = schedules.filter(s => s?.trigger?.type === 'trigger-ride' && s.trigger.config &&
+                (s.trigger.config.roomType === 'jar') === (roomType === 'jar'));
             const same = triggers.filter(s => s.trigger.config.username === username && String(s.trigger.config.uid) === String(uid));
             const schedule = same.find(s => s.action?.type === 'start-online-dragon');
             if (!schedule) {
@@ -6332,14 +6840,14 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             if (typeof jsFolder !== 'string' || !jsFolder.trim() || ['未选择文件夹', '未选择'].includes(jsFolder.trim())) return { reasonCode: 'NO_SCRIPT' };
             if (!folder) return { reasonCode: 'NO_BGI' };
             if (!rideDirectoryMatches(jsFolder, folder)) return { reasonCode: 'DIR_MISMATCH' };
-            return { username, uid, folder, jsFolder, configName, schedule: JSON.parse(JSON.stringify(schedule)) };
+            return { roomType, username, uid, folder, jsFolder, configName, schedule: JSON.parse(JSON.stringify(schedule)) };
         }
 
         async function checkRideFiles(setup) {
             if (setup.reasonCode) return setup.reasonCode;
             const { username, uid, folder, jsFolder, configName, schedule } = setup;
             try {
-                const reason = await window.electronAPI.checkRideSetup({ username, uid, folder, jsFolder, configName });
+                const reason = await window.electronAPI.checkRideSetup({ roomType:setup.roomType, username, uid, folder, jsFolder, configName });
                 if (folder !== getBgiFolderPath() || !isScheduleCurrent(schedule)) return 'CONFIG_CHANGED';
                 if (reason === '') return '';
                 return typeof reason === 'string' && Object.hasOwn(RIDE_PROBLEMS, reason) ? reason : 'CHECK_FAILED';
@@ -6352,7 +6860,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
         async function checkBeforeOnline(request, reply) {
             const source = socket, generation = loginGeneration;
             if (!isLoggedIn || !source?.connected || typeof reply !== 'function') return;
-            const reasonCode = await checkRideFiles(rideSetup(request.username, request.uid));
+            const reasonCode = await checkRideFiles(rideSetup(request.username, request.uid, request.roomType));
             if (source !== socket || generation !== loginGeneration || !isLoggedIn || !source.connected) return;
             // 只回传固定原因码，目录和一条龙名称始终留在本机。
             reply(reasonCode ? { ok: false, reasonCode } : { ok: true });
@@ -6367,7 +6875,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             const allRiders = [host, ...members];
             const seat = data.seatUid == null ? null : String(data.seatUid);
             const currentRider = seat === null
-                ? allRiders.find(r => schedules.some(s => s?.trigger?.type === 'trigger-ride' &&
+                ? allRiders.find(r => schedules.some(s => s?.trigger?.type === 'trigger-ride' && (s.trigger.config?.roomType === 'jar') === (rideInfo.roomType === 'jar') &&
                     s.action?.type === 'start-online-dragon' && s.trigger.config?.username === r.username &&
                     String(s.trigger.config.uid) === String(r.uid)))
                 : allRiders.find(r => String(r.uid) === seat);
@@ -6384,15 +6892,15 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             }
             if (launchRecovery?.finished && Date.now() >= launchRecovery.until) releaseLaunchRecovery(launchRecovery);
             if (!currentRider) return refuse('NO_SEAT');
-            const setup = rideSetup(currentRider.username, uid);
+            const setup = rideSetup(currentRider.username, uid, rideInfo.roomType);
             if (setup.reasonCode) return refuse(setup.reasonCode);
             if (preparedRide) return refuse('BUSY_RIDE');
             if (launchRecovery) return refuse('BUSY_CLEANUP');
             if (placeholderBusy()) return refuse('BUSY_PLACEHOLDER');
             if (timerType === 'protection') return refuse('PROTECTED');
             const matchedSchedule = setup.schedule;
-            const ride = { ...setup, rideId, room: rideInfo.room, images: Promise.resolve(), readyReply: null, launching: false };
-            if (data.progressProtocol === 1 && window.electronAPI?.readRideProgress) {
+            const ride = { ...setup, hostOnly:currentRider.hostOnly === true, rideId, room: rideInfo.room, images: Promise.resolve(), readyReply: null, launching: false };
+            if (rideInfo.roomType !== 'jar' && data.progressProtocol === 1 && window.electronAPI?.readRideProgress) {
                 ride.progressChannel = crypto.randomUUID();
             }
             if (data.placeholderProtocol === 1 && window.electronAPI?.takePlaceholder && window.electronAPI?.finishPlaceholder) {
@@ -6509,6 +7017,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 myPosition: myPosition,
                 teamMembers: teamMembers,
                 onlineInfo: {
+                ...(rideInfo.roomType === 'jar' ? {roomType:'jar',hostOnly:ride.hostOnly,route:rideInfo.route} : {}),
                     gameName: currentRider.username,
                     uid: currentRider.uid,
                     targetRoom: rideInfo.room,
@@ -6641,8 +7150,11 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 if (preparedRide !== ride) return;
                 currentRideIdentifier = ride.rideId;
                 ride.launchResult = { ...reply, success: true };
-                startRideProgress(ride);
-                startPlaceholder(ride);
+                jarClient.begin(ride);
+                if (ride.roomType !== 'jar') {
+                    startRideProgress(ride);
+                    startPlaceholder(ride);
+                }
             } catch (error) {
                 if (preparedRide !== ride) return;
                 const reasonCode = Object.hasOwn(RIDE_PROBLEMS, error?.reasonCode) ? error.reasonCode : failure;
@@ -6685,6 +7197,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             if (data.seatUid != null && String(data.seatUid) !== String(ride.uid)) return;
             if (progressMonitor?.rideId === ride.rideId) stopRideProgress();
             if (placeholderTask?.rideId === ride.rideId) stopPlaceholder(placeholderTask);
+            jarClient.cancel(ride.rideId);
             addLog(`车次 ${data.rideId} 已取消，未计分：${data.reason}`, 'warning');
             if (!data.cleanup || !ride.launching || !ride.cancelCleanup) {
                 resetPreparedRide();
@@ -6762,6 +7275,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             document.getElementById('schedule-online-uid').value = '';
             document.getElementById('schedule-online-room').value = '大澡堂';
             document.getElementById('online-not-host').checked = false;
+            document.getElementById('ride-type').value = 'group';
             document.getElementById('online-dragon-config').value = '';
             document.getElementById('online-js-folder').textContent = '未选择文件夹';
             document.getElementById('execute-file-path').value = '';
@@ -7027,6 +7541,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 }
             } else if (triggerType === 'trigger-ride') {
                 triggerConfig = {
+                    ...(document.getElementById('ride-type').value === 'jar' ? {roomType:'jar'} : {}),
                     username: document.getElementById('ride-username').value.trim(),
                     uid: document.getElementById('ride-uid').value.trim()
                 };
@@ -7055,7 +7570,9 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                     username: document.getElementById('schedule-online-username').value.trim(),
                     uid: document.getElementById('schedule-online-uid').value.trim(),
                     room: document.getElementById('schedule-online-room').value,
-                    notHost: document.getElementById('online-not-host').checked
+                    ...(roomCatalog[document.getElementById('schedule-online-room').value]?.type === 'jar' ?
+                        {roomType:'jar',hostOnly:document.getElementById('online-not-host').checked} :
+                        {notHost:document.getElementById('online-not-host').checked})
                 };
             } else if (actionType === 'start-online-dragon') {
                 actionConfig = {
@@ -7153,7 +7670,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                         triggerDesc += ` (下次: ${escapeText(nextRunDate.toLocaleString())})`;
                     }
                 } else if (schedule.trigger.type === 'trigger-ride') {
-                    triggerDesc = `触发发车: ${userText(schedule.trigger.config.username)} (${escapeText(schedule.trigger.config.uid)})`;
+                    triggerDesc = `${schedule.trigger.config.roomType === 'jar' ? '盗罐' : '团购'}发车: ${userText(schedule.trigger.config.username)} (${escapeText(schedule.trigger.config.uid)})`;
                 }
                 
                 let actionDesc = '';
@@ -7203,7 +7720,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
         }
         // 检查本地团购版本
         function groupFolders() {
-            const folders = schedules.filter(s => s.trigger.type === 'trigger-ride').map(s => s.action?.config?.jsFolder)
+            const folders = schedules.filter(s => s.trigger.type === 'trigger-ride' && s.trigger.config?.roomType !== 'jar').map(s => s.action?.config?.jsFolder)
                 .filter(p => p && p !== '未选择文件夹');
             const bgi = getBgiFolderPath();
             if (bgi) folders.push(bgi + '/User/JsScript/ArtifactsGroupPurchasing');
@@ -7216,7 +7733,9 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             target.folder = target.folders[0];
             for (const folder of target.folders) {
                 try {
-                    const version = JSON.parse(await window.electronAPI.getFileContent(folder + '/manifest.json')).version;
+                    const manifest = JSON.parse(await window.electronAPI.getFileContent(folder + '/manifest.json'));
+                    if (manifest.jarProtocol) continue;
+                    const version = manifest.version;
                     if (!version) continue;
                     target.folder = folder;
                     return version;
