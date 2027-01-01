@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -18,13 +17,6 @@ internal static class ProcessSnapshot
     [DllImport("advapi32.dll")]
     private static extern bool OpenProcessToken(SafeProcessHandle process, int access, out SafeAccessTokenHandle token);
 
-    [DllImport("kernel32.dll")]
-    private static extern bool GetProcessTimes(SafeProcessHandle process, out long created, out long exited,
-        out long kernel, out long user);
-
-    [DllImport("kernel32.dll")]
-    private static extern bool GetExitCodeProcess(SafeProcessHandle process, out int code);
-
     private static bool Owns(SecurityIdentifier current, SafeProcessHandle process)
     {
         const int TokenQuery = 0x0008;
@@ -33,16 +25,6 @@ internal static class ProcessSnapshot
         using (token)
         using (var identity = new WindowsIdentity(token.DangerousGetHandle()))
             return current.Equals(identity.User);
-    }
-
-    private static long StartTime(SafeProcessHandle process)
-    {
-        long created, exited, kernel, user;
-        int code;
-        if (!GetProcessTimes(process, out created, out exited, out kernel, out user) ||
-            !GetExitCodeProcess(process, out code) || code != 259)
-            throw new InvalidOperationException();
-        return new DateTimeOffset(DateTime.FromFileTimeUtc(created)).ToUnixTimeMilliseconds();
     }
 
     private static int Main(string[] args)
@@ -61,7 +43,6 @@ internal static class ProcessSnapshot
             const int QueryLimitedInformation = 0x1000;
             bool callerSeen = false;
             int bgi = 0, game = 0;
-            var found = new List<string>();
             foreach (var row in rows)
             {
                 bool isCaller = row.Id == caller;
@@ -70,7 +51,7 @@ internal static class ProcessSnapshot
                 bool isGame = string.Equals(name, Game, StringComparison.OrdinalIgnoreCase);
                 if (!isCaller && !(isBgi && args[1] != Game || isGame && args[1] != Bgi)) continue;
 
-                // 仅为调用方和同名目标打开只读句柄，按同一句柄核对用户和创建时间。
+                // 只按当前用户和指定程序名计数。退出中的进程无需再读取启动时间。
                 using (var process = OpenProcess(QueryLimitedInformation, false, row.Id))
                 {
                     if (isCaller)
@@ -80,17 +61,11 @@ internal static class ProcessSnapshot
                         continue;
                     }
                     if (!Owns(current, process)) continue;
-                    if (args[1] == "both")
-                    {
-                        if (isBgi) bgi++; else game++;
-                    }
-                    else found.Add(string.Format(CultureInfo.InvariantCulture, "{0}:{1}", row.Id, StartTime(process)));
+                    if (isBgi) bgi++; else game++;
                 }
             }
             if (!callerSeen) return 4;
-            Console.WriteLine(args[1] == "both"
-                ? string.Format(CultureInfo.InvariantCulture, "PAIR:{0}:{1}:{2}", caller, bgi, game)
-                : string.Format(CultureInfo.InvariantCulture, "OK:{0}:{1}:{2}", caller, found.Count, string.Join(",", found)));
+            Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "PAIR:{0}:{1}:{2}", caller, bgi, game));
             return 0;
         }
         catch (Exception) { return 5; }

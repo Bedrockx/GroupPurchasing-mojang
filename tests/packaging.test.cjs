@@ -74,10 +74,10 @@ test('只读查询组件在临时目录核对同用户、不同用户、空表�
     };
     const own=run(helper);
     assert.equal(own.code,0);
-    assert.match(own.out,new RegExp('^OK:'+process.pid+':1:'+own.pid+':\\d{13}$'));
+    assert.equal(own.out,'PAIR:'+process.pid+':1:0');
     assert.equal(run('both').out,'PAIR:'+process.pid+':1:0');
-    assert.equal(run(absent).out,'OK:'+process.pid+':0:');
-    assert.equal(run(helper,true).out,'OK:'+process.pid+':0:');
+    assert.equal(run(absent).out,'PAIR:'+process.pid+':0:0');
+    assert.equal(run(helper,true).out,'PAIR:'+process.pid+':0:0');
     assert.equal(run('both',true).out,'PAIR:'+process.pid+':0:0');
     const invalid=run(absent,false,2147483647);
     assert.notEqual(invalid.code,0);
