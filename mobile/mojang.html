@@ -2367,7 +2367,7 @@ TDXt6cghzekYSuzao8jCS0mH+SNGDeAMm6DoCxBck0aNg2C6Myx7pC3pbw7LlAg7edY16NyW7FoC2xDm
                 </div>
                 <div class="form-group">
                     <div class="checkbox-group">
-                        <input type="checkbox" id="online-not-host">
+                        <input type="checkbox" id="online-not-host" onchange="mobileJarOption()">
                         <label id="mobile-role" for="online-not-host">不当房主</label>
                     </div>
                 </div>
@@ -2679,6 +2679,14 @@ TDXt6cghzekYSuzao8jCS0mH+SNGDeAMm6DoCxBck0aNg2C6Myx7pC3pbw7LlAg7edY16NyW7FoC2xDm
         let connections = [];
         let mobileRooms = {};
         let mobileJarQuery, mobileJarSequence = 0;
+        function mobileJarQuota() {
+            const info = mobileJarQuery?.result;
+            const only = document.getElementById('online-not-host').checked;
+            const role = info?.count >= 6 ? '次数已满' : only ? (info?.host ? '仅当地主' : '暂不能当地主') :
+                (info?.member ? '可当队员' : '不可当队员');
+            document.getElementById('mobile-jar-quota').textContent = info ? '今日 ' + info.count + '/6 · ' +
+                (info.used ? '已当地主' : info.activated ? '已激活' : '未激活') + ' · ' + role : '';
+        }
         function mobileJarOption() {
             const room = document.getElementById('online-room').value;
             const uid = document.getElementById('online-uid').value.trim();
@@ -2698,11 +2706,11 @@ TDXt6cghzekYSuzao8jCS0mH+SNGDeAMm6DoCxBck0aNg2C6Myx7pC3pbw7LlAg7edY16NyW7FoC2xDm
                 mobileJarQuery = null;
                 return;
             }
-            if (mobileJarQuery?.uid === uid && mobileJarQuery.room === room &&
-                mobileJarQuery.connection === selectedConnectionId && Date.now()-mobileJarQuery.at < 10000) return;
-            if (mobileJarQuery?.uid !== uid) hint.textContent = '';
+            const same = mobileJarQuery?.uid === uid && mobileJarQuery.room === room && mobileJarQuery.connection === selectedConnectionId;
+            if (same && Date.now()-mobileJarQuery.at < 10000) return mobileJarQuota();
             const requestId = 'jar-' + (++mobileJarSequence);
-            mobileJarQuery = {requestId,uid,room,connection:selectedConnectionId,at:Date.now()};
+            mobileJarQuery = {requestId,uid,room,connection:selectedConnectionId,at:Date.now(),result:same ? mobileJarQuery.result : null};
+            mobileJarQuota();
             socket.emit('message',{type:'jar',action:'query',uid,requestId});
         }
         let onlineUsers = [];
@@ -3808,10 +3816,10 @@ TDXt6cghzekYSuzao8jCS0mH+SNGDeAMm6DoCxBck0aNg2C6Myx7pC3pbw7LlAg7edY16NyW7FoC2xDm
                     if (element) element.classList.add('hidden');
                 });
             } else if (data.type === 'jar-result') {
-                if (data.ok && mobileJarQuery && mobileJarQuery.requestId === data.requestId && mobileJarQuery.connection === selectedConnectionId &&
+                if (mobileJarQuery && mobileJarQuery.requestId === data.requestId && mobileJarQuery.connection === selectedConnectionId &&
                     mobileJarQuery.room === document.getElementById('online-room').value && data.uid === document.getElementById('online-uid').value.trim()) {
-                    document.getElementById('mobile-jar-quota').textContent = '今日 ' + data.count + '/6 · ' +
-                        (data.used ? '已当地主' : data.activated ? '已激活' : '未激活') + (data.member ? ' · 可当队员' : ' · 不可当队员');
+                    mobileJarQuery.result = data.ok ? data : null;
+                    mobileJarQuota();
                 }
             } else if (data.type === 'rooms-status') {
                 const rooms = data.data || {};

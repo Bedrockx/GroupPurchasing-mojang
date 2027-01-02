@@ -4473,6 +4473,10 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
             const stages = (j.stages || []).flatMap((s,i) => {
                 if (!s.release && !s.noProgressUntil && !s.ready.length && !s.skipped.length) return [];
                 const missing = s.missed?.filter(uid => !s.skipped.includes(uid));
+                if (s.expected.length && !s.skipped.length && !missing?.length &&
+                    s.expected.every(uid => s.ready.includes(uid) && s.release?.includes(uid) && s.done.includes(uid))) {
+                    return ['第 ' + (i+1) + ' 段 · ' + list(s.expected) + ' 全部完成'];
+                }
                 return [['第 ' + (i+1) + ' 段', '应到 ' + s.expected.length, '已到 ' + list(s.ready),
                     s.skipped.length && '跳过 ' + list(s.skipped), s.release ? '放行 ' + list(s.release) : '集合中',
                     missing?.length && '未到 ' + list(missing), s.done.length && '完成 ' + list(s.done)].filter(Boolean).join(' · ')];

@@ -568,6 +568,9 @@
         #ride-problem { margin: 0.5rem 0 0; font-size: 0.8125rem; line-height: 1.5; color: #ae3838; overflow-wrap: anywhere; }
         .online-options { justify-content: space-between; }
         .online-options > div { flex-direction: row-reverse; }
+        #jar-quota:not(:empty), #jar-status:not(:empty) { display: block; margin-top: 0.375rem; line-height: 1.45; }
+        #jar-status:not(:empty) { color: #1976D2; }
+        #jar-cancel { margin-top: 0.375rem; }
         .online-options label, .automation-section .button-row label, .account-actions label { margin: 0; cursor: pointer; }
         #online-button { min-width: 7rem; }
         .online-section h3 { margin: 0.625rem 0 0.4375rem !important; }
@@ -1438,7 +1441,7 @@ elEAAA==") format("woff2");
                     <div class="online-options">
                         <div>
                             <label id="not-host-label" for="not-host">不当房主：</label>
-                            <input type="checkbox" id="not-host">
+                            <input type="checkbox" id="not-host" onchange="syncJarOptions()">
                         </div>
                         <button class="button button-success" onclick="goOnline()" id="online-button">上线</button>
                     </div>
@@ -3195,8 +3198,8 @@ elEAAA==") format("woff2");
                     document.getElementById('online-room').value = config.room || '大澡堂';
                     if ((config.roomType === 'jar') !== (roomCatalog[config.room]?.type === 'jar') ||
                         (config.roomType === 'jar' && typeof config.hostOnly !== 'boolean')) return result(false, '请确认当前房间玩法和跟跑设置');
-                    syncJarOptions();
                     document.getElementById('not-host').checked = config.roomType === 'jar' ? config.hostOnly : config.notHost || false;
+                    syncJarOptions();
                     if (!document.getElementById('online-room').value) return result(false, '配置的房间不可用');
                     const sent = Boolean(goOnline());
                     return result(sent, sent ? '已提交上线申请' : '上线申请未发送');
@@ -3306,12 +3309,22 @@ elEAAA==") format("woff2");
                     task.settled = j.phase === 'ended' || j.phase === 'cancelled';
                     persist();
                 }
+                const hint = document.getElementById('jar-quota');
+                const info = quota?.result;
+                if (hint) {
+                    const only = document.getElementById('not-host')?.checked;
+                    const role = info?.count >= 6 ? '次数已满' : only ? (info?.host ? '仅当地主' : '暂不能当地主') :
+                        (info?.member ? '可当队员' : '不可当队员');
+                    hint.textContent = info ? '今日 ' + info.count + '/6 · ' +
+                        (info.used ? '已当地主' : info.activated ? '已激活' : '未激活') + ' · ' + role : '';
+                }
                 if (!label) return;
                 const phase = { entering:'接人中', running:task?.step || '等待传送', leaving:'等待离场',
                     reporting:'等待补报', ended:'已结束', cancelled:'入场取消' };
                 label.textContent = current(task) ? ['盗罐', task.hostOnly ? '地主不跟跑' : '跟跑',
                     phase[task.phase] || '准备中', ({holding:'已接管',taking:'正在接管',starting:'启动待核实',fallback:'未接管，由脚本留守',failed:'后续启动失败',cancelled:'已取消接管'})[task.handoff] || '',
-                    '今日 ' + (task.count ?? 0) + '/6', task.preview ? '试运行' : ''].filter(Boolean).join(' · ') : '';
+                    info && quota.uid === task.uid ? '' : 'UID ' + task.uid + (task.count == null ? '' : ' · 今日 ' + task.count + '/6'),
+                    task.preview ? '试运行' : ''].filter(Boolean).join(' · ') : '';
                 const cancelButton = document.getElementById('jar-cancel');
                 if (cancelButton) cancelButton.hidden = !(current(task) && !released(task) && task.hostOnly && task.dragonName);
             }
@@ -3442,10 +3455,10 @@ elEAAA==") format("woff2");
                     return;
                 }
                 if (meta.query) {
-                    const label = document.getElementById('jar-quota');
-                    if (label && quota?.requestId === result.requestId && meta.query === document.getElementById('online-uid').value.trim() && result.ok)
-                        label.textContent = '今日 ' + result.count + '/6 · ' + (result.used ? '已当地主' : result.activated ? '已激活' : '未激活') +
-                            ' · ' + (result.member ? '可当队员' : '不可当队员');
+                    if (quota?.requestId === result.requestId && meta.query === document.getElementById('online-uid').value.trim()) {
+                        quota.result = result.ok ? result : null;
+                        render();
+                    }
                     return;
                 }
                 if (task && result.ok) render(result);
@@ -3643,15 +3656,14 @@ elEAAA==") format("woff2");
 
             return { begin, stop, cancel, restore, busy, batch, reply, wake, groupStarted,
                 query(uid, room) {
-                    const label = document.getElementById('jar-quota');
                     if (!room || !/^\d{8,10}$/.test(uid) || !isLoggedIn || !socket?.connected) {
                         quota = null;
-                        if (label) label.textContent = '';
-                        return;
+                        return render();
                     }
-                    if (quota?.uid === uid && quota.room === room && Date.now()-quota.at < 10000) return;
-                    if (label && quota?.uid !== uid) label.textContent = '';
-                    quota = { uid, room, requestId:crypto.randomUUID(), at:Date.now() };
+                    const same = quota?.uid === uid && quota.room === room;
+                    if (same && Date.now()-quota.at < 10000) return render();
+                    quota = { uid, room, requestId:crypto.randomUUID(), at:Date.now(), result:same ? quota.result : null };
+                    render();
                     send({uid,action:'query',requestId:quota.requestId},{query:uid});
                 },
                 cancelHandoff() {

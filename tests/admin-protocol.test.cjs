@@ -1302,8 +1302,10 @@ test('管理端盗罐按实列出游戏位置、地主复核、放行、迟报�
         jar:{phase:'ended',settlement:'paid',day:'2027-01-02',hostOnly:true,handoff:'closed',
             proof:{uid:guests[0],stage:1,item:'游医的药壶'},lateProof:{uid:guests[1],stage:2,item:'<迟到>'},
             detection:{[guests[1]]:'unavailable'},unconfirmed:[guests[2]],stages:[
-                {expected:guests,ready:[guests[0]],done:[guests[0]],release:[guests[0]],missed:guests.slice(1),skipped:[guests[1]]}
+                {expected:guests,ready:[guests[0]],done:[guests[0]],release:[guests[0]],missed:guests.slice(1),skipped:[guests[1]]},
+                {expected:guests,ready:guests,done:guests,release:guests,missed:[],skipped:[]}
             ]}});
+    assert.match(paid,/第 2 段 · 2 号席、3 号席、4 号席 全部完成/);
     for (const term of ['有效车已结算','地主接管 · 已接管','积分 20 → 19','首次获得 · 2 号席 · 第 1 段 · 游医的药壶',
         '逾期未计 · 3 号席 · 第 2 段 · &lt;迟到&gt;','跳过 3 号席','未到 4 号席','放行 2 号席','检测不可用','未确认离场 · 4 号席']) assert.ok(paid.includes(term),term);
 });

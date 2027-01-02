@@ -3766,6 +3766,38 @@ test('断线时房主只确认原2P后关闭 BGI，重启补发已确认的席�
     }
 });
 
+test('盗罐资格提示随只当地主选项变化，不重复查询或显示本车次数',async()=>{
+    const d=await jarDesktop({host:true});
+    const field=d.run('id=>document.getElementById(id)');
+    const check=field('not-host'),hint=field('jar-quota'),status=field('jar-status');
+    field('online-uid').value='100000001';
+    field('online-room').value='罐';
+    check.dataset={};
+    d.run("roomCatalog={罐:{type:'jar'}};syncJarOptions(true)");
+    const query=d.sent.at(-1);
+    await d.reply(query,{count:2,activated:true,host:true,member:true});
+    assert.match(hint.textContent,/2\/6.*可当队员/);
+    check.checked=true;
+    d.run('syncJarOptions()');
+    assert.match(hint.textContent,/仅当地主/);
+    assert.equal(d.sent.length,1);
+    await d.poll('running');
+    assert.match(status.textContent,/地主不跟跑/);
+    assert.doesNotMatch(status.textContent,/今日/);
+    d.advance(10000);
+    d.run('syncJarOptions()');
+    await d.reply(d.sent.at(-1),{count:2,activated:true,used:true,member:true,host:false});
+    assert.match(hint.textContent,/已当地主.*暂不能当地主/);
+    d.advance(10000);
+    d.run('syncJarOptions()');
+    await d.reply(d.sent.at(-1),{count:6,used:true,host:false,member:false});
+    assert.match(hint.textContent,/6\/6.*次数已满/);
+    field('online-room').value='团购';
+    d.run('syncJarOptions(true)');
+    assert.equal(hint.textContent,'');
+    assert.equal(check.checked,false);
+});
+
 async function jarDesktop({storage=new Map(),host=false,reverse=false,restore=false}={}) {
     const d=desktop(storage), actions=[], rows=new Map(), output=new Map();
     const jsFolder='D:/模拟/User/JsScript/ArtifactsJarRaiding';
