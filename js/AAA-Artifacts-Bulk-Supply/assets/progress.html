@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>狗粮路线进度</title>
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        html,
+        body {
+            width: 100%;
+            height: 100%;
+            margin: 0;
+            overflow: hidden;
+            background: transparent;
+            font-family: "Microsoft YaHei", sans-serif;
+        }
+
+        #design-space {
+            position: absolute;
+            width: 1920px;
+            height: 1080px;
+            transform-origin: left top;
+            pointer-events: none;
+        }
+
+        #progress-panel {
+            position: absolute;
+            left: 560px;
+            top: 750px;
+            width: 800px;
+            height: 200px;
+            padding: 18px 26px;
+            overflow: hidden;
+            border: 1px solid rgba(160, 213, 245, 0.72);
+            border-radius: 15px;
+            color: #eef8ff;
+            background: linear-gradient(135deg, rgba(19, 48, 71, 0.88), rgba(28, 70, 99, 0.80));
+            box-shadow: 0 8px 26px rgba(0, 15, 28, 0.34), inset 0 1px rgba(255, 255, 255, 0.12);
+            text-shadow: 0 1px 2px rgba(0, 12, 22, 0.8);
+        }
+
+        #progress-panel[hidden] {
+            display: none;
+        }
+        .header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            height: 40px;
+            color: #d9f2ff;
+            font-size: 24px;
+            font-weight: 700;
+        }
+
+        #progress {
+            flex: none;
+            white-space: nowrap;
+            padding: 3px 12px;
+            border: 1px solid rgba(157, 220, 255, 0.5);
+            border-radius: 999px;
+            color: #bce8ff;
+            background: rgba(95, 179, 226, 0.16);
+            font-size: 17px;
+            font-weight: 400;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .content {
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            height: 112px;
+            margin-top: 8px;
+            border-top: 1px solid rgba(183, 226, 251, 0.18);
+        }
+
+        #route-name {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            font-size: 24px;
+            line-height: 32px;
+        }
+
+        #description:not([hidden]) {
+            display: -webkit-box;
+            -webkit-box-orient: vertical;
+            -webkit-line-clamp: 4;
+            white-space: pre-wrap;
+            overflow: hidden;
+            overflow-wrap: anywhere;
+            color: #bce8ff;
+            font-size: 19px;
+            line-height: 26px;
+        }
+    </style>
+</head>
+<body>
+    <div id="design-space">
+        <section id="progress-panel" hidden>
+            <div class="header">
+                <span id="route-name"></span>
+                <span id="progress"></span>
+            </div>
+            <div class="content">
+                <div id="description" hidden></div>
+            </div>
+        </section>
+    </div>
+
+    <script>
+        const byId = id => document.getElementById(id);
+
+        function applyDesignScale() {
+            const scaleX = window.innerWidth / 1920;
+            const scaleY = window.innerHeight / 1080;
+            byId("design-space").style.transform = `scale(${scaleX}, ${scaleY})`;
+        }
+
+        function render(data) {
+            const panel = byId("progress-panel");
+            panel.hidden = data?.visible !== true;
+            if (panel.hidden) return;
+
+            byId("progress").textContent = `${data.stage}组第 ${data.index}/${data.total} 个`;
+            byId("route-name").textContent = data.routeName;
+            byId("description").hidden = !data.description;
+            byId("description").textContent = data.description || "";
+        }
+
+        applyDesignScale();
+        window.addEventListener("resize", applyDesignScale);
+        if (window.htmlMask) {
+            window.htmlMask.onMessage = message => {
+                if (message.url === "/progress") render(message.data?.data || message.data);
+            };
+        }
+    </script>
+</body>
+</html>

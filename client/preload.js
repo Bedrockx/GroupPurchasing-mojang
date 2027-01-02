@@ -50,6 +50,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   checkRideSetup: task => ipcRenderer.invoke('check-ride-setup', task),
   takePlaceholder: task => ipcRenderer.invoke('take-placeholder', task),
+  jarInbox: () => ipcRenderer.invoke('jar-inbox'),
   finishPlaceholder: task => ipcRenderer.invoke('finish-placeholder', task),
   closeProcess,
   writeLog: (level, message) => ipcRenderer.invoke('write-log', { level, message }),

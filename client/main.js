@@ -282,11 +282,35 @@ function loadDesktopPermissions() {
   }
 }
 
+function jarDirectories(config = desktopConfig) {
+  const folders = (config.schedules || []).filter(s => s.trigger?.type === 'trigger-ride' &&
+    s.trigger.config?.roomType === 'jar').map(s => s.action?.config?.jsFolder).filter(validPath);
+  if (validPath(config.bgiFolder)) folders.push(path.join(config.bgiFolder, 'User', 'JsScript', 'ArtifactsJarRaiding'));
+  return [...new Map(folders.map(folder => [key(folder), folder])).values()];
+}
+
 function groupDirectories() {
-  const folders = (desktopConfig.schedules || []).filter(s => s.trigger?.type === 'trigger-ride')
-    .map(s => s.action?.config?.jsFolder).filter(validPath);
+  const folders = (desktopConfig.schedules || []).filter(s => s.trigger?.type === 'trigger-ride' &&
+    s.trigger.config?.roomType !== 'jar').map(s => s.action?.config?.jsFolder).filter(validPath);
   if (validPath(desktopConfig.bgiFolder)) folders.push(path.join(desktopConfig.bgiFolder, 'User', 'JsScript', 'ArtifactsGroupPurchasing'));
-  return folders;
+  const jars = new Set(jarDirectories().map(key));
+  return folders.filter(dir => !jars.has(key(dir)));
+}
+
+function rideDirectories() {
+  return [...groupDirectories(), ...jarDirectories()];
+}
+
+function canUpdateGroup(folder) {
+  if (!validPath(folder) || !groupDirectories().some(dir => key(dir) === key(folder))) return false;
+  const manifest = path.join(folder, 'manifest.json');
+  try {
+    if (!fs.existsSync(folder)) return isDefaultGroup(folder, desktopConfig.bgiFolder);
+    if (fs.lstatSync(folder).isSymbolicLink()) return false;
+    if (!fs.existsSync(manifest)) return path.basename(folder).toLowerCase() === 'artifactsgrouppurchasing';
+    const data = readLocalJson(manifest);
+    return !data.jarProtocol && data.name === 'AAA狗粮联机团购';
+  } catch { return false; }
 }
 
 function isDefaultGroup(folder, bgi) {
@@ -303,6 +327,11 @@ function validateDesktopConfig(config) {
   if (bgi && (!validPath(bgi) || !selectedFolders.has(key(bgi)))) throw new Error('请在本机选择 BetterGI 文件夹');
   for (const schedule of config.schedules || []) {
     const folder = schedule.action?.config?.jsFolder;
+    if (validPath(folder) && schedule.trigger?.type === 'trigger-ride') {
+      const jar = schedule.trigger.config?.roomType === 'jar';
+      if ((jar && isDefaultGroup(folder, bgi)) ||
+          (!jar && jarDirectories(config).some(dir => key(dir) === key(folder)))) throw new Error('团购和盗罐目录不能混用');
+    }
     if (validPath(folder) && !selectedFolders.has(key(folder)) && !isDefaultGroup(folder, bgi)) throw new Error('未选择联机脚本目录');
     for (const file of [schedule.trigger?.config?.filePath, schedule.action?.config?.filePath]) {
       if (validPath(file) && !selectedFiles.has(key(file)) && !(schedule.action?.config?.filePath === file && typedExecutables.has(key(file))) && !isScriptCommand(file, bgi)) throw new Error('未选择调度文件');
@@ -323,7 +352,10 @@ function desktopFile(file, writing) {
     const relative = path.relative(path.join(desktopConfig.bgiFolder, 'User'), absolute);
     if (/^(OneDragon|ScriptGroup)[\\/][^\\/:]+\.json$/i.test(relative)) return absolute;
   }
-  if (groupDirectories().some(dir => key(absolute) === key(path.join(dir, writing ? '匹配信息.json' : 'manifest.json')))) return absolute;
+  if (writing && jarDirectories().some(dir => key(absolute) === key(path.join(dir, 'jar-response.json')))) return absolute;
+  if (!writing && validPath(desktopConfig.bgiFolder) && ['回到单人', '世界权限', 'AutoMojang', 'AAA-Artifacts-Bulk-Supply'].some(
+    name => key(absolute) === key(path.join(desktopConfig.bgiFolder, 'User', 'JsScript', name, 'manifest.json')))) return absolute;
+  if (rideDirectories().some(dir => key(absolute) === key(path.join(dir, writing ? '匹配信息.json' : 'manifest.json')))) return absolute;
   throw new Error('文件不属于本机配置');
 }
 
@@ -573,7 +605,7 @@ ipcMain.handle('write-file', (_event, { filePath, content }) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const preset = validPath(desktopConfig.bgiFolder) &&
     /^(OneDragon|ScriptGroup)[\\/][^\\/:]+\.json$/i.test(path.relative(path.join(desktopConfig.bgiFolder, 'User'), file));
-  if (next || preset) {
+  if (next || preset || path.basename(file) === 'jar-response.json') {
     // 同目录写完再替换，磁盘写满或目标被占用时保留旧配置和模板。
     const temporary = file + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
     const fd = fs.openSync(temporary, 'wx', 0o600);
@@ -614,7 +646,11 @@ ipcMain.handle('consume-keyword', (_event, { file, content, keyword }) => {
 });
 
 function commandPath(file) {
-  if (validPath(file) && groupDirectories().some(dir => key(file) === key(path.join(dir, 'command.json')))) return file;
+  if (validPath(file) && rideDirectories().some(dir => key(file) === key(path.join(dir, 'command.json')))) return file;
+  if (validPath(file) && jarDirectories().some(dir =>
+      ['jar-request.json','jar-activation.json','jar-proof.json'].some(name => key(file) === key(path.join(dir, name))))) return file;
+  if (validPath(file) && validPath(desktopConfig.bgiFolder) &&
+      key(file) === key(path.join(desktopConfig.bgiFolder, 'User', 'JsScript', 'AAA-Artifacts-Bulk-Supply', 'jar-activation.json'))) return file;
   return desktopFile(file, true);
 }
 
@@ -634,6 +670,27 @@ ipcMain.handle('read-ride-progress', (_event, folder) => {
   const info = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!info?.isFile() || info.size < 2 || info.size > 8192) return null;
   return fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+});
+
+// 内置监听只读本机已登记的盗罐目录及批发激活文件，不让脚本指定回写位置。
+ipcMain.handle('jar-inbox', () => {
+  const rows = [];
+  function read(folder, name, source) {
+    const file = path.join(folder, name);
+    if (!fs.existsSync(file)) return;
+    const snapshot = commandSnapshot(file);
+    if (snapshot) rows.push({ file, name, folder, source, ...snapshot });
+  }
+  const configured = (desktopConfig.schedules || []).filter(schedule =>
+    schedule.trigger?.type === 'trigger-ride' && schedule.trigger.config?.roomType === 'jar');
+  if (!configured.length) return rows;
+  for (const dir of jarDirectories().filter(dir => configured.some(s =>
+    validPath(s.action?.config?.jsFolder) && key(s.action.config.jsFolder) === key(dir)))) {
+    for (const name of ['command.json','jar-activation.json','jar-proof.json','jar-request.json']) read(dir, name, 'jar');
+  }
+  if (validPath(desktopConfig.bgiFolder))
+    read(path.join(desktopConfig.bgiFolder, 'User', 'JsScript', 'AAA-Artifacts-Bulk-Supply'), 'jar-activation.json', 'bulk');
+  return rows;
 });
 
 ipcMain.handle('read-command', (_event, file) => commandSnapshot(file));
@@ -672,9 +729,10 @@ function readLocalJson(file) {
 }
 
 // 只核对已保存的本机调度，不接受服务端传入的文件名或目录。
-ipcMain.handle('check-ride-setup', async (_event, { username, uid, folder, jsFolder, configName }) => {
+ipcMain.handle('check-ride-setup', async (_event, { username, uid, folder, jsFolder, configName, roomType }) => {
   const current = desktopConfig;
   const schedule = current.schedules?.find(s => s?.trigger?.type === 'trigger-ride' &&
+    (s.trigger.config?.roomType === 'jar') === (roomType === 'jar') &&
     s.action?.type === 'start-online-dragon' && s.trigger.config?.username === username &&
     String(s.trigger.config.uid) === String(uid));
   const settings = schedule?.action?.config;
@@ -688,6 +746,7 @@ ipcMain.handle('check-ride-setup', async (_event, { username, uid, folder, jsFol
   try {
     const raw = await fs.promises.readFile(path.join(jsFolder, 'manifest.json'), 'utf8');
     const manifest = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    if ((manifest.jarProtocol === 1) !== (roomType === 'jar')) return 'SCRIPT_MISSING';
     const entry = manifest.main ?? manifest.Main;
     if (typeof entry !== 'string' || !entry.trim() || path.isAbsolute(entry)) return 'SCRIPT_MISSING';
     const file = path.resolve(jsFolder, entry);
@@ -703,15 +762,17 @@ ipcMain.handle('check-ride-setup', async (_event, { username, uid, folder, jsFol
   catch (error) { return error.code === 'ENOENT' ? 'DRAGON_MISSING' : 'DRAGON_INVALID'; }
   const configs = files.filter(file => file.isFile() && /\.json$/i.test(file.name));
   configs.sort((a, b) => Number(b.name === configName + '.json') - Number(a.name === configName + '.json'));
+  let matched = 0;
   let invalid = false;
   for (const file of configs) {
     try {
       const content = await fs.promises.readFile(path.join(dir, file.name), 'utf8');
       const dragon = JSON.parse(content.replace(/^\uFEFF/, ''));
-      if ((dragon?.Name ?? dragon?.name) === configName) return '';
+      if ((dragon?.Name ?? dragon?.name) === configName) { if (roomType !== 'jar') return ''; matched++; }
       if (file.name === configName + '.json') invalid = true;
     } catch { invalid = true; }
   }
+  if (matched) return matched === 1 ? '' : 'DRAGON_INVALID';
   return invalid ? 'DRAGON_INVALID' : 'DRAGON_MISSING';
 });
 
@@ -719,13 +780,28 @@ ipcMain.handle('check-ride-setup', async (_event, { username, uid, folder, jsFol
 function checkPlaceholder(task) {
   const { folder, jsFolder, channel, rideId, uid, dragonName } = task;
   if (!validPath(folder) || key(folder) !== key(desktopConfig.bgiFolder || '.') ||
-      !validPath(jsFolder) || !groupDirectories().some(dir => key(dir) === key(jsFolder)) ||
+      !validPath(jsFolder) || !(task.roomType === 'jar' ? jarDirectories() : groupDirectories()).some(dir => key(dir) === key(jsFolder)) ||
       !channel || !rideId || !uid || typeof dragonName !== 'string' || !dragonName.trim() ||
       /[<>:"/\\|?*\x00-\x1f]/.test(dragonName)) throw new Error('占位任务配置无效');
   const match = readLocalJson(path.join(jsFolder, '匹配信息.json'));
   const info = match.onlineInfo;
   if (match.placeholderChannel !== channel || info?.rideIdentifier !== rideId ||
-      String(info.uid) !== uid || !(Number(match.myPosition) > 1)) throw new Error('占位车次已变更');
+      String(info.uid) !== uid) throw new Error('占位车次已变更');
+  if (task.roomType === 'jar') {
+    if (info.roomType !== 'jar' || info.hostOnly !== true || Number(match.myPosition) !== 1)
+      throw new Error('仅允许不跟跑地主接管');
+    const dir = path.join(folder, 'User', 'OneDragon');
+    const matches = fs.readdirSync(dir).filter(name => {
+      if (!/\.json$/i.test(name)) return false;
+      try {
+        const config = readLocalJson(path.join(dir, name));
+        return (config.Name ?? config.name) === dragonName;
+      } catch { return false; }
+    });
+    if (matches.length !== 1) throw new Error('地主结束一条龙不存在或名称重复');
+    return info;
+  }
+  if (info.roomType === 'jar' || !(Number(match.myPosition) > 1)) throw new Error('占位车次已变更');
   const dragon = readLocalJson(path.join(folder, 'User', 'OneDragon', dragonName + '.json'));
   if ((dragon.Name ?? dragon.name) !== dragonName) throw new Error('未找到占位结束的一条龙');
   return info;
@@ -736,6 +812,13 @@ let lastTake = null;
 ipcMain.handle('take-placeholder', (_event, task) => {
   checkPlaceholder(task);
   const { channel, rideId, uid } = task;
+  if (task.roomType === 'jar') {
+    // 仅凭本车实际退出回执恢复，重启后绝不按进程名重新执行接管。
+    try {
+      const receipt = readLocalJson(path.join(app.getPath('userData'), 'jar-closed.json'));
+      if (channel === receipt.channel && rideId === receipt.rideId && uid === receipt.uid) return true;
+    } catch { /* 本机尚未接管或没有可用回执 */ }
+  }
   if (lastTake?.channel !== channel || lastTake.rideId !== rideId || lastTake.uid !== uid) {
     lastTake = { channel, rideId, uid, result: closeRideBgi(task) };
   }
@@ -764,6 +847,12 @@ async function closeRideBgi(task) {
       reject(error);
     }
   });
+  if (task.roomType === 'jar') {
+    const { channel, rideId, uid } = task;
+    try {
+      fs.writeFileSync(path.join(app.getPath('userData'), 'jar-closed.json'), JSON.stringify({ channel, rideId, uid }), 'utf8');
+    } catch { /* 本次已确认退出，仍交由页面保存待恢复状态 */ }
+  }
   return true;
 }
 
@@ -791,7 +880,7 @@ function recordPlaceholderEnd(jsFolder, info, abnormal) {
 
 ipcMain.handle('finish-placeholder', (_event, task) => {
   const info = checkPlaceholder(task);
-  if (task.reason === 'released') {
+  if (task.roomType !== 'jar' && task.reason === 'released') {
     try { recordPlaceholderEnd(task.jsFolder, info, task.abnormal === true); }
     catch { return { recordError: true }; }
   }
@@ -1048,7 +1137,7 @@ ipcMain.handle('read-image-metadata', async (_event, filePath) => {
 // 扫描目录中的 PNG 图片并返回元数据清单
 ipcMain.handle('list-image-metadata', async (_event, directoryPath) => {
   try {
-    if (!groupDirectories().some(dir => key(directoryPath) === key(path.join(dir, 'targets')))) throw new Error('未选择联机脚本目录');
+    if (!rideDirectories().some(dir => key(directoryPath) === key(path.join(dir, 'targets')))) throw new Error('未选择联机脚本目录');
     const entries = await fs.promises.readdir(directoryPath, { withFileTypes: true });
     const files = entries
       .filter(entry => entry.isFile() && /\.png$/i.test(entry.name))
@@ -1079,7 +1168,7 @@ ipcMain.handle('list-image-metadata', async (_event, directoryPath) => {
 // 保存图片文件（二进制）
 ipcMain.handle('save-image-file', async (_event, { filePath, base64 }) => {
   const dir = path.dirname(filePath);
-  if (!groupDirectories().some(folder => key(dir) === key(path.join(folder, 'targets'))) ||
+  if (!rideDirectories().some(folder => key(dir) === key(path.join(folder, 'targets'))) ||
       !/^[^<>:"/\\|?*\u0000-\u001f]+\.png$/i.test(path.basename(filePath))) throw new Error('无效的队员图片路径');
   const bytes = Buffer.from(base64, 'base64');
   if (bytes.length > 100 * 1024 || !bytes.length) throw new Error('图片大小无效');
@@ -1107,7 +1196,7 @@ ipcMain.handle('cancel-update', (_event, id) => {
 ipcMain.handle('install-update', async (event, { id, kind, folder }) => {
   const isMain = kind === 'main';
   if (activeUpdate || (!isMain && kind !== 'groupPurchasing')) throw new Error('无法开始此更新');
-  const validTarget = () => isMain || (validPath(folder) && groupDirectories().some(dir => key(dir) === key(folder)));
+  const validTarget = () => isMain || canUpdateGroup(folder);
   if (!validTarget()) throw new Error('未配置团购目录');
   const localDirs = app.isPackaged ? [clientFolder] : [app.getAppPath(), clientFolder];
   const installDir = localDirs.find(dir => fs.existsSync(path.join(dir, 'updater.ps1')));

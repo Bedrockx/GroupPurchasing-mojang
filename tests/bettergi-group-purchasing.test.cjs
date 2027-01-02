@@ -881,3 +881,159 @@ test('旧版没有 IsFile 时允许首写但不能覆盖读空的同名文件', 
         assert.equal(writes.has('records/abc.json'),!existing);
     }
 });
+
+// 运行随包发布的至冬路线、激活登记和窗口逻辑。游戏调用与文件写入保留在内存中。
+function bulkWinter(settings = {}, options = {}) {
+    const {ctx, run, writes} = loadScript(solo, { snezhnayaActivate:true, ...settings });
+    const root = path.join(__dirname, '..', 'js', solo);
+    const winter = 'assets/ArtifactsPath/额外/至冬额外/';
+    const routes = [], logs = [], timers = new Set(), frames = [], windows = [];
+    let uidReads = 0, now = Date.now(), captures = 0, disposed = 0;
+    ctx.Date = class extends Date { static now() { return now; } };
+    ctx.log.debug = noop;
+    ctx.log.info = ctx.log.warn = ctx.log.error = msg => logs.push(msg);
+    ctx.RealtimeTimer = class { constructor(name) { this.name = name; } };
+    ctx.dispatcher = {AddTrigger:t=>timers.add(t.name), clearAllTriggers:()=>timers.clear()};
+    ctx.file.IsFolder = p => p === winter+'激活' || p === winter+'执行';
+    ctx.file.ReadPathSync = folder => ctx.file.IsFolder(folder)
+        ? fs.readdirSync(path.join(root,folder)).map(n=>path.win32.join(folder,n)) : [];
+    ctx.file.readText = p => {
+        const raw = fs.readFileSync(path.join(root,p.replaceAll('\\','/')),'utf8');
+        if (!options.broken) return raw;
+        const data = JSON.parse(raw);
+        data.positions.pop();
+        return JSON.stringify(data);
+    };
+    ctx.file.ReadTextSync = name => writes.get(name) ?? options.previous ?? '{}';
+    ctx.file.WriteTextSync = (name, text) => {
+        if (options.writeError) return false;
+        writes.set(name,text);
+        return true;
+    };
+    ctx.genshin.uid = () => ++uidReads === 1 ? 100000001 : (options.afterUid ?? 100000001);
+    ctx.genshin.getPositionFromMap = () => ({x:3056.6426, y:9416.5742});
+    ctx.switchPartyIfNeeded = ctx.recognizeAndInteract = noop;
+    ctx.readRecord = () => run("record = { records:[], lastActivateTime:new Date(0), lastRunEndingRoute:'收尾额外B' }; state.aimActivateTime = new Date(0)");
+    ctx.processArtifacts = ctx.mora = () => 0;
+    ctx.pathingScript = { runFile: async file => {
+        now += 10_000;
+        routes.push({file, picking:run('state.activatePickUp'), trigger:timers.has('AutoPick'), stage:run('routeProgress?.stage')});
+        if (options.error) throw Error(options.error);
+        return Object.hasOwn(options,'result') ? options.result : {success:true};
+    }};
+    if (options.panel) {
+        ctx.captureGameRegion = () => {
+            captures++;
+            return {find:()=>({isExist:()=>options.panel !== '菜单'}),dispose:()=>disposed++};
+        };
+        ctx.htmlMask = {
+            show: (file,id) => { windows.push([file,id]); return id; },
+            setClickThrough: (id,pass) => windows.push([id,pass]),
+            exists: () => true,
+            send: (id,url,data) => frames.push({id,url,...JSON.parse(data)}),
+            close: id => windows.push(['close',id])
+        };
+    }
+    run("state.aimActivateTime = new Date(0); state.runningRoute = 'A'; state.activatePickUp = false; record.records = []");
+    return {ctx,run,writes,routes,logs,timers,windows,frames,uidReads:()=>uidReads,images:()=>[captures,disposed]};
+}
+
+test('批发 2.7.1 复用原两项配置，激活单独开启时只跑一次，单人拾取优先且不登记',async()=>{
+    const root = path.join(__dirname,'..','js',solo);
+    const manifest = JSON.parse(fs.readFileSync(path.join(root,'manifest.json'),'utf8'));
+    const settings = JSON.parse(fs.readFileSync(path.join(root,manifest.settings_ui),'utf8'));
+    assert.equal(manifest.version,'2.7.1');
+    assert.ok(manifest.saved_files.includes('jar-activation.json'));
+    assert.equal(settings.some(it=>it.name==='activateJar'),false);
+    for (const key of ['snezhnayaActivate','snezhnayaExecute']) assert.equal(settings.find(it=>it.name===key).default,false);
+    for (const pickup_Mode of ['模板匹配拾取','bgi原版拾取']) {
+        for (const [activate,pickup] of [[true,false],[true,true],[false,true],[false,false]]) {
+            const a = bulkWinter({snezhnayaActivate:activate, snezhnayaExecute:pickup, pickup_Mode});
+            await a.run('runMain()');
+            const count = activate || pickup ? 1 : 0;
+            assert.equal(a.routes.length,count + (pickup ? 4 : 0));
+            if (count) assert.deepEqual([a.routes[0].picking,a.routes[0].trigger,a.routes[0].stage],[false,false,'激活']);
+            for (const r of a.routes.slice(1)) assert.deepEqual([r.picking,r.trigger,r.stage],[true,pickup_Mode==='bgi原版拾取','额外']);
+            assert.deepEqual([...a.timers],['AutoSkip']);
+            assert.equal(a.writes.has('jar-activation.json'),activate && !pickup);
+            assert.equal(a.uidReads(),activate && !pickup ? 2 : 0);
+            assert.equal(JSON.parse(a.writes.get('command.json')).command,'report-gain');
+            if (activate && !pickup) {
+                const r = JSON.parse(a.writes.get('jar-activation.json'));
+                assert.deepEqual([r.source,r.action,r.uid,r.route,r.success,r.end-r.start],['bulk','activate','100000001','winter-1',true,10000]);
+                assert.equal(r.requestId,'bulk-100000001-'+r.start);
+                await a.ctx.runActivatePath();
+                assert.equal(a.routes.length,1);
+            }
+        }
+    }
+});
+
+test('批发急速、收尾 B 和已跳过的路线不补登记，联机收尾仍保留原上线与收益',async()=>{
+    for (const [settings,setup] of [[{fastMode:true},''],[{},'state.aimActivateTime = new Date(Date.now()+600000)']]) {
+        const a = bulkWinter(settings);
+        if (setup) a.run(setup);
+        await a.ctx.runActivatePath();
+        assert.equal(a.routes.length,0);
+        assert.equal(a.writes.has('jar-activation.json'),false);
+    }
+    for (const pickup of [false,true]) {
+        const a = bulkWinter({onlyActivate:true,snezhnayaExecute:pickup},{result:{Success:true}});
+        await a.run('runMain()');
+        const cmd = JSON.parse(a.writes.get('command.json'));
+        assert.equal(cmd.command,'online');
+        assert.equal(cmd['command*'],'report-gain');
+        assert.ok(cmd['params*'].reportId);
+        assert.equal(a.routes.length,1);
+        assert.equal(a.writes.has('jar-activation.json'),!pickup);
+    }
+});
+
+test('批发取消、换号、老版终点校验、失败、缺点位或未签收均不得写出激活成功',async()=>{
+    for (const option of [
+        {result:undefined},{result:{success:false}},{result:{Success:false,Message:'地图追踪被手动取消'}},
+        {error:'A task was canceled.'},{afterUid:100000002},{broken:true},{previous:''},
+        {previous:'{"requestId":"old"}'},{writeError:true}
+    ]) {
+        const a = bulkWinter({},option);
+        await a.ctx.runActivatePath();
+        assert.equal(a.routes.length,1);
+        assert.equal(a.writes.has('jar-activation.json'),false);
+        assert.equal(a.logs.some(msg=>msg.includes('等待客户端登记')),false);
+        assert.equal(a.run('routeProgress'),null);
+        if (option.error || option.result?.Message) assert.equal(a.run('state.cancel'),true);
+    }
+});
+
+test('批发进度窗按当前路线显示，菜单隐藏，收尾、取消或异常后关窗并释放图像',async()=>{
+    const root = path.join(__dirname,'..','js',solo);
+    assert.ok(fs.statSync(path.join(root,'assets/MainUI.png')).size);
+    const page = fs.readFileSync(path.join(root,'assets/progress.html'),'utf8');
+    const elements = {}, window = {innerWidth:1920,innerHeight:1080,htmlMask:{},addEventListener:noop};
+    vm.runInNewContext(page.match(/<script>([\s\S]+?)<\/script>/)[1], {
+        window,document:{getElementById:id=>elements[id]??={style:{}}}
+    });
+    for (const option of [{panel:'主界面'},{panel:'菜单'},{panel:'取消',error:'A task was canceled.'},{panel:'异常',error:'路径读取失败'}]) {
+        const a = bulkWinter({},option);
+        if (option.panel==='异常') await assert.rejects(a.run('runMain()'),/路径读取失败/);
+        else await a.run('runMain()');
+        const id = 'aaa-artifacts-progress';
+        assert.deepEqual(a.windows,[['assets/progress.html',id],[id,true],['close',id]]);
+        assert.equal(a.run('routeProgress'),null);
+        assert.equal(a.run('progressWindow'),null);
+        assert.ok(a.frames.length && a.frames.every(frame=>frame.id===id && frame.url==='/progress'));
+        const [images,disposed]=a.images();
+        assert.ok(images>0);
+        assert.equal(images,disposed);
+        if (option.panel==='菜单') assert.ok(a.frames.every(frame=>!frame.visible));
+        if (option.panel==='主界面') {
+            const info = a.frames.find(frame=>frame.visible);
+            assert.equal(info.routeName,'7至冬额外激活CD');
+            window.htmlMask.onMessage({url:info.url,data:info});
+            assert.equal(elements['progress-panel'].hidden,false);
+            assert.equal(elements.progress.textContent,'激活组第 1/1 个');
+            window.htmlMask.onMessage({url:'/progress',data:{data:{visible:false}}});
+            assert.equal(elements['progress-panel'].hidden,true);
+        }
+    }
+});

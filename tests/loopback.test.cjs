@@ -1901,3 +1901,202 @@ for (const [file,renameOnly] of [['rooms.json',false],['user_accounts.json',fals
     assert.deepEqual(Array.from(queue.users,u=>u.uid),[a.uid,b.uid]);
   });
 }
+
+for (const [scenario,n,busy=false,hostOnly=false] of [
+    ['四人自动发车',4],['证据文件占用',4,true],['强制三人',3],['强制两人',2],['地主单人跑',1],['地主不跟跑直接收尾',1,false,true]
+]) test('盗罐回环：桌面与实际盗罐脚本，逐段集合、回单人和三端明细 · '+scenario, {timeout:30000}, async t=>{
+    const app=await start(t);
+    app.get('rooms').find(r=>r.name===room).type='jar';
+    const team=await Promise.all(accounts.slice(0,n).map(id=>app.login(id,{jarProtocol:1,supportsRidePrecheck:true})));
+    const admin=await app.login('admin',{isAdminLogin:true});
+    const mobile=await app.login('B',{isMobile:true});
+    const html=fs.readFileSync(path.join(__dirname,'../client/index.html'),'utf8');
+    const renderer=html.match(/<script>([\s\S]*?)<\/script>/)[1];
+    const scripts=path.join(__dirname,'../js/ArtifactsJarRaiding');
+    const source=fs.readFileSync(path.join(scripts,'main.js'),'utf8');
+    const pcs=team.map((pc,i)=>{
+        const folder='模拟脚本', actions=[], storage=new Map(), files=new Map(), pending=[];
+        const uid=pc.uid, owner=accounts[i];
+        let cycle, polls=0;
+        function write(name,content,source='jar'){
+            files.set(name,{name,file:folder+'/'+name,modified:Date.now(),folder,source,id:randomUUID(),content});
+            return true;
+        }
+        const api={
+            jarInbox:async()=>[...files.values()].filter(r=>['command.json','jar-request.json','jar-proof.json','jar-activation.json'].includes(r.name)),
+            readCommand:async file=>files.get(path.basename(file)),
+            consumeCommand:async(file,id)=>files.get(path.basename(file))?.id===id && files.delete(path.basename(file)),
+            writeFile(file,content,done){write(path.basename(file),content);done(null,true);},
+            readImageMetadata:async()=>({success:false}),listImageMetadata:async()=>({success:true,files:[]}),
+            checkRideSetup:async s=>s.roomType==='jar'&&s.jsFolder===folder?'':'NO_RIDE',
+            closeProcess:async()=>true,startProcess:async(_exe,args)=>{actions.push(args[1]);return i+10;},
+            takePlaceholder:async()=>assert.fail('跟跑者不能交接'),finishPlaceholder:noop
+        };
+        const ctx=vm.createContext({
+            window:{addEventListener:noop,electronAPI:api},document:{getElementById:()=>({checked:false})},
+            setTimeout(fn){if(fn.name==='cycle') cycle=fn;return 1;},clearTimeout:noop,crypto:{randomUUID},noop,
+            localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},
+            owner,uid,folder,emit(name,data){ if(data.type==='jar') pending.push(data); pc.send(data); }
+        });
+        const run=expr=>vm.runInContext(expr,ctx);
+        run(renderer);
+        run("addLog=updateOnlineList=noop; socket={connected:true,emit}; isLoggedIn=fileWatcherState.isRunning=true;accountId=owner;"+
+            "getBgiFolderPath=()=> '模拟';schedules=[{trigger:{type:'trigger-ride',config:{uid,username:owner,roomType:'jar'}},"+
+            "action:{type:'start-online-dragon',config:{jsFolder:folder,configName:'盗罐'}}}];jarClient.restore()");
+        pc.client.on('ride-precheck',(request,reply)=>run('checkBeforeOnline')(request,reply));
+        async function step(){
+            if(++polls>600) throw Error('模拟通信未在限次内完成 '+owner);
+            await cycle();
+            while(pending.length) {
+                const req=pending.shift();
+                const result=await pc.next('jar-result',m=>m.requestId===req.requestId);
+                assert.equal(result.ok,true,req.action+' '+result.reason);
+                await run('jarClient.reply')(result);
+            }
+        }
+        let sign=0,picking=false,stage=0, frames=0, observed;
+        const js=vm.createContext({
+            settings:{autoReonline:['0','1','4',undefined][i],waitingOneDragon:'联机等待'},
+            file:{ReadImageMatSync:x=>x,WriteTextSync:write,ReadTextSync:name=>
+                busy && name==='jar-proof.json' ? '{"old":true}' : name.startsWith('assets/') ? fs.readFileSync(path.join(scripts,name),'utf8'):files.get(name)?.content||'{}'},
+            log:{info:noop,warn:noop,error:msg=>assert.fail(msg)},RecognitionObject:{TemplateMatch:x=>x,ocr:noop},
+            genshin:{returnMainUi:noop,uid:()=>uid,clearPartyCache:noop}, setGameMetrics:noop,
+            sleep:async()=>{await step();await new Promise(resolve=>setTimeout(resolve,2));},
+            dispatcher:{AddTrigger:()=>{assert.equal(picking,false);picking=true;},ClearAllTriggers:()=>{picking=false;}},
+            RealtimeTimer:class{},
+            captureGameRegion:()=>({dispose:noop,findMulti:()=>{
+                if(i!==1||stage!==2||!picking) return [];
+                if(++frames===2) observed();
+                return [{text:'获得'},{text:'游医的药壶 ×1'}];
+            }}),
+            pathingScript:{run:async json=>{
+                const tp=JSON.parse(json).positions[0].type==='teleport';
+                assert.equal(picking,!tp);
+                if(tp) stage++;
+                actions.push((tp?'传送':'执行')+stage);
+                // 只推进到第二次实际取图，避免机器繁忙时按固定毫秒数提前跑完。
+                if(!tp && i===1 && stage===2) await new Promise(resolve=>{observed=resolve;});
+                return {success:true};
+            }}
+        });
+        vm.runInContext(source.slice(0,source.lastIndexOf('(async () =>')),js);
+        js.getPlayerSign=js.playerSignOnFrame=()=>sign;
+        js.autoEnter=async(config,entered)=>{
+            assert.ok(n>1);
+            assert.equal(config.maxEnterCount,n-1);
+            sign=n===4?[1,4,2,3][i]:i+1;
+            if(i) {assert.equal(config.enteringUID,team[0].uid);entered(sign);}
+            return true;
+        };
+        js.collectHostEvidence=()=>undefined;
+        js.waitForMainUI=()=>true;
+        js.switchPartyIfNeeded=noop;
+        js.leaveTeam=()=>{sign=0;actions.push('单人');};
+        return {run,actions,step,write,async play(){await js.runJar();await step();assert.equal(picking,false);}};
+    });
+    pcs[0].write('jar-activation.json',JSON.stringify({requestId:randomUUID(),action:'activate',route:'winter-1',
+        start:Date.now()-60000,end:Date.now(),uid:team[0].uid,success:true}),'bulk');
+    await pcs[0].step();
+    for(const [i,pc] of team.entries()){
+        if(i===1) {
+            mobile.send({type:'mobile-command',data:{command:'online',requestId:randomUUID(),targetConnectionId:pc.info.connectionId,
+                params:{roomType:'jar',hostOnly:false,uid:pc.uid,username:'B',roomName:room}}});
+            const result=(await mobile.next('mobile-command-result')).data;
+            assert.equal(result.success,true,result.message);
+        } else {
+            const result=await pc.online({roomType:'jar',hostOnly:i===0&&hostOnly,notHost:false});
+            assert.equal(result.type,'user-online-success',result.message);
+        }
+    }
+    if (n<4) {
+        admin.send({type:'force-jar-ride',roomName:room,confirmed:true});
+        const res=await admin.next(['jar-ride-forced','error']);
+        assert.equal(res.type,'jar-ride-forced',res.message);
+        assert.equal(res.count,n);
+    }
+    const notices=await Promise.all(team.map(p=>p.next('ride-message-1')));
+    const rideId=notices[0].rideId;
+    assert.equal(notices[0].rideInfo.members.length,n-1);
+    assert.equal(notices[0].rideInfo.forcedSeats,n<4?n:undefined);
+    for(const [i,pc] of pcs.entries()) {
+        assert.equal(notices[i].rideInfo.roomType,'jar');
+        await pc.run('handleRideMessage1')(notices[i]);
+    }
+    const starts=await Promise.all(team.map(p=>p.next('ride-message-2')));
+    for(const [i,pc] of pcs.entries()) await pc.run('handleRideMessage2')(starts[i]);
+    team.at(-1).send({type:'get-current-user-info'});
+    await team.at(-1).next('user-info');
+    const balances=()=>accounts.slice(0,4).map(id=>app.get('userAccounts')[id].points);
+    assert.deepEqual(balances(),[20,20,20,20]);
+    await Promise.all(pcs.map(pc=>pc.play()));
+    for(const pc of pcs) {
+        assert.deepEqual(pc.actions,['盗罐',...Array.from({length:hostOnly?0:7},(_,i)=>['传送'+(i+1),'执行'+(i+1)]).flat(),'单人']);
+        assert.equal(pc.run('jarClient.busy()'),false);
+    }
+    assert.deepEqual(balances(),[19+n,...Array(n-1).fill(19),...Array(4-n).fill(20)]);
+    admin.send({type:'get-ride-records',date:rideId.slice(0,10)});
+    const record=(await admin.next('ride-records')).data.find(r=>r.rideId===rideId);
+    assert.equal(record.jar.phase,'ended');
+    assert.equal(record.jar.settlement,n===1?'solo':'paid');
+    assert.equal(record.jar.stages.length,hostOnly?0:7);
+    assert.ok(record.jar.stages.every(stage=>stage.release.length===n && stage.done.length===n));
+    assert.equal(record.jar.forcedSeats,n<4?n:undefined);
+    if(n>1) {
+        assert.equal(record.jar.proof.uid,team[1].uid);
+        assert.equal(record.jar.proof.stage,2);
+        assert.equal(record.jar.entered[team[1].uid].player,n===4?4:2);
+        assert.deepEqual(Array.from(record.jar.counts),Array(n).fill(1));
+        assert.equal(record.jarPoints.length,n);
+    } else {
+        assert.equal(record.jar.proof,undefined);
+        assert.equal(record.jar.counts,undefined);
+    }
+    const counts=Array(n).fill(null);
+    if(n>1) counts[1]=1;
+    for(const reader of n>1?[mobile,team[1]]:[]){
+        reader.send({type:'get-my-ride-records'});
+        const data=(await reader.next('my-ride-records')).data.find(r=>r.rideId===rideId);
+        assert.equal(data.jar.settlement,'paid');
+        assert.equal(data.jarPoints,undefined);
+        assert.equal(data.jar.hashes,undefined);
+        assert.equal(data.jar.sockets,undefined);
+        assert.equal(data.myPointChanges.length,1);
+        assert.deepEqual(Array.from(data.jar.counts),counts);
+        assert.deepEqual([data.myPointChanges[0].before,data.myPointChanges[0].after],[20,19]);
+        reader.send({type:'get-my-point-history'});
+        const entries=(await reader.next('my-point-history')).data.filter(r=>r.rideId===rideId);
+        assert.equal(entries.length,1);
+        assert.equal(entries[0].kind,'jar');
+        assert.equal(entries[0].seat,2);
+        assert.equal(entries[0].jar,undefined);
+        reader.send({type:'get-my-point-ride',serial:entries[0].serial,requestId:7});
+        const detail=(await reader.next('my-point-ride',m=>m.requestId===7)).data;
+        assert.equal(detail.rideId,rideId);
+        assert.equal(detail.jar.proof.stage,2);
+        assert.equal(detail.jar.entered[team[1].uid].player,n===4?4:2);
+        assert.deepEqual(Array.from(detail.jar.counts),counts);
+        assert.equal(detail.jar.hashes,undefined);
+        assert.equal(detail.jar.sockets,undefined);
+        assert.equal(detail.pointEntries,undefined);
+        assert.deepEqual(detail.myPointChanges,data.myPointChanges);
+    }
+    // 只推进桌面保护计时。0 不再排，第 1 次已生效的队员目标为 1 时也不排，其他队员带原车标识重排。
+    for (const [i,pc] of pcs.entries()) {
+        pc.run('const after=Date.now()+121000;Date.now=()=>after;dragonTimer=timerType=null;resetPreparedRide()');
+        await pc.step();
+        await pc.step();
+        await pc.step();
+        assert.deepEqual(pc.actions.slice(-2),['单人','联机等待']);
+        assert.equal(pc.run("JSON.parse(localStorage.getItem('mojang-jar-v1')).plan"),undefined);
+        if (i>=2) {
+            const cooldown=await team[i].next('online-cooldown');
+            assert.equal(cooldown.data.rideIdentifier,rideId);
+            assert.equal(cooldown.data.uid,team[i].uid);
+            assert.equal(cooldown.data.roomType,'jar');
+        } else {
+            team[i].send({type:'get-current-user-info'});
+            await team[i].next('user-info');
+            assert.equal(team[i].inbox.some(m=>m.type==='online-cooldown'),false);
+        }
+    }
+});

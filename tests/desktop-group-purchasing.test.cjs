@@ -1094,7 +1094,7 @@ test('取消、切号、换车或调度删除后才回来的进度一律不转�
 
 test('主进程仅读取已配置团购目录下的固定进度文件，拒绝异常路径和超限内容',()=>{
   const main=fs.readFileSync(path.join(__dirname,'../client/main.js'),'utf8');
-  const block=main.slice(main.indexOf("ipcMain.handle('read-ride-progress'"),main.indexOf("ipcMain.handle('read-command'"));
+  const block=main.slice(main.indexOf("ipcMain.handle('read-ride-progress'"),main.indexOf('\n});',main.indexOf("ipcMain.handle('read-ride-progress'"))+4);
   let read, size=10, regular=true, count=0;
   vm.runInNewContext(block,{path,validPath:s=>!!s,groupDirectories:()=>['模拟目录'],key:x=>x,
     ipcMain:{handle:(_,fn)=>{read=fn;}},fs:{lstatSync:()=>({isFile:()=>regular,size}),
@@ -3318,7 +3318,7 @@ test('主进程在下载或预解压期间移除团购目录，不会提交安�
         const ctx=vm.createContext({
             ipcMain:{handle(_channel,fn){install=fn;}},app:{isPackaged:true},clientFolder:folder,
             activeUpdate:null,path,AbortController,releaseOrigin:'模拟',os:{tmpdir:()=>folder},
-            validPath:path.isAbsolute,key:f=>f,groupDirectories:()=>configured?[folder]:[],
+            validPath:path.isAbsolute,key:f=>f,canUpdateGroup:dir=>configured && dir===folder,
             fetch:async()=>({ok:true,headers:{get:()=>0}}),require:()=>({Readable:{fromWeb:()=>new EventEmitter()}}),
             pipeline:async()=>{if(step==='下载后')configured=false;},
             spawn:()=>{spawned=true;return child;},
@@ -3763,5 +3763,737 @@ test('断线时房主只确认原2P后关闭 BGI，重启补发已确认的席�
         await again.run('handlePlaceholderMessage')({ ...end,type:'placeholder-ack',request:end.type,accepted:true });
         again.run('processRetryQueue()');
         assert.equal(again.sent.length,1);
+    }
+});
+
+test('盗罐资格提示随只当地主选项变化，不重复查询或显示本车次数',async()=>{
+    const d=await jarDesktop({host:true});
+    const field=d.run('id=>document.getElementById(id)');
+    const check=field('not-host'),hint=field('jar-quota'),status=field('jar-status');
+    field('online-uid').value='100000001';
+    field('online-room').value='罐';
+    check.dataset={};
+    d.run("roomCatalog={罐:{type:'jar'}};syncJarOptions(true)");
+    const query=d.sent.at(-1);
+    await d.reply(query,{count:2,activated:true,host:true,member:true});
+    assert.match(hint.textContent,/2\/6.*可当队员/);
+    check.checked=true;
+    d.run('syncJarOptions()');
+    assert.match(hint.textContent,/仅当地主/);
+    assert.equal(d.sent.length,1);
+    await d.poll('running');
+    assert.match(status.textContent,/地主不跟跑/);
+    assert.doesNotMatch(status.textContent,/今日/);
+    d.advance(10000);
+    d.run('syncJarOptions()');
+    await d.reply(d.sent.at(-1),{count:2,activated:true,used:true,member:true,host:false});
+    assert.match(hint.textContent,/已当地主.*暂不能当地主/);
+    d.advance(10000);
+    d.run('syncJarOptions()');
+    await d.reply(d.sent.at(-1),{count:6,used:true,host:false,member:false});
+    assert.match(hint.textContent,/6\/6.*次数已满/);
+    field('online-room').value='团购';
+    d.run('syncJarOptions(true)');
+    assert.equal(hint.textContent,'');
+    assert.equal(check.checked,false);
+});
+
+test('本车轮询立即更新同 UID 资格，迟到查询和其他 UID 不覆盖当前显示',async()=>{
+    const d=await jarDesktop({host:true});
+    const field=d.run('id=>document.getElementById(id)');
+    const hint=field('jar-quota'),status=field('jar-status');
+    field('online-room').value='罐';
+    field('online-uid').value='100000001';
+    field('not-host').checked=true;
+    d.run("roomCatalog={罐:{type:'jar'}};syncJarOptions()");
+    const old={count:2,activated:true,host:true,member:true,used:false};
+    await d.reply(d.sent.at(-1),{...old,serverNow:1000});
+    assert.match(hint.textContent,/2\/6.*仅当地主/);
+    const poll=async(serverNow,count)=>{
+        d.advance(3000);
+        await d.cycle();
+        await d.reply(d.sent.findLast(m=>m.action==='poll'),{
+            serverNow,count,activated:true,host:false,member:true,used:true,jar:{phase:'running',stages:[]}
+        });
+    };
+    await poll(4000,2);
+    assert.match(hint.textContent,/2\/6.*已当地主.*暂不能当地主/);
+    d.advance(8000);
+    d.run('syncJarOptions()');
+    const late=d.sent.at(-1);
+    assert.equal(late.action,'query');
+    await poll(15000,3);
+    await d.reply(late,{...old,serverNow:12000});
+    assert.match(hint.textContent,/3\/6.*已当地主/);
+    assert.doesNotMatch(status.textContent,/今日/);
+    field('online-uid').value='100000002';
+    d.run('syncJarOptions()');
+    await d.reply(d.sent.at(-1),{...old,uid:'100000002',count:1,serverNow:16000});
+    await poll(18000,3);
+    assert.match(hint.textContent,/1\/6.*仅当地主/);
+    assert.match(status.textContent,/100000001.*今日 3\/6/);
+    d.run("bindCommandAccount('乙')");
+    assert.equal(hint.textContent,'');
+    assert.equal(status.textContent,'');
+});
+
+async function jarDesktop({storage=new Map(),host=false,reverse=false,restore=false}={}) {
+    const d=desktop(storage), actions=[], rows=new Map(), output=new Map();
+    const jsFolder='D:/模拟/User/JsScript/ArtifactsJarRaiding';
+    const uid='100000001';
+    d.api.jarInbox=async()=>[...rows.values()].filter(r=>r.folder===jsFolder);
+    d.api.consumeCommand=async(file,id)=>rows.get(file)?.id===id && rows.delete(file);
+    d.api.readCommand=async file=>rows.get(file);
+    d.api.writeFile=(file,value,callback)=>{output.set(file,JSON.parse(value));callback(null,true);};
+    d.api.takePlaceholder=async task=>{actions.push('接管'+task.rideId);return true;};
+    d.api.finishPlaceholder=async task=>{actions.push('复核'+task.rideId);return {};};
+    d.api.closeProcess=async name=>{actions.push(name);return true;};
+    d.api.startProcess=async(_exe,args)=>{actions.push(args[1]);return 1234;};
+    d.api.listImageMetadata=async()=>({success:true,files:[]});
+    d.api.checkRideSetup=async setup=>{
+        assert.equal(setup.jsFolder.endsWith('ArtifactsJarRaiding'),setup.roomType==='jar');
+        return '';
+    };
+    d.run(`
+        let cycle;
+        setTimeout=fn=>{if(fn.name==='cycle')cycle=fn;return 1;};
+        socket.connected=isLoggedIn=fileWatcherState.isRunning=true;
+        getBgiFolderPath=()=>'D:/模拟';
+        const trigger=roomType=>({id:roomType,trigger:{type:'trigger-ride',config:{uid:'100000001',username:'甲',roomType}},
+            action:{type:'start-online-dragon',config:{configName:roomType==='jar'?'盗罐':'联机',
+            jsFolder:'D:/模拟/User/JsScript/'+(roomType==='jar'?'ArtifactsJarRaiding':'ArtifactsGroupPurchasing')}}});
+        const auto={id:'自动',trigger:{type:'file-command',config:{filePath:'自动'}},action:{type:'file-command',config:{filePath:'自动'}}};
+        schedules=[trigger('group'),trigger('jar'),auto];
+        currentRideIdentifier='';
+        jarClient.restore();
+        const endProtection=()=>{dragonTimer=timerType=null;resetPreparedRide();};
+        const stored=()=>JSON.parse(localStorage.getItem('mojang-jar-v1'));
+        const pendingJarReports=()=>JSON.parse(localStorage.getItem('pendingJarReports:'+accountId)||'[]');
+    `);
+    if(reverse) d.run('schedules.reverse()');
+    if(!restore) {
+        const riders=['甲','乙','丙','丁'].map((username,i)=>({username,uid:'10000000'+(i+1),hostOnly:!i&&host}));
+        if(!host) [riders[0],riders[1]]=[riders[1],riders[0]];
+        const rideInfo={host:riders[0],members:riders.slice(1),room:'罐',roomType:'jar',route:'winter-1'};
+        await d.run('handleRideMessage1')({rideInfo,rideId:'本车',seatUid:uid,placeholderProtocol:1});
+        assert.equal(d.sent.at(-1).ready,true,JSON.stringify(d.logs.slice(-2)));
+        await d.run('handleRideMessage2')({rideId:'本车',seatUid:uid,requireLaunchAck:true,cancelCleanup:true});
+        assert.equal(d.sent.at(-1).success,true);
+        assert.equal(actions.at(-1),'盗罐');
+        assert.equal(output.size,1);
+        const match=output.get(jsFolder+'/匹配信息.json');
+        assert.equal(match.onlineInfo.hostOnly,host);
+        assert.equal(match.onlineInfo.roomType,'jar');
+        assert.equal(match.myPosition,host?'1':'2');
+        assert.ok(match.placeholderChannel);
+        actions.length=0;
+        d.sent.length=0;
+    }
+    const cycle=()=>d.run('cycle()');
+    function put(name,data,file=jsFolder+'/'+name) {
+        const row={file,id:randomUUID(),name,modified:d.run('Date.now()'),folder:jsFolder,source:'jar',content:JSON.stringify(data)};
+        rows.set(file,row);
+        return row;
+    }
+    const fields=()=>({rideId:'本车',uid,channel:d.run('stored().task.channel')});
+    const cmd=async(command,data={})=>{
+        put('command.json',{'mojiang-command':true,command:'jar-'+command,params:{...fields(),...data}});
+        await cycle();
+    };
+    const batch=async(batchId='同一批',params={})=>{
+        const row=put('command.json',{'mojiang-command':true,command:'online',params:{
+            username:'甲',uid,room:'罐',roomType:'jar',hostOnly:host,...params
+        },batchId,'command*':'start-dragon','params*':{dragonName:'联机等待'}},'自动');
+        return d.run('consumeFileCommand')('自动',row,()=>true,{schedule:d.run('auto')});
+    };
+    const reply=async(request,fields={})=>{
+        assert.ok(request,JSON.stringify(d.logs.slice(-3)));
+        await d.run('jarClient.reply')({type:'jar-result',ok:true,uid,requestId:request.requestId,rideId:request.rideId,...fields});
+    };
+    const poll=async phase=>{
+        d.advance(3000);
+        await cycle();
+        await reply(d.sent.findLast(r=>r.action==='poll'),{jar:{phase,stages:[]}});
+    };
+    const release=()=>{d.advance(120001);d.run('endProtection()');};
+    return {...d,cycle,put,fields,cmd,batch,reply,poll,actions,output,rows,release,jsFolder};
+}
+
+test('盗罐同名同 UID 双调度互换顺序，早到的上线批次等本车归还、保护到期和结算后排队一次',async()=>{
+    for(const reverse of [true,false]) {
+        const d=await jarDesktop({reverse});
+        assert.equal(d.run("rideSetup('甲','100000001').configName"),'联机');
+        assert.equal(await d.batch(),true);
+        assert.equal(d.run("stored().plan.rideId"),'本车');
+        await d.poll('reporting');
+        await d.cycle();
+        assert.equal(d.actions.length,0);
+        if(reverse) d.release();
+        await d.cmd('returned');
+        if(!reverse) {
+            assert.equal(d.actions.length,0);
+            d.release();
+        }
+        await d.cycle();
+        assert.deepEqual(d.actions,['BetterGI.exe','联机等待']);
+        assert.ok(!d.sent.some(m=>m.type==='user-online'||m.action==='query'));
+        await d.poll('ended');
+        await d.cycle();
+        await d.reply(d.sent.findLast(r=>r.action==='query'),{member:true});
+        await d.batch();
+        await d.cycle();
+        const online=d.sent.filter(m=>m.type==='user-online');
+        assert.equal(online.length,1);
+        assert.equal(online[0].roomType,'jar');
+        assert.equal(online[0].hostOnly,false);
+        assert.equal(online[0].rideIdentifier,'本车');
+        assert.ok(online[0].autoOnlineRequestId);
+        assert.equal(d.actions.length,2);
+    }
+});
+
+test('盗罐六次耗尽、取消自动上线和断网均不吞掉已归还后的日常，换号、调度删除与换车撤销整批',async()=>{
+    for(const mode of ['上限','取消','断网','换号','删除','换车']) {
+        const d=await jarDesktop();
+        await d.cmd('returned');
+        await d.poll('ended');
+        await d.batch();
+        if(mode==='断网') d.run('isLoggedIn=socket.connected=false');
+        if(mode==='取消') d.run('jarClient.waiting((params,label,cancel)=>cancel())');
+        if(mode==='换号') d.run("bindCommandAccount('乙')");
+        if(mode==='删除') d.run("schedules=schedules.filter(s=>s.id!=='jar')");
+        if(mode==='换车') d.run("currentRideIdentifier='下车'");
+        d.release();
+        await d.cycle();
+        if(mode==='上限') await d.reply(d.sent.findLast(m=>m.action==='query'),{count:6,member:false,host:false,reason:'已满六次'});
+        await d.cycle();
+        assert.deepEqual(d.actions,['上限','取消','断网'].includes(mode)?['BetterGI.exe','联机等待']:[],mode);
+        assert.equal(d.sent.some(r=>r.type==='user-online'),false);
+    }
+});
+
+test('盗罐脚本收尾按最终有效次数决定重排，达标、停用、无资格仍只启动一次日常',async()=>{
+    for(const [mode,target,count,expected] of [
+        ['第4次从未当地主',4,4,0],['第4次补报',4,4,0],['空车仍3次',4,3,1],['入场取消',4,3,1],
+        ['默认6次',6,5,1],['满6次',6,6,0],['停用',0,0,0],['无资格',4,3,0],['次数未知',4,undefined,0],
+        ['仅地主可用',4,3,1],['主动取消',4,2,0],['不启日常',4,3,1],['只当地主',4,3,0]
+    ]) {
+        const d=await jarDesktop({host:mode==='只当地主'});
+        const params={autoReonline:target,waitingOneDragon:mode==='不启日常'?'':'联机等待'};
+        d.run("schedules=schedules.filter(s=>s.id!=='自动')");
+        await d.cmd('returned',params);
+        if(mode==='主动取消') d.run('jarClient.waiting((params,label,cancel)=>cancel())');
+        if(mode==='第4次补报') {
+            await d.poll('reporting');
+            d.release();
+            await d.cycle();
+            assert.equal(d.sent.some(r=>r.action==='query'||r.type==='user-online'),false);
+            assert.deepEqual(d.actions,['BetterGI.exe','联机等待']);
+        }
+        await d.poll(mode==='入场取消'?'cancelled':'ended');
+        if(mode!=='第4次补报') d.release();
+        await d.cycle();
+        const query=d.sent.find(r=>r.action==='query');
+        if(mode==='主动取消'||!target) assert.equal(query,undefined,mode);
+        else {
+            assert.equal(query?.hostOnly,mode==='只当地主',mode);
+            const result={count,member:!['仅地主可用','无资格','只当地主'].includes(mode),host:mode==='仅地主可用',used:false};
+            await d.reply(query,result);
+            await d.reply(query,result);
+        }
+        await d.cmd('returned',params);
+        await d.cycle();
+        const online=d.sent.filter(r=>r.type==='user-online');
+        assert.equal(online.length,expected,mode);
+        if(expected) {
+            assert.equal(online[0].room,'罐');
+            assert.equal(online[0].username,'甲');
+            assert.equal(online[0].roomType,'jar');
+            assert.equal(online[0].uid,'100000001');
+            assert.equal(online[0].rideIdentifier,'本车');
+            assert.ok(online[0].autoOnlineRequestId);
+        }
+        assert.deepEqual(d.actions,mode==='不启日常'?[]:['BetterGI.exe','联机等待'],mode);
+        assert.equal(d.run('stored().plan'),undefined,mode);
+    }
+});
+
+test('盗罐旧尾步先到或晚到均不覆盖脚本目标，独立任务仍可首次上线',async()=>{
+    for(const mode of ['先到','晚到','已完成后','已取消']) {
+        const d=await jarDesktop();
+        if(mode==='先到'||mode==='已取消') await d.batch();
+        if(mode==='已取消') d.run('jarClient.waiting((params,label,cancel)=>cancel())');
+        await d.cmd('returned',{autoReonline:4,waitingOneDragon:'目标日常'});
+        if(mode==='晚到') await d.batch();
+        await d.poll('ended');
+        d.release();
+        await d.cycle();
+        if(mode!=='已取消') await d.reply(d.sent.findLast(r=>r.action==='query'),{member:true,count:4});
+        await d.cycle();
+        if(mode==='已完成后') await d.batch();
+        await d.cycle();
+        assert.equal(d.run('stored().plan'),undefined,mode);
+        assert.equal(d.sent.filter(r=>r.action==='query').length,Number(mode!=='已取消'),mode);
+        assert.equal(d.sent.some(r=>r.type==='user-online'),false,mode);
+        assert.deepEqual(d.actions,['BetterGI.exe','目标日常'],mode);
+        d.run("endProtection();jarClient.groupStarted()");
+        await d.batch('下一批');
+        await d.cycle();
+        await d.reply(d.sent.findLast(r=>r.action==='query'),{member:true,count:4});
+        const next=d.sent.filter(r=>r.type==='user-online');
+        assert.equal(next.length,1);
+        assert.equal(next[0].rideIdentifier,undefined);
+    }
+});
+
+test('盗罐脚本收尾复用发车调度，冷却仅重排一次，撤销调度后不再补试',async()=>{
+    for(const remove of [false,true]) {
+        const d=await jarDesktop();
+        await d.cmd('returned',{autoReonline:4,waitingOneDragon:''});
+        await d.poll('ended');
+        d.release();
+        await d.cycle();
+        await d.reply(d.sent.findLast(m=>m.action==='query'),{count:3,member:true});
+        const data=d.sent.find(m=>m.type==='user-online');
+        d.run('deferAutoOnline')({accountId:'甲',data,retryAfterMs:10000,autoOnlineRequestId:data.autoOnlineRequestId});
+        if(remove) d.run("schedules=schedules.filter(s=>s.id!=='jar')");
+        d.advance(10001);
+        d.run('drainFileControls();drainFileControls()');
+        assert.equal(d.sent.filter(r=>r.cooldownRetry).length,Number(!remove));
+    }
+});
+
+test('盗罐仅不跟跑地主可交接，服务许可前不关，断线重启保留接管，散队或90分钟只恢复一次',async()=>{
+    for(const timeout of [false,true]) {
+        const storage=new Map();
+        const d=await jarDesktop({host:true,storage});
+        await d.cmd('declare',{dragonName:'地主收尾'});
+        await d.cmd('ready',{startedAt:d.run('Date.now()')});
+        await d.poll('entering');
+        assert.deepEqual(d.actions,[]);
+        const register=d.sent.findLast(m=>m.action==='handoff' && m.state==='registered');
+        await d.reply(register,{canClose:true,jar:{phase:'running',handoff:'registered'}});
+        await d.reply(register,{canClose:true,jar:{phase:'running'}});
+        assert.deepEqual(d.actions,['接管本车']);
+        assert.equal(d.run('stored().task.handoff'),'holding');
+        await d.cmd('returned',{autoReonline:6,waitingOneDragon:'不应启动'});
+        assert.equal(d.run('stored().plan'),undefined);
+        const again=await jarDesktop({host:true,storage,restore:true});
+        if(timeout) {
+            again.run('isLoggedIn=socket.connected=false');
+            again.advance(5405000);
+        } else {
+            await again.poll('leaving');
+            assert.equal(again.actions.length,0);
+            again.release();
+            await again.poll('reporting');
+        }
+        await again.cycle();
+        await again.cycle();
+        assert.deepEqual(again.actions,['复核本车','BetterGI.exe','地主收尾']);
+        assert.equal(again.run('stored().task.handoff'),'started');
+    }
+});
+
+test('盗罐脚本回执精确对应原文件，旧车不出证，断网证据先存再签收，回执后不再重发',async()=>{
+    const d=await jarDesktop();
+    const req={...d.fields(),requestId:'请求一',action:'ready',stage:1};
+    d.put('jar-request.json',req);
+    await d.cycle();
+    const frame=d.sent.find(r=>r.requestId==='请求一');
+    assert.ok(frame.key);
+    await d.reply(frame,{jar:{phase:'running'}});
+    const output=d.output.get(d.jsFolder+'/jar-response.json');
+    assert.equal(output.requestId,'请求一');
+    assert.equal(output.key,undefined);
+    d.run('isLoggedIn=socket.connected=false');
+    const proof={...d.fields(),requestId:'证据一',action:'proof',source:'obtained',route:'winter-1',item:'游医的药壶',stage:1};
+    d.put('jar-proof.json',{...proof,rideId:'旧车'});
+    await d.cycle();
+    assert.equal(d.run('pendingJarReports()?.length || 0'),0);
+    d.put('jar-proof.json',proof);
+    await d.cycle();
+    assert.equal(d.rows.size,0);
+    assert.equal(d.run('pendingJarReports().length'),1);
+    d.run('isLoggedIn=socket.connected=true');
+    await d.cycle();
+    const sent=d.sent.find(r=>r.action==='proof');
+    await d.reply(sent,{retry:true});
+    await d.cycle();
+    await d.reply(sent);
+    d.advance(5000);
+    await d.cycle();
+    assert.equal(d.sent.filter(r=>r.action==='proof').length,2);
+    assert.equal(d.run('pendingJarReports().length'),0);
+});
+
+test('盗罐主进程按清单隔离目录、同 UID 调度与团购更新，接管按内部名称校验并保留原车关停回执',async t=>{
+    const root=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'mojang-jar-test-'));
+    t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+    const base=path.join(root,'User','JsScript'), dragons=path.join(root,'User','OneDragon');
+    const group=path.join(base,'ArtifactsGroupPurchasing'), jar=path.join(base,'ArtifactsJarRaiding');
+    const main=fs.readFileSync(path.join(__dirname,'..','client','main.js'),'utf8');
+    const src=main.slice(main.indexOf('const configPath ='),main.indexOf("ipcMain.on('get-app-path'"))+
+        main.slice(main.indexOf('function commandPath('),main.indexOf('for (const [channel, type, allowed]'));
+    const ipc=new Map(), calls=[];
+    const ctx=vm.createContext({
+        fs,path,crypto:require('node:crypto'),app:{getPath:()=>root},clientFolder:root,setTimeout,clearTimeout,
+        ipcMain:{on(){},handle:(channel,fn)=>ipc.set(channel,fn)},root,jar,group,
+        fake:{exitCode:null,signalCode:null,once(event,cb){assert.equal(event,'exit');this.done=cb;},
+            kill(){calls.push('只关本车');this.done();return true;}}
+    });
+    const run=expr=>vm.runInContext(expr,ctx);
+    const invoke=(name,data)=>ipc.get(name)(null,data);
+    fs.mkdirSync(dragons,{recursive:true});
+    fs.writeFileSync(path.join(root,'BetterGI.exe'),'');
+    const put=(dir,file,data)=>fs.writeFileSync(path.join(dir,file),typeof data==='string'?data:JSON.stringify(data));
+    for(const name of ['回到单人','世界权限','AutoMojang','AAA-Artifacts-Bulk-Supply','ArtifactsGroupPurchasing','ArtifactsJarRaiding']) {
+        const dir=path.join(base,name);
+        fs.mkdirSync(dir,{recursive:true});
+        const original=path.join(__dirname,'..','js',name);
+        const stub=['回到单人','世界权限'].includes(name);
+        put(dir,'manifest.json',stub?{main:'main.js'}:fs.readFileSync(path.join(original,'manifest.json'),'utf8'));
+        if(!stub) put(dir,'settings.json',fs.readFileSync(path.join(original,'settings.json'),'utf8'));
+        put(dir,'main.js','');
+    }
+    const preset=roomType=>({trigger:{type:'trigger-ride',config:{roomType,uid:'100000001',username:'甲'}},
+        action:{type:'start-online-dragon',config:{jsFolder:roomType==='jar'?jar:group,configName:roomType==='jar'?'盗罐':'团购'}}});
+    put(root,'config.json',{bgiFolder:root,schedules:[preset('jar'),preset('group')]});
+    run(src+'\nloadDesktopPermissions();validateDesktopConfig(desktopConfig)');
+    assert.equal(run('canUpdateGroup(group)'),true);
+    assert.equal(run('canUpdateGroup(jar)'),false);
+    assert.throws(()=>run('validateDesktopConfig({...desktopConfig,schedules:[{...desktopConfig.schedules[1],action:desktopConfig.schedules[0].action}]})'),/混用/);
+    put(dragons,'另存的名字.json',{Name:'盗罐'});
+    put(dragons,'团购别名.json',{Name:'团购'});
+    const info={uid:'100000001',username:'甲',jsFolder:jar,configName:'盗罐',roomType:'jar',folder:root};
+    for(let i=0;i<2;i++) {
+        assert.equal(await invoke('check-ride-setup',info),'');
+        assert.equal(await invoke('check-ride-setup',{...info,jsFolder:group,roomType:'group',configName:'团购'}),'');
+        assert.equal(await invoke('check-ride-setup',{...info,jsFolder:group}),'CONFIG_CHANGED');
+        run('desktopConfig.schedules.reverse()');
+    }
+    put(dragons,'盗罐.json',{Name:'盗罐'});
+    assert.equal(await invoke('check-ride-setup',info),'DRAGON_INVALID');
+    put(dragons,'盗罐.json',{Name:'回到单人'});
+    put(jar,'jar-request.json',{action:'poll'});
+    put(group,'jar-request.json',{action:'poll'});
+    put(path.join(base,'AAA-Artifacts-Bulk-Supply'),'jar-activation.json',{action:'activate'});
+    assert.deepEqual(Array.from(invoke('jar-inbox'),row=>row.name),['jar-request.json','jar-activation.json']);
+    const task={...info,channel:'本车',rideId:'盗罐-1',dragonName:'回到单人',startedAt:Date.now()};
+    const match={myPosition:1,placeholderChannel:'本车',onlineInfo:{rideIdentifier:task.rideId,uid:task.uid,roomType:'jar',hostOnly:true}};
+    run("activeBgi={child:fake,channel:'本车',folder:root}");
+    put(jar,'匹配信息.json',{...match,myPosition:2});
+    assert.throws(()=>invoke('take-placeholder',task),/不跟跑地主/);
+    put(jar,'匹配信息.json',{...match,onlineInfo:{...match.onlineInfo,hostOnly:false}});
+    assert.throws(()=>invoke('take-placeholder',task),/不跟跑地主/);
+    assert.deepEqual(calls,[]);
+    put(jar,'匹配信息.json',match);
+    assert.equal(await invoke('take-placeholder',task),true);
+    run("lastTake=null;activeBgi={child:fake,channel:'新车',folder:root}");
+    assert.equal(await invoke('take-placeholder',task),true);
+    assert.deepEqual(calls,['只关本车']);
+    assert.equal(invoke('finish-placeholder',{...task,reason:'released'}).recordError,false);
+    assert.equal(fs.existsSync(path.join(jar,'records')),false);
+    put(group,'manifest.json',{jarProtocol:1,main:'main.js'});
+    assert.equal(run('canUpdateGroup(group)'),false);
+    assert.equal(await invoke('check-ride-setup',{...info,jsFolder:group,roomType:'group',configName:'团购'}),'SCRIPT_MISSING');
+});
+
+test('盗罐离场和完成请求先保存待报，换车不串报，重新连接按原事件发一次',async()=>{
+    for(const [action,delay] of [['finish',10000],['finish',25000],['left',119999],['left',120000]]) {
+        const storage=new Map();
+        const d=await jarDesktop({storage});
+        d.run('socket.connected=isLoggedIn=false');
+        const proof={...d.fields(),action:'proof',requestId:'原证据',stage:7,source:'obtained',route:'winter-1',item:'游医的药壶'};
+        const row=pendingProof=>d.put('jar-request.json',{...d.fields(),action,requestId:'收尾',pendingProof});
+        for(const wrong of [{rideId:'上车'},{channel:'上车'},{uid:'100000009'}]) {
+            row({...proof,...wrong});
+            await d.cycle();
+            assert.equal(d.run('pendingJarReports()?.length || 0'),0);
+        }
+        row(proof);
+        await d.cycle();
+        await d.cycle();
+        assert.equal(d.run('pendingJarReports().length'),1);
+        assert.equal(d.rows.size,1);
+        assert.equal(d.sent.length,0);
+        const again=await jarDesktop({storage,restore:true});
+        again.advance(delay);
+        again.put('jar-request.json',{...again.fields(),action,requestId:'收尾',pendingProof:proof});
+        await again.cycle();
+        const sent=again.sent.find(r=>r.action==='proof');
+        assert.equal(sent.requestId,proof.requestId);
+        assert.equal(sent.rideId,proof.rideId);
+        assert.equal(sent.uid,proof.uid);
+        assert.equal(sent.stage,7);
+        assert.ok(sent.key);
+        assert.ok(again.sent.find(r=>r.action===action));
+        assert.equal(again.sent.find(r=>r.action===action).pendingProof,undefined);
+        await again.reply(sent);
+        again.advance(5000);
+        await again.cycle();
+        assert.equal(again.sent.filter(r=>r.action==='proof').length,1);
+        assert.equal(again.run('pendingJarReports().length'),0);
+    }
+});
+
+test('盗罐激活与证据在服务端要求重试后退出或切号，只在原号恢复，保留时间和事件号',async()=>{
+    for(const mode of ['主动退出','切号','重新打开']) {
+        const storage=new Map(), d=await jarDesktop({storage});
+        const proof={...d.fields(),action:'proof',requestId:'证据一',stage:2,source:'obtained',route:'winter-1',item:'游医的药壶'};
+        const active={action:'activate',requestId:'激活一',uid:proof.uid,source:'jar',route:'winter-1',success:true,start:1000,end:2000};
+        d.put('jar-proof.json',proof);
+        d.put('jar-activation.json',active);
+        await d.cycle();
+        assert.equal(d.rows.size,0);
+        const getReports=view=>view.sent.filter(r=>['proof','activate'].includes(r.action));
+        const original=getReports(d);
+        assert.equal(original.length,2);
+        for(const item of original) await d.reply(item,{retry:true});
+        d.sent.length=0;
+        if(mode==='主动退出'||mode==='重新打开') {
+            d.run("const socketMock=socket;socket=null; document.getElementById('main-container').classList.add=()=>{}; document.getElementById('login-container').classList.remove=()=>{}; logout();socket=socketMock");
+        } else {
+            d.run("bindCommandAccount('乙');fileWatcherState.isRunning=true;jarClient.restore()");
+            await d.cycle();
+            assert.equal(getReports(d).length,0);
+            assert.equal(d.run('pendingJarReports().length'),0);
+        }
+        assert.equal(storage.has('mojang-jar-v1'),false);
+        const again=mode==='重新打开'?await jarDesktop({storage,restore:true}):d;
+        if(again===d) d.run("bindCommandAccount('甲');isLoggedIn=socket.connected=fileWatcherState.isRunning=true;jarClient.restore()");
+        await again.cycle();
+        assert.deepEqual(JSON.parse(JSON.stringify(getReports(again))),JSON.parse(JSON.stringify(original)));
+        assert.equal(again.run('jarClient.busy()||false'),false);
+        assert.equal(again.sent.some(item=>item.action==='poll'),false);
+        for(const report of getReports(again)) await again.reply(report);
+        assert.equal(again.run('pendingJarReports().length'),0);
+        const resumed=await jarDesktop({storage,restore:true});
+        await resumed.cycle();
+        assert.equal(getReports(resumed).length,0);
+    }
+});
+
+test('盗罐接管登记超时或关闭失败后立即隐藏取消，脚本留守时不再受理撤销',async()=>{
+    for(const mode of ['未设置','登记超时','关闭失败','已接管']) {
+        const d=await jarDesktop({host:true});
+        const button=d.run("document.getElementById('jar-cancel')");
+        const status=d.run("document.getElementById('jar-status')");
+        await d.cmd('declare',{dragonName:mode==='未设置'?'':'地主收尾'});
+        assert.equal(button.hidden,mode==='未设置');
+        if(mode==='未设置') continue;
+        await d.cmd('ready',{startedAt:d.run('Date.now()')});
+        await d.poll('entering');
+        assert.equal(button.hidden,false);
+        const register=d.sent.findLast(m=>m.action==='handoff'&&m.state==='registered');
+        if(mode==='登记超时') {
+            d.advance(45000);
+            await d.cycle();
+        } else {
+            if(mode==='关闭失败') d.api.takePlaceholder=async()=>false;
+            await d.reply(register,{canClose:true,jar:{phase:'running',handoff:'registered'}});
+        }
+        assert.equal(button.hidden,mode!=='已接管',mode);
+        assert.match(status.textContent,mode==='已接管'?/已接管/:/未接管，由脚本留守/);
+        d.run('jarClient.cancelHandoff()');
+        assert.equal(button.hidden,true);
+        assert.equal(d.run('stored().task.handoff'),mode==='已接管'?'cancelled':'fallback');
+        assert.equal(d.actions.length,Number(mode==='已接管'));
+    }
+});
+
+test('盗罐地主确认关闭并散队后，取消和恢复失败均解除占用，不自动补开也不影响下一车',async()=>{
+    for(const mode of ['已取消','关闭中取消','配置不符','清理失败','尚未关闭','正常']) {
+        const d=await jarDesktop({host:true});
+        await d.cmd('declare',{dragonName:'地主收尾'});
+        await d.cmd('ready',{startedAt:d.run('Date.now()')});
+        await d.poll('entering');
+        const register=d.sent.findLast(m=>m.action==='handoff'&&m.state==='registered');
+        if(mode==='关闭中取消') d.api.takePlaceholder=async()=>{d.run('jarClient.cancelHandoff()');return true;};
+        if(mode==='尚未关闭') d.api.takePlaceholder=async()=>false;
+        await d.reply(register,{canClose:true,jar:{phase:'running',handoff:'registered'}});
+        if(mode==='已取消'||mode==='尚未关闭') d.run('jarClient.cancelHandoff()');
+        if(mode==='配置不符') d.api.finishPlaceholder=async()=>{throw Error('指定一条龙不存在');};
+        if(mode==='清理失败') d.api.closeProcess=async()=>false;
+        d.release();
+        assert.equal(d.run('placeholderBusy()'),true,mode);
+        assert.equal(d.run("addDragonTask('手动')"),false);
+        await d.poll('ended');
+        await d.cycle();
+        await d.cycle();
+        if(mode==='尚未关闭') {
+            assert.equal(d.run('placeholderBusy()'),true);
+            await d.cmd('returned');
+        }
+        assert.equal(d.run('placeholderBusy()'),false,mode);
+        const expected=mode==='正常'?'started':mode==='尚未关闭'?'fallback':['清理失败','配置不符'].includes(mode)?'failed':'cancelled';
+        assert.equal(d.run('stored().task.handoff'),expected);
+        assert.equal(d.actions.filter(a=>a==='地主收尾').length,Number(mode==='正常'));
+        d.api.closeProcess=async()=>true;
+        d.run('dragonTimer=timerType=null');
+        assert.equal(d.run("addDragonTask('手动')"),true);
+        await d.run('activeDragonLaunch');
+        const host={username:'甲',uid:'100000001',hostOnly:true};
+        const rideInfo={host,members:['乙','丙','丁'].map((username,i)=>({username,uid:'10000000'+(i+2)})),room:'罐',roomType:'jar',route:'winter-1'};
+        await d.run('handleRideMessage1')({rideInfo,rideId:'下一车',seatUid:host.uid,placeholderProtocol:1});
+        assert.equal(d.sent.at(-1).ready,true,mode+' '+d.sent.at(-1).reasonCode);
+    }
+});
+
+test('盗罐旧批晚读不触发下一车的关闭、启动和上线，保留新团购联机后来源',async()=>{
+    for(const mode of ['团购','盗罐','取消','准备中','旧批先签收']) {
+        const d=await jarDesktop();
+        await d.cmd('returned');
+        await d.poll('ended');
+        d.release();
+        d.advance(300000);
+        const row=d.put('command.json',{'mojiang-command':true,command:'online',batchId:'旧批',
+            params:{username:'甲',uid:'100000001',room:'罐',roomType:'jar',hostOnly:false},
+            'command*':'start-dragon','params*':{dragonName:'旧批联机等待'}},'自动');
+        const read=()=>d.run('consumeFileCommand')('自动',row,()=>true,{schedule:d.run('auto')});
+        if(mode==='旧批先签收') assert.equal(await read(),true);
+        d.advance(3000);
+        const host={username:'甲',uid:'100000001'};
+        const rideInfo={host,members:['乙','丙','丁'].map((username,i)=>({username,uid:'10000000'+(i+2)})),
+            room:'新房',roomType:mode==='盗罐'?'jar':'group',route:'winter-1'};
+        await d.run('handleRideMessage1')({rideInfo,rideId:'下一车',seatUid:host.uid,placeholderProtocol:1});
+        assert.equal(d.sent.at(-1).ready,true);
+        if(mode==='准备中') assert.equal(await read(),true);
+        await d.run('handleRideMessage2')({rideId:'下一车',seatUid:host.uid,requireLaunchAck:true,cancelCleanup:true});
+        assert.equal(d.sent.at(-1).success,true);
+        if(mode==='取消') await d.run('handleRideCancel')({rideId:'下一车',seatUid:host.uid,cleanup:false});
+        d.advance(2000);
+        if(!['旧批先签收','准备中'].includes(mode)) assert.equal(await read(),true);
+        d.actions.length=d.sent.length=0;
+        d.release();
+        if(mode==='盗罐') {
+            const task=d.run('stored().task');
+            d.put('command.json',{'mojiang-command':true,command:'jar-returned',
+                params:{rideId:'下一车',uid:host.uid,channel:task.channel}});
+        }
+        await d.cycle();
+        assert.equal(d.run('stored().plan'),undefined,mode);
+        assert.deepEqual(d.actions,[]);
+        assert.equal(d.sent.some(m=>m.action==='query'||m.type==='user-online'),false);
+        if(!['盗罐','取消'].includes(mode)) {
+            assert.equal(d.run('stored().group.rideId'),'下一车');
+            d.run("jarClient.groupStarted('下一车')");
+            d.advance(2000);
+            await d.batch('新批');
+            assert.equal(d.run('stored().plan.rideId'),'下一车');
+        }
+    }
+});
+
+test('盗罐独立新日常不借旧车重排，合法短车重试同时核对文件调度和发车调度',async()=>{
+    for(const mode of ['独立新日常','正常重读','发车调度先删','发车调度后删','文件调度后删','改盗罐调度']) {
+        const d=await jarDesktop();
+        await d.cmd('returned');
+        await d.poll('ended');
+        d.release();
+        if(mode==='独立新日常') {
+            assert.equal(d.run("addDragonTask('另一日常')"),true);
+            await d.run('activeDragonLaunch');
+            await new Promise(setImmediate);
+            d.advance(31000);
+            d.run('endProtection()');
+        }
+        await d.batch();
+        await d.cycle();
+        await d.reply(d.sent.findLast(m=>m.action==='query'),{member:true});
+        const request=d.sent.find(m=>m.type==='user-online');
+        assert.ok(request,mode);
+        if(mode==='独立新日常') {
+            assert.equal(request.rideIdentifier,undefined);
+            assert.equal(request.autoOnlineRequestId,undefined);
+            continue;
+        }
+        assert.equal(request.rideIdentifier,'本车');
+        assert.ok(request.autoOnlineRequestId);
+        const drop=id=>d.run('schedules=schedules.filter(s=>s.id!=='+JSON.stringify(id)+')');
+        if(mode==='发车调度先删') drop('jar');
+        d.run('deferAutoOnline')({accountId:'甲',data:request,retryAfterMs:10000,autoOnlineRequestId:request.autoOnlineRequestId});
+        if(mode==='发车调度后删') drop('jar');
+        if(mode==='文件调度后删') drop('自动');
+        if(mode==='正常重读') d.run('schedules=JSON.parse(JSON.stringify(schedules))');
+        if(mode==='改盗罐调度') d.run("schedules=JSON.parse(JSON.stringify(schedules));schedules[1].action.config.configName='其他'");
+        d.advance(10001);
+        d.run('drainFileControls(); drainFileControls()');
+        assert.equal(d.sent.filter(r=>r.cooldownRetry).length,Number(mode==='正常重读'),mode);
+        assert.equal(d.run('pendingFileControls.size'),0);
+    }
+});
+
+test('盗罐第六次后联机等待临时拒绝仅补试一次，回执不明、换车与主动撤销不补开',async()=>{
+    for(const mode of ['临时拒绝','持续拒绝','无回执','切号','换车','撤销','删除','替代任务','手工关闭']) {
+        const d=await jarDesktop();
+        await d.cmd('returned');
+        await d.poll('ended');
+        await d.batch();
+        let attempts=0,started=0;
+        d.api.startProcess=async(_exe,args)=>{
+            if(args[1]!=='联机等待') return 6789;
+            attempts++;
+            if(mode==='无回执') return undefined;
+            if(attempts===1||mode==='持续拒绝') return {reasonCode:'CLOSE_PENDING'};
+            started++;
+            return 3456;
+        };
+        d.release();
+        await d.cycle();
+        await d.reply(d.sent.find(m=>m.action==='query'),{count:6,member:false,host:false});
+        assert.equal(attempts,1);
+        if(mode==='切号') d.run("bindCommandAccount('乙')");
+        if(mode==='换车') d.run("currentRideIdentifier='下一车'");
+        if(mode==='撤销') d.run("jarClient.cancel('本车')");
+        if(mode==='删除') d.run("schedules=schedules.filter(s=>s.id!=='jar')");
+        if(mode==='手工关闭') await d.run('closeBGI()');
+        if(mode==='替代任务') {
+            d.run("addDragonTask('新日常')");
+            await d.run('activeDragonLaunch');
+            await new Promise(setImmediate);
+            d.run('endProtection()');
+        }
+        d.advance(29999);
+        await d.cycle();
+        assert.equal(attempts,1);
+        for(let i=0;i<4;i++){d.advance(30000);await d.cycle();}
+        assert.equal(attempts,['临时拒绝','持续拒绝'].includes(mode)?2:1,mode);
+        assert.equal(started,Number(mode==='临时拒绝'));
+        assert.equal(d.sent.some(m=>m.type==='user-online'),false);
+    }
+});
+
+test('盗罐补试清理途中手动关闭或改开其他日常，普通与补查回执都撤销旧启动',async()=>{
+    for(const cleanup of [true,{closed:true,queryRetried:true}]) {
+        for(const mode of ['正常','手动关闭','替代任务']) {
+            const d=await jarDesktop();
+            await d.cmd('returned');
+            await d.poll('ended');
+            await d.batch();
+            const starts=[];
+            d.api.startProcess=async(_exe,args)=>{
+                starts.push(args[1]);
+                return starts.length===1?{reasonCode:'CLOSE_PENDING'}:3456;
+            };
+            d.release();
+            await d.cycle();
+            await d.reply(d.sent.find(m=>m.action==='query'),{count:6,member:false,host:false});
+            assert.deepEqual(starts,['联机等待']);
+            let complete;
+            d.api.closeProcess=()=>new Promise(resolve=>{complete=resolve;});
+            d.advance(30000);
+            const retry=d.cycle();
+            await new Promise(setImmediate);
+            assert.equal(typeof complete,'function');
+            const manual=mode==='手动关闭'?d.run('closeBGI()'):undefined;
+            if(mode==='替代任务') assert.equal(d.run("addDragonTask('新日常')"),true);
+            d.api.closeProcess=async()=>true;
+            complete(cleanup);
+            await Promise.all([retry,manual]);
+            await new Promise(setImmediate);
+            await d.cycle();
+            assert.deepEqual(starts,mode==='手动关闭'?['联机等待']:['联机等待',mode==='正常'?'联机等待':'新日常'],mode);
+        }
     }
 });

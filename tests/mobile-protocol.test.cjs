@@ -311,3 +311,61 @@ test('手机连续选择两份日志，第一份的迟到分片或空文件不�
         assert.equal(v.run('remoteTransfers.size+remoteRequests.size'),0);
     }
 });
+
+test('手机盗罐只当地主与团购身份隔离，资格限定本机和本 UID，切换电脑废弃旧回执',()=>{
+    const v=mobile(), field=v.inputs;
+    field['mobile-role']={};
+    field['online-not-host'].dataset={jar:'false'};
+    field['mobile-jar-quota']={};
+    const check=field['online-not-host'], hint=field['mobile-jar-quota'];
+    const status={type:'rooms-status',data:{房间:{type:'jar'},大澡堂:{}}};
+    v.receive(status);
+    v.receive(status);
+    assert.equal(v.sent.length,1);
+    assert.match(field['mobile-role'].textContent,/不当队员/);
+    assert.equal(check.checked,false);
+    const reply=(query,count)=>v.receive({type:'jar-result',ok:true,uid:query.uid,requestId:query.requestId,count,activated:true,member:true,host:true});
+    const initial=v.sent.at(-1);
+    reply(initial,2);
+    assert.match(hint.textContent,/2\/6.*已激活/);
+    check.checked=true;
+    v.run('mobileJarOption()');
+    assert.match(hint.textContent,/仅当地主/);
+    assert.doesNotMatch(hint.textContent,/可当队员/);
+    check.checked=false;
+    v.run('mobileJarOption()');
+    assert.match(hint.textContent,/可当队员/);
+    assert.equal(v.sent.length,1);
+    field['online-uid'].value='100';
+    v.run('mobileJarOption()');
+    reply(initial,6);
+    assert.equal(hint.textContent,'');
+    field['online-uid'].value=initial.uid;
+    v.run('mobileJarOption()');
+    const previous=v.sent.at(-1);
+    for(const key of ['remote-log-client-button','remote-log-bgi-button','remote-program-status','schedule-panel','offline-panel']) {
+        field[key]={setAttribute(){},classList:{contains:()=>true}};
+    }
+    field['remote-output']={};
+    field['remote-cmd-input']={};
+    v.run("clearSchedules=renderRemoteLogBrowser=renderRemoteExecutableBrowser=updateCurrentConnectionDisplay=()=>{}; selectConnection('另一台',false)");
+    const current=v.sent.at(-1);
+    assert.notEqual(previous.requestId,current.requestId);
+    reply(current,3);
+    reply(previous,5);
+    assert.match(hint.textContent,/3\/6/);
+    check.checked=true;
+    v.run('sendOnlineCommand()');
+    const online=v.sent.at(-1).data;
+    assert.equal(online.targetConnectionId,'另一台');
+    assert.equal(online.params.roomType,'jar');
+    assert.equal(online.params.hostOnly,true);
+    assert.equal(online.params.notHost,undefined);
+    field['online-room'].value='大澡堂';
+    v.run('mobileJarOption()');
+    assert.equal(check.checked,false);
+    assert.equal(hint.hidden,true);
+    reply(current,1);
+    assert.equal(hint.textContent,'');
+    assert.equal(field['mobile-role'].textContent,'不当房主');
+});

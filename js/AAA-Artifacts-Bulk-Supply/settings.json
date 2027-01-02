@@ -44,6 +44,18 @@
     "label": "急速模式，不激活，不准备，速度最快但收益下降"
   },
   {
+    "name": "snezhnayaActivate",
+    "type": "checkbox",
+    "label": "至冬罐罐激活配置\n收尾 A 激活至冬罐子。未开启下方单人拾取时，成功后通过莫酱登记地主资格。",
+    "default": false
+  },
+  {
+    "name": "snezhnayaExecute",
+    "type": "checkbox",
+    "label": "至冬罐罐拾取配置\n开启后在自己世界拾取，不登记地主资格。参加联机盗罐时请关闭。",
+    "default": false
+  },
+  {
     "name": "decomposeMode",
     "type": "select",
     "label": "#############################################\n狗粮分解配置\n\n狗粮分解模式",
@@ -93,9 +105,19 @@
     "default": "100"
   },
   {
+    "name": "pickup_Mode",
+    "type": "select",
+    "label": "选择拾取模式",
+    "options": [
+      "模板匹配拾取",
+      "bgi原版拾取"
+    ],
+    "default": "模板匹配拾取"
+  },
+  {
     "name": "onlyActivate",
     "type": "checkbox",
-    "label": "只激活收尾和额外路线，不执行\n用于联机收尾获取更高收益\n【不跑联机狗粮别勾】"
+    "label": "联机收尾模式\n收尾额外 A 只激活，留给团购联机收尾。其他路线按原流程执行。\n【不跑联机狗粮别勾】"
   },
   {
     "name": "autoOnline",
