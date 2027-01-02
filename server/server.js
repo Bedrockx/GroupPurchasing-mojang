@@ -936,7 +936,9 @@ const RideManager = {
       for (const user of room.users) {
         if (!this.queueOrder.has(user)) this.queueOrder.set(user, ++this.lastQueueOrder);
       }
-      for (const user of selected) cache.push({ user, originalRoom: roomName });
+      // 同一 UID 可以同时排盗罐与团购。团购先发车时也要保留原盗罐席位的业务日。
+      for (const user of selected) cache.push({ user, originalRoom: roomName,
+        jarDay: user.roomType === 'jar' ? getTodayDateStr() : undefined });
       room.users = room.users.filter(user => !selected.includes(user));
     }
     return cache;
@@ -944,13 +946,13 @@ const RideManager = {
 
   restoreRiders(ride, onlyReady = false) {
     const restored = [];
-    for (const { user, originalRoom } of ride.removedUsersCache || []) {
+    for (const { user, originalRoom, jarDay } of ride.removedUsersCache || []) {
       const account = userAccounts[user.accountId];
       if (!account || account.isFrozen || (onlyReady && !ride.readyStatus?.get(user.uid)) ||
           !io.sockets.sockets.has(user.socketId) || !rooms.some(room => room.name === originalRoom) ||
           (account.rooms && !account.rooms.includes(originalRoom))) continue;
       if (Jar.validate(user, rooms.find(r => r.name === originalRoom)) ||
-          (user.roomType === 'jar' && ride.record.rideInfo.day !== getTodayDateStr())) continue;
+          (user.roomType === 'jar' && (ride.record.rideInfo.day ?? jarDay) !== getTodayDateStr())) continue;
       // 发车期间最后一名候补离开可能导致空队列被回收，房间配置仍在时允许重建。
       const queue = getOrCreateRoom(originalRoom).users;
       if (queue.some(item => item.uid === user.uid)) continue;

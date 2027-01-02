@@ -3081,6 +3081,45 @@ test('盗罐取消启动同日排到候补之后并保留身份，跨日不重�
   }
 });
 
+test('同一 UID 混排时团购先发取消，盗罐原席同日回到队尾，跨日不恢复',async t=>{
+  for(const launch of [false,true]) for(const cross of [false,true]) {
+    const app=await boot(temporaryData(t));
+    const get=app.get, manager=get('RideManager');
+    const names=['混排盗罐','混排团购'];
+    get('rooms').push({name:names[0],mode:'random',type:'jar',count:4},{name:names[1],mode:'random',count:4});
+    const uid=id=>String(100000000+id.charCodeAt(0));
+    for(const id of 'ABCDEF') {
+      const socket=app.connect(id);
+      socket.timeout=()=>({emit:(_event,_request,done)=>done(null,{ok:true})});
+      get('userConnections').set(id,{userInfo:{username:id},connections:[{socketId:id,jarProtocol:1,supportsRidePrecheck:true}]});
+      get('userAccounts')[id]={points:0,rooms:names};
+    }
+    const join=(id,jar)=>app.send(id,{type:'user-online',uid:uid(id),username:id,room:names[jar?0:1],
+      ...(jar?{roomType:'jar',hostOnly:false}:{notHost:id!=='B'})});
+    for(const id of 'AEF') await join(id,true);
+    for(const id of 'BACD') await join(id,false);
+    const order=i=>Array.from(get('roomUsers').get(names[i]).users,u=>u.accountId).join('');
+    assert.equal(order(0),'AEF');
+    await get('checkAndHandleRideInternal')(names[1]);
+    const rideId=[...manager.activeRides.keys()][0];
+    assert.ok(rideId);
+    assert.equal(order(0),'EF');
+    if(cross) app.clock.now+=86400000;
+    for(const id of 'BACD') await app.send(id,{type:'ride-ready',uid:uid(id),rideId,ready:launch||id!=='D',
+      supportsLaunchAck:true,supportsCancelCleanup:true,imageMeta:{hasImage:false}});
+    if(launch) {
+      for(const id of 'BACD') await app.send(id,{type:'ride-started',uid:uid(id),rideId,success:id!=='D'});
+      for(const id of 'BACD') await app.send(id,{type:'ride-cleaned',uid:uid(id),rideId,success:true});
+      app.clock.now+=120001;
+      for(const entry of [...manager.launchRecoveries.values()]) manager.finishLaunchRecovery(entry);
+      const msg=app.messages.find(m=>m.uid==='A'&&m.data.type==='ride-requeue');
+      assert.equal(msg.data.restored.includes(names[0]),!cross);
+    }
+    assert.equal(order(1),launch?'BACD':'BAC');
+    assert.equal(order(0),cross?'EF':'EFA');
+  }
+});
+
 test('盗罐重复入场不覆盖地主复核，上一段结束后再启动无人到达计时',async t=>{
   const a=await jarApp(t);
   for(let i=1;i<=3;i++) await a.send(i,'entered',{player:i+1});
