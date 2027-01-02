@@ -35,7 +35,14 @@ test('至冬十二段原样回拼，保留路线信息、角色和同步点，�
     }
     const full = {...files[0],positions:files.flatMap(file=>file.positions)};
     assert.equal(crypto.createHash('sha256').update(JSON.stringify(full)).digest('hex'),hashes[i]);
-    if(!i) assert.deepEqual(json('../AAA-Artifacts-Bulk-Supply/assets/至冬盗罐激活.json'),full);
+    const filesInBulk = [
+      '激活/7至冬额外激活CD.json',
+      '执行/07【额外】至冬-旧基捷城西盗罐者6.json',
+      '执行/08【额外】至冬-旧基捷城东盗罐者17.json',
+      '执行/09【额外】至冬-旧基捷城东北盗罐者6.json',
+      '执行/10【额外】至冬-旧基捷城西南盗罐者5.json'
+    ];
+    assert.deepEqual(json('../AAA-Artifacts-Bulk-Supply/assets/ArtifactsPath/额外/至冬额外/'+filesInBulk[i]),full);
   }
   for(const [,file] of code.matchAll(/['"](assets\/RecognitionObject\/[^"']+\.png)['"]/g)) assert.ok(read(file).length);
 });

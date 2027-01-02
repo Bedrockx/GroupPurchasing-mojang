@@ -927,7 +927,7 @@ async function runActivatePath() {
             (forceAlternate ? state.runningRoute === 'A' : state.runningEndingAndExtraRoute === '收尾额外A')) {
             const uid = String(await genshin.uid());
             if (!/^\d{8,10}$/.test(uid)) throw Error('至冬激活前无法识别 UID');
-            const winter = JSON.parse(file.ReadTextSync('assets/至冬盗罐激活.json'));
+            const winter = JSON.parse(file.ReadTextSync('assets/ArtifactsPath/额外/至冬额外/激活/7至冬额外激活CD.json'));
             if (winter.info?.name !== '7至冬额外激活CD' || winter.positions?.length !== 10 ||
                 winter.positions.filter(p=>p.type === 'teleport').map(p=>p.id).join(',') !== '1,2,7,8,9')
                 throw Error('至冬激活文件不完整，未登记');
