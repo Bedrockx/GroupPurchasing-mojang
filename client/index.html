@@ -5093,7 +5093,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 if ((ride?.folder ?? bgiFolder) !== getBgiFolderPath()) throw Object.assign(new Error('BGI 主目录已变更'), { reasonCode: 'CONFIG_CHANGED' });
                 if (generation !== loginGeneration || !isScheduleCurrent(ride?.schedule || originalSchedule) ||
                     (placeholder && !placeholderCurrent(placeholder))) throw Object.assign(new Error('账号或调度已变更'), { reasonCode: 'CONFIG_CHANGED' });
-                if (!ride && !isRideTask && state.queryRetried && (retryEpoch !== dragonRetryEpoch || pendingDragonTask || preparedRide || launchRecovery ||
+                if (!ride && !isRideTask && (state.queryRetried || jarPlan?.retryAt) && (retryEpoch !== dragonRetryEpoch || pendingDragonTask || preparedRide || launchRecovery ||
                     timerType === 'protection' || sourceRide !== currentRideIdentifier || Date.now() - closeRequestedAt > 30000)) {
                     throw new Error('任务已被取消、替换或过期，停止补试');
                 }

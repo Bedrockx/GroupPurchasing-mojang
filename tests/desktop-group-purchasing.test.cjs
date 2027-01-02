@@ -4290,3 +4290,37 @@ test('盗罐第六次后联机等待临时拒绝仅补试一次，回执不明�
         assert.equal(d.sent.some(m=>m.type==='user-online'),false);
     }
 });
+
+test('盗罐补试清理途中手动关闭或改开其他日常，普通与补查回执都撤销旧启动',async()=>{
+    for(const cleanup of [true,{closed:true,queryRetried:true}]) {
+        for(const mode of ['正常','手动关闭','替代任务']) {
+            const d=await jarDesktop();
+            await d.cmd('returned');
+            await d.poll('ended');
+            await d.batch();
+            const starts=[];
+            d.api.startProcess=async(_exe,args)=>{
+                starts.push(args[1]);
+                return starts.length===1?{reasonCode:'CLOSE_PENDING'}:3456;
+            };
+            d.release();
+            await d.cycle();
+            await d.reply(d.sent.find(m=>m.action==='query'),{count:6,member:false,host:false});
+            assert.deepEqual(starts,['联机等待']);
+            let complete;
+            d.api.closeProcess=()=>new Promise(resolve=>{complete=resolve;});
+            d.advance(30000);
+            const retry=d.cycle();
+            await new Promise(setImmediate);
+            assert.equal(typeof complete,'function');
+            const manual=mode==='手动关闭'?d.run('closeBGI()'):undefined;
+            if(mode==='替代任务') assert.equal(d.run("addDragonTask('新日常')"),true);
+            d.api.closeProcess=async()=>true;
+            complete(cleanup);
+            await Promise.all([retry,manual]);
+            await new Promise(setImmediate);
+            await d.cycle();
+            assert.deepEqual(starts,mode==='手动关闭'?['联机等待']:['联机等待',mode==='正常'?'联机等待':'新日常'],mode);
+        }
+    }
+});
