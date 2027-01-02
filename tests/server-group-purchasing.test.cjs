@@ -2673,7 +2673,7 @@ for (const mode of ['写入恢复','持续失败','重试前下线','重试前�
 }
 
 // 使用真实的消息处理、四个桌面连接和隔离账本，时钟由测试推进。
-async function jarApp(t, { cancel = false, shared = false, hostOnly = true, preview = false, now } = {}) {
+async function jarApp(t, { cancel = false, shared = false, hostOnly = true, now } = {}) {
   const dir = temporaryData(t);
   let app = await boot(dir, { now });
   const ids = ['A','B','C','D'];
@@ -2684,7 +2684,6 @@ async function jarApp(t, { cancel = false, shared = false, hostOnly = true, prev
   const room = { name: '盗罐测试', type: 'jar', count: 4, mode: 'random' };
   function configure() {
     const get = app.get;
-    get('process').env = { MOJANG_JAR_SCORING: preview ? '' : '1' };
     get('userConnections').clear();
     ids.forEach((id, i) => {
       const account = owner(i);
@@ -2831,13 +2830,53 @@ test('盗罐跨四点沿发车日结算，离场后120秒内可补证', async t 
   assert.deepEqual(a.balance(),[3,-1,-1,-1]);
 });
 
-test('盗罐试运行留证不改账',async t => {
-  const a = await jarApp(t,{preview:true});
+test('盗罐直接按有效车结算，重启后旧的未计分记录和新车均不补扣',async t => {
+  const a = await jarApp(t);
+  const ride = a.record();
+  assert.equal(Object.hasOwn(ride.jar,'scoring'),false);
+  // 模拟既有版本已结束的两种历史记录，不应在恢复时重判、扣分或补记次数。
+  const history = [['ended','preview'],['cancelled','previewCrash']].map(([phase,settlement],i)=>({
+    ...ride,rideId:ride.rideId+'-旧'+i,createdAt:ride.createdAt-20000+i,
+    status:i?'crashed':'completed',jar:{...ride.jar,phase,settlement,scoring:false}
+  }));
+  for(const old of history) a.app.get('saveRideRecord')(old);
   await a.enter();
-  for (let i=1;i<=3;i++) await a.send(i,'ready',{stage:1});
+  for(let i=1;i<=3;i++) await a.send(i,'ready',{stage:1});
   await a.send(1,'proof',jarProof);
-  assert.equal(a.record().jar.settlement,'preview');
-  assert.deepEqual(a.balance(),[0,0,0,0]);
+  assert.equal(a.record().jar.settlement,'paid');
+  assert.deepEqual(a.balance(),[3,-1,-1,-1]);
+  await a.restart();
+  await a.send(2,'proof',jarProof);
+  for(const old of history) {
+    const restored=a.app.get('rideRecords').find(r=>r.rideId===old.rideId);
+    assert.equal(restored.jar.settlement,old.jar.settlement);
+    assert.equal(restored.pointEntries?.length||0,0);
+    assert.equal(a.app.get('pendingCrashRides').has(old.rideId),false);
+  }
+  for(let i=0;i<4;i++) assert.equal((await a.send(i,'query')).count,1);
+  assert.deepEqual(a.balance(),[3,-1,-1,-1]);
+});
+
+test('盗罐同账号两席仅罚一次，团购再有责时按共享记录自动冻结',async t=>{
+  const a=await jarApp(t,{shared:true});
+  await a.send(1,'failed');
+  await a.send(1,'failed');
+  a.tick(600001);
+  a.decide();
+  a.decide();
+  assert.equal(a.record().jar.settlement,'crashed');
+  assert.deepEqual(a.balance(),[2,-6,-6,2]);
+  const app=a.app, accounts=app.get('userAccounts');
+  assert.equal(!!accounts.B.isFrozen,false);
+  assert.equal(app.get('crashFreezeState.get(userAccounts.B).count'),1);
+  for(const id of ['A','B','D']) accounts[id].rooms.push('测试房间');
+  const id=await app.openRide();
+  await prepare(app,id,[]);
+  app.report('B',id);
+  app.get('processCrashReports')(id);
+  assert.equal(accounts.B.isFrozen,true);
+  assert.deepEqual(Array.from(accounts.B.autoFreeze.rides,r=>r.rideId),[a.record().rideId,id]);
+  assert.ok(!accounts.A.isFrozen&&!accounts.D.isFrozen);
 });
 
 test('盗罐只当地主第六车、零分无预留，等待补写的日账重启后仍只提交一次', async t => {

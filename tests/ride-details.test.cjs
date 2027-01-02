@@ -271,7 +271,7 @@ for (const file of ['client/index.html','mobile/mojang.html']) {
 }
 
 for(const file of ['client/index.html','mobile/mojang.html']) {
-    test(file+' 盗罐单车跟踪实际放行和集合进度，展示本人席位、余额、迟报与试运行',()=>{
+    test(file+' 盗罐单车跟踪实际放行和集合进度，展示本人席位、余额、迟报与旧车结果',()=>{
         const team={...record,crashReports:[],crashVerdict:null,riders:record.riders,status:'jar-running'};
         const stage={expected:['2','3','4'],ready:['2','3','4'],skipped:[],release:['2','3','4']};
         const next={expected:['2','3','4'],ready:[],skipped:[]};
@@ -287,9 +287,9 @@ for(const file of ['client/index.html','mobile/mojang.html']) {
             myPointChanges:[{seat:2,kind:'jar',before:2,after:1},{seat:3,kind:'jar',before:1,after:0}]}]);
         for(const term of ['已按有效车结算','3 号席在第 6 段获得游医的药壶','2 号席当日第 2 次','3 号席当日第 5 次','盗罐队员','本车净变动 -2']) assert.ok(paid.includes(term),term);
         assert.doesNotMatch(paid,/null 次|首程奖励|缺发车明细/);
-        const [preview]=render(file,[{...record,jar:{phase:'cancelled',settlement:'previewCrash'}}]);
-        assert.match(preview,/试运行已判责，未扣分/);
-        assert.doesNotMatch(preview,/本车净变动|未记录本车积分/);
+        const [old]=render(file,[{...record,jar:{phase:'cancelled',settlement:'previewCrash'}}]);
+        assert.match(old,/未结算/);
+        assert.doesNotMatch(old,/已按炸车处理|本车净变动|未记录本车积分/);
         const [empty]=render(file,[{...team,status:'completed',jar:{phase:'ended',settlement:'empty',lateProof:{},detection:{A:'unavailable'}}}]);
         assert.match(empty,/无有效证据，未计次.*部分席位检测不可用.*逾期报告，未计分/);
     });

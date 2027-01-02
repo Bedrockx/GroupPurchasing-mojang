@@ -3303,7 +3303,6 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                     task.step = jarStageText(j);
                     task.deadline = Math.min(task.deadline, j.expires || task.deadline);
                     task.count = result.count;
-                    task.preview = !j.scoring;
                     task.ended = !['running','entering','leaving'].includes(j.phase);
                     if (task.handoff === 'holding' && j.handoff === 'registered' && j.phase === 'running')
                         remote(task,'handoff',{state:'closed'});
@@ -3333,8 +3332,7 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                     reporting:'等待补报', ended:'已结束', cancelled:'入场取消' };
                 label.textContent = current(task) ? ['盗罐', task.hostOnly ? '地主不跟跑' : '跟跑',
                     phase[task.phase] || '准备中', ({holding:'已接管',taking:'正在接管',starting:'启动待核实',fallback:'未接管，由脚本留守',failed:'后续启动失败',cancelled:'已取消接管'})[task.handoff] || '',
-                    info && quota.uid === task.uid ? '' : 'UID ' + task.uid + (task.count == null ? '' : ' · 今日 ' + task.count + '/6'),
-                    task.preview ? '试运行' : ''].filter(Boolean).join(' · ') : '';
+                    info && quota.uid === task.uid ? '' : 'UID ' + task.uid + (task.count == null ? '' : ' · 今日 ' + task.count + '/6')].filter(Boolean).join(' · ') : '';
                 const cancelButton = document.getElementById('jar-cancel');
                 if (cancelButton) cancelButton.hidden = !canCancelHandoff(task);
             }
@@ -5888,14 +5886,14 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
         function jarDetails(record) {
             const j = record.jar;
             if (!j) return '';
-            const conclusion = {pending:'等待队员获得', paid:'已按有效车结算', preview:'试运行已检出，未扣分',
-                previewCrash:'试运行已判责，未扣分', empty:'无有效证据，未计次', crashPending:'入场取消，正在收证', crashed:'已按炸车处理'};
+            const conclusion = {pending:'等待队员获得', paid:'已按有效车结算',
+                empty:'无有效证据，未计次', crashPending:'入场取消，正在收证', crashed:'已按炸车处理'};
             const member = uid => (record.riders.findIndex(r => String(r.uid) === String(uid)) + 1) + ' 号席';
             const proof = j.proof ? member(j.proof.uid) + '在第 ' + j.proof.stage + ' 段获得' + j.proof.item :
                 Object.values(j.detection || {}).includes('unavailable') ? '部分席位检测不可用' : '';
             const owner = record.riders.flatMap((r,i) => r.accountId === accountId && j.counts?.[i] ? [member(r.uid)+'当日第 '+j.counts[i]+' 次'] : []);
             const line = [j.hostOnly ? '地主不跟跑' : '全员跟跑', jarStageText(j),
-                conclusion[j.settlement], proof, j.lateProof && '另有逾期报告，未计分', ...owner].filter(Boolean);
+                conclusion[j.settlement] || '未结算', proof, j.lateProof && '另有逾期报告，未计分', ...owner].filter(Boolean);
             return '<div class="point-note">盗罐 · '+ escapeText(line.join(' · ')) +'</div>';
         }
 

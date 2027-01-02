@@ -1905,7 +1905,6 @@ for (const [file,renameOnly] of [['rooms.json',false],['user_accounts.json',fals
 for (const busy of [false,true]) test('盗罐回环：四个桌面与实际盗罐脚本，逐段集合、回单人和三端明细 · '+(busy?'证据文件占用':'正常'), {timeout:30000}, async t=>{
     const app=await start(t);
     app.get('rooms').find(r=>r.name===room).type='jar';
-    app.get("process.env={MOJANG_JAR_SCORING:'1'}");
     const team=await Promise.all(accounts.slice(0,4).map(id=>app.login(id,{jarProtocol:1,supportsRidePrecheck:true})));
     const admin=await app.login('admin',{isAdminLogin:true});
     const mobile=await app.login('B',{isMobile:true});

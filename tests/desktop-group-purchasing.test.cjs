@@ -3813,7 +3813,7 @@ test('本车轮询立即更新同 UID 资格，迟到查询和其他 UID 不覆�
         d.advance(3000);
         await d.cycle();
         await d.reply(d.sent.findLast(m=>m.action==='poll'),{
-            serverNow,count,activated:true,host:false,member:true,used:true,jar:{phase:'running',scoring:true,stages:[]}
+            serverNow,count,activated:true,host:false,member:true,used:true,jar:{phase:'running',stages:[]}
         });
     };
     await poll(4000,2);

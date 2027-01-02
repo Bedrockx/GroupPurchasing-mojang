@@ -4456,7 +4456,7 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
             const j = record.jar;
             if (!j) return '';
             const phases = {entering:'接人中',running:'跑图中',leaving:'等待离场',reporting:'等待补报',ended:'已结束',cancelled:'入场取消'};
-            const verdict = {pending:'待确认',paid:'有效车已结算',preview:'试运行已检出，未扣分',previewCrash:'试运行已判责，未扣分',
+            const verdict = {pending:'待确认',paid:'有效车已结算',
                 empty:'无有效证据',crashPending:'炸车待判',crashed:'已按炸车处理'};
             const takeover = {registered:'已登记',closed:'已接管',fallback:'脚本留守'};
             const seat = uid => (record.riders.findIndex(r => String(r.uid) === String(uid)) + 1) + ' 号席';
@@ -4488,7 +4488,7 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
                 '首次获得 · ' + (j.proof ? proofText(j.proof) : '暂无'), j.lateProof && '逾期未计 · ' + proofText(j.lateProof),
                 j.unconfirmed?.length && '未确认离场 · ' + list(j.unconfirmed),...stages].filter(Boolean);
             return '<details class="ride-progress"><summary>盗罐 · ' + escapeHtml(phases[j.phase]) + ' · ' +
-                escapeHtml(verdict[j.settlement]) + '</summary><div class="ride-progress-body">' +
+                escapeHtml(verdict[j.settlement] || '未结算') + '</summary><div class="ride-progress-body">' +
                 rows.map(text => '<div>' + escapeHtml(text) + '</div>').join('') + '</div></details>';
         }
 

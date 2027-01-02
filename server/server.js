@@ -552,7 +552,7 @@ const crashFreezeState = new WeakMap();
 // 首次上报和解冻按服务端接收顺序划界，避免同一毫秒内的操作混淆。
 let crashReportSequence = 0;
 
-// 至冬盗罐以发车记录为准，运行状态与积分结论分开。试运行默认不动真实余额。
+// 至冬盗罐以发车记录为准，运行状态与积分结论分开。
 const Jar = (() => {
   const activationFile = path.join(DATA_DIR, 'jar-activations.json');
   const runs = new Map(), totals = new Map(), provided = new Set();
@@ -654,7 +654,7 @@ const Jar = (() => {
     const now = Date.now();
     write(record, {
       day: record.rideInfo.day, hostOnly: record.rideInfo.host.hostOnly, phase: 'entering', settlement: 'pending',
-      scoring: process.env?.MOJANG_JAR_SCORING === '1', entryUntil: now + 600000, expires: now + 5400000,
+      entryUntil: now + 600000, expires: now + 5400000,
       sockets: riders.map(r => r.socketId), hashes: riders.map(r => placeholderKeyHash(placeholderKeys.get(r.uid))),
       entered: {}, reports: [], stages: [], finished: [], left: [], detection: {}
     }, { status: 'jar-entering', charged: false, basePoints: {} });
@@ -663,9 +663,8 @@ const Jar = (() => {
   function settle(ride, j, proof) {
     if (j.settlement !== 'pending' || !j.permitAt) return;
     j.proof = proof;
-    j.settlement = j.scoring ? 'paid' : 'preview';
+    j.settlement = 'paid';
     j.deltas = [3, -1, -1, -1];
-    if (!j.scoring) return write(ride, copy(j));
     const changes = Object.create(null);
     const entries = ride.riders.map(({ accountId, uid }, i) => {
       if (!isOriginalRideAccount(ride, accountId)) throw new Error('原席位账号已变更');
@@ -6728,7 +6727,7 @@ function processCrashReports(rideKey) {
 
     // 回退发车时的积分变动并执行补偿
     const updatedAccounts = Object.create(null);
-    const participants = new Set(ride.jar && !ride.jar.scoring ? [] : ride.riders.map(rider => rider.accountId).filter(id => isOriginalRideAccount(ride, id)));
+    const participants = new Set(ride.riders.map(rider => rider.accountId).filter(id => isOriginalRideAccount(ride, id)));
     for (const accountId of participants) {
       updatedAccounts[accountId] = { ...userAccounts[accountId] };
     }
@@ -6784,7 +6783,7 @@ function processCrashReports(rideKey) {
 
     // 判责结论、积分和自动冻结一起落盘。写入失败时保留待判车次，重试不会重复计数或扣分。
     commitRidePoints(ride, { status: 'crashed', crashReports: rideReports, crashVerdict,
-      ...(ride.jar ? { jar: { ...ride.jar, settlement: ride.jar.scoring ? 'crashed' : 'previewCrash' } } : {}),
+      ...(ride.jar ? { jar: { ...ride.jar, settlement: 'crashed' } } : {}),
       pointEntries: [...(ride.pointEntries || []), ...pointChanges],
       pendingCrashReports: [], crashDeadline: null }, updatedAccounts);
     for (const [account, state] of countsToCommit) {
