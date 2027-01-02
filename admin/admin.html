@@ -1376,6 +1376,10 @@
         .room-card h3 { padding: 0; border: none; font-size: 1rem !important; }
         .room-properties { flex-wrap: wrap; gap: 0.5rem !important; font-size: 0.8125rem !important; }
         .room-properties > span { white-space: nowrap; }
+        .room-properties:has(.force-jar) { align-items: center; }
+        .room-properties .force-jar { margin: 0; min-height: 1.875rem; padding: 0.25rem 0.625rem; font-size: 0.8125rem; white-space: nowrap; }
+        #force-jar-room { grid-column: 1 / -1; width: 100%; max-width: none; }
+        #force-jar-room[hidden] { display: none; }
         .room-card > div:nth-child(2):not(.connections-container) { background-color: #b8d9ed !important; }
         #rooms-container, #online-users-container { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(21.25rem, 100%), 1fr)); gap: 0.75rem; align-items: start; }
         #online-users-container .room-card { margin: 0 !important; }
@@ -2333,6 +2337,7 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
                             <button class="button" onclick="refreshRoomsStatus()">刷新房间状态</button>
                             <button class="button" onclick="openEditRoomModal()">编辑房间属性</button>
                             <button class="button button-danger" onclick="deleteRoom()">删除房间</button>
+                            <button type="button" class="button" id="force-jar-room" onclick="confirmForceJarRide()" hidden>强制发车</button>
                         </div>
                         <h3>房间属性</h3>
                         <div id="room-properties-output" style="min-height: 12.5rem; max-height: 12.5rem; overflow-y: auto; padding: 0.9375rem; border: 0.0625rem solid #bbdefb; border-radius: 0.25rem; background-color: white;">
@@ -2700,6 +2705,7 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
         let currentUser = null; // 当前操作的用户
         let currentRoom = null; // 当前操作的房间
         let selectedRoomProperties = null;
+        let pendingForceJar = null;
         let editingRoom = null;
         let moveUserInfo = null; // 移动用户的信息
         let roomPermissionView = null;
@@ -2818,6 +2824,7 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
                 if (unfreezeView) closeUnfreezeRecords();
                 resetLogView();
                 window.modalCallback = null;
+                pendingForceJar = null;
                 document.getElementById('custom-modal').style.display = 'none';
                 document.getElementById('action-menu').classList.add('hidden');
                 closeMoveDialog();
@@ -2976,13 +2983,22 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
                             // 根据房间模式决定是否显示发车人数
                             let roomPropertiesHTML = `<span>${roomInfo.type === 'jar' ? '盗罐 · ' : ''}${escapeHtml(modeText)}</span>`;
                             if (roomInfo.mode !== 'none') {
-                                roomPropertiesHTML += `<span>${escapeHtml(roomInfo.count)}人发车</span>`;
+                                roomPropertiesHTML += roomInfo.type === 'jar' ? '<span>自动 4 人</span>' :
+                                    `<span>${escapeHtml(roomInfo.count)}人发车</span>`;
                                 if (roomInfo.type === 'jar' && ['host','member'].includes(roomInfo.missingRole)) {
                                     roomPropertiesHTML += roomInfo.missingRole === 'host' ? '<span>缺地主</span>' : '<span>缺队员</span>';
                                 }
                             }
                             
                             roomProperties.innerHTML = roomPropertiesHTML;
+                            if (roomInfo.type === 'jar') {
+                                const force = document.createElement('button');
+                                force.type = 'button';
+                                force.className = 'button force-jar';
+                                force.textContent = '强制发车';
+                                force.onclick = () => confirmForceJarRide(roomName);
+                                roomProperties.appendChild(force);
+                            }
                             roomHeader.appendChild(roomProperties);
                             
                             roomCard.appendChild(roomHeader);
@@ -3106,6 +3122,7 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
                     const roomName = data.roomProperties?.name;
                     if (!roomName || roomName !== document.getElementById('admin-room-select').value) return;
                     selectedRoomProperties = { ...data.roomProperties, count: Number(data.roomProperties.count) };
+                    document.getElementById('force-jar-room').hidden = selectedRoomProperties.type !== 'jar';
                     const output = document.getElementById('room-users-output');
                     const propertiesOutput = document.getElementById('room-properties-output');
                     output.innerHTML = '';
@@ -3127,7 +3144,8 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
                                 <p><strong>发车模式：</strong>${escapeHtml(modeText)}</p>
                         `;
                         if (data.roomProperties.mode !== 'none') {
-                            propertiesHTML += `<p><strong>发车人数：</strong>${escapeHtml(data.roomProperties.count)}</p>`;
+                            const countLabel = data.roomProperties.type === 'jar' ? '自动发车人数' : '发车人数';
+                            propertiesHTML += `<p><strong>${countLabel}：</strong>${escapeHtml(data.roomProperties.count)}</p>`;
                         }
                         propertiesHTML += `</div>`;
                         
@@ -3378,6 +3396,11 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
                     document.getElementById('new-account-id').value = '';
                 } else if (data.type === 'register-error') {
                     showAlertModal('错误', '注册失败：' + data.message);
+                } else if (data.type === 'jar-ride-forced') {
+                    if (!pendingForceJar || data.roomName !== pendingForceJar) return;
+                    pendingForceJar = null;
+                    showAlertModal('已通知发车', '「' + data.roomName + '」已通知 ' + data.count + ' 人准备，车次 ' + data.rideId);
+                    if (document.getElementById('admin-room-select').value === data.roomName) loadRoomUsers();
                 } else if (data.type === 'room-created') {
                     showAlertModal('成功', '房间创建成功');
                     // 重新加载房间列表
@@ -3477,6 +3500,7 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
                         closeAdminConnection(data.message + '，请重新验证管理员身份');
                         return;
                     }
+                    if (data.requestType === 'force-jar-ride') pendingForceJar = null;
                     if (activeUpload && data.requestType === activeUpload.type) abortAdminUpload(data.message);
                     handleServerControlError(data);
                     showAlertModal('错误', data.message);
@@ -3631,6 +3655,18 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
             }
         }
         
+        function confirmForceJarRide(overviewRoom) {
+            const selected = () => selectedRoomProperties?.type === 'jar' &&
+                selectedRoomProperties.name === document.getElementById('admin-room-select').value ? selectedRoomProperties.name : '';
+            const roomName = overviewRoom || selected();
+            if (!roomName || pendingForceJar || !adminAuthenticated) return;
+            const message = '确认在「' + roomName + '」强制发车？将按排队顺序选出地主和最多 3 名队员。只有地主也会发车，单人不计分、不计次。开跑后当天不能再当地主。';
+            showConfirmModal('确认强制发车', message, confirmed => {
+                if (!confirmed || pendingForceJar || (!overviewRoom && selected() !== roomName)) return;
+                if (sendAdminMessage({ type:'force-jar-ride', roomName, confirmed:true })) pendingForceJar = roomName;
+            });
+        }
+
         // 刷新房间状态
         function refreshRoomsStatus() {
             sendAdminMessage({ type: 'get-rooms-status' });
@@ -4456,7 +4492,7 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
             const j = record.jar;
             if (!j) return '';
             const phases = {entering:'接人中',running:'跑图中',leaving:'等待离场',reporting:'等待补报',ended:'已结束',cancelled:'入场取消'};
-            const verdict = {pending:'待确认',paid:'有效车已结算',
+            const verdict = {pending:j.forcedSeats === 1 ? '单人不计分、不计次' : '待确认',paid:'有效车已结算',solo:'单人不计分、不计次',
                 empty:'无有效证据',crashPending:'炸车待判',crashed:'已按炸车处理'};
             const takeover = {registered:'已登记',closed:'已接管',fallback:'脚本留守'};
             const seat = uid => (record.riders.findIndex(r => String(r.uid) === String(uid)) + 1) + ' 号席';
@@ -4487,7 +4523,8 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
             const rows = ['业务日 ' + j.day, ...lines, ...accountPoints, '地主接管 · ' + (takeover[j.handoff] || '未接管'),
                 '首次获得 · ' + (j.proof ? proofText(j.proof) : '暂无'), j.lateProof && '逾期未计 · ' + proofText(j.lateProof),
                 j.unconfirmed?.length && '未确认离场 · ' + list(j.unconfirmed),...stages].filter(Boolean);
-            return '<details class="ride-progress"><summary>盗罐 · ' + escapeHtml(phases[j.phase]) + ' · ' +
+            const seats = j.forcedSeats ? '强制发车 ' + j.forcedSeats + ' 人 · ' : '';
+            return '<details class="ride-progress"><summary>盗罐 · ' + escapeHtml(seats + phases[j.phase]) + ' · ' +
                 escapeHtml(verdict[j.settlement] || '未结算') + '</summary><div class="ride-progress-body">' +
                 rows.map(text => '<div>' + escapeHtml(text) + '</div>').join('') + '</div></details>';
         }
@@ -5617,6 +5654,7 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
         function loadRoomUsers() {
             const roomName = document.getElementById('admin-room-select').value;
             selectedRoomProperties = null;
+            document.getElementById('force-jar-room').hidden = true;
             if (editingRoom && editingRoom.name !== roomName) closeEditRoomModal();
             if (!roomName) {
                 document.getElementById('room-users-output').innerHTML = '请选择房间';

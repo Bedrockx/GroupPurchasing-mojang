@@ -229,6 +229,58 @@ test('盗罐 JS 自行设置每日有效目标和同一条日常，入场取消�
   assert.equal(writes.length,0);
 });
 
+test('强制盗罐只向实际队员发放行，地主按真实人数接人，普通车短名单拒绝',async()=>{
+  for(const n of [2,3]) {
+    for(const player of [1,n]) {
+      const {ctx,match,jar,actions}=simulatedRide(player);
+      match.teamMembers.length=n;
+      jar.forcedSeats=n;
+      const enter=ctx.autoEnter;
+      ctx.autoEnter=(config,cb)=>{
+        assert.equal(config.maxEnterCount,n-1);
+        assert.deepEqual([config.nameToPermit1,config.nameToPermit2,config.nameToPermit3].filter(Boolean),
+          match.teamMembers.slice(1).map(m=>m.username));
+        return enter(config,cb);
+      };
+      ctx.collectHostEvidence=()=>({enteredUids:match.teamMembers.slice(1).map(m=>m.uid),missingUids:[]});
+      await ctx.runJar();
+      assert.equal(actions.filter(a=>a==='done').length,7);
+      assert.equal(actions.at(-1),'jar-returned');
+    }
+  }
+  for(const forcedSeats of [undefined,3]) {
+    const {ctx,match,jar,actions}=simulatedRide(1);
+    jar.forcedSeats=forcedSeats;
+    match.teamMembers.length=2;
+    await assert.rejects(ctx.runJar(),/人数与服务端不符/);
+    assert.deepEqual(actions,['jar-declare','poll']);
+  }
+});
+
+test('强制盗罐地主独跑仅在单人世界放行，不跟跑直接收尾，均不进接人或桌面接管',async()=>{
+  for(const hostOnly of [true,false]) {
+    const {ctx,match,jar,actions,phases,writes}=simulatedRide(1);
+    match.teamMembers.length=1;
+    match.onlineInfo.hostOnly=hostOnly;
+    ctx.settings.finishDragon='地主接管';
+    ctx.settings.energySavingKey='F1';
+    jar.forcedSeats=1;
+    ctx.autoEnter=ctx.collectHostEvidence=()=>assert.fail('单人不能接人或开 F2');
+    const call=ctx.call;
+    ctx.call=async(info,action,fields)=>{
+      const ret=await call(info,action,fields);
+      if(hostOnly&&action==='host') jar.phase='ended';
+      return ret;
+    };
+    await ctx.runJar();
+    assert.equal(actions.filter(a=>a==='done').length,hostOnly?0:7);
+    assert.equal(phases.filter(a=>a==='AutoPick').length,hostOnly?0:7);
+    assert.equal(writes[0].params.dragonName,'');
+    assert.equal(actions.some(a=>['proof','jar-ready','handoff'].includes(a)),false);
+    assert.equal(actions.at(-1),'jar-returned');
+  }
+});
+
 test('只当地主先等全员入场再交接，不跑图，不启用拾取',async()=>{
   const {ctx,match,actions,phases}=simulatedRide(1);
   match.onlineInfo.hostOnly=true;

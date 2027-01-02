@@ -1,4 +1,4 @@
-// 仅激活与四席盗罐共用脚本，运行信息由莫酱桌面按本次车次转交。
+// 仅激活与联机盗罐共用脚本，运行信息由莫酱桌面按本次车次转交。
 const route = 'winter-1';
 const artifacts = new Set('冒险家怀表 冒险家金杯 冒险家头带 冒险家尾羽 冒险家之花 幸运儿绿花 幸运儿沙漏 幸运儿银冠 幸运儿鹰羽 幸运儿之杯 游医的方巾 游医的怀钟 游医的枭羽 游医的药壶 游医的银莲'.split(' '));
 const id = () => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
@@ -168,6 +168,7 @@ async function finishWithProof(ctx, state, action, fields) {
 }
 
 function roleMatches(player, state) {
+    if (state.solo) return player === 0;
     return state.member ? player >= 2 && player <= 4 : player === 1;
 }
 
@@ -290,15 +291,17 @@ async function runJar() {
     const match = readJson('匹配信息.json');
     const info = match.onlineInfo;
     if (info?.roomType !== 'jar' || info.uid !== uid || info.route !== route || !info.rideIdentifier ||
-        !match.placeholderChannel || match.teamMembers?.length !== 4) throw Error('盗罐车次或 UID 不匹配');
+        !match.placeholderChannel || !Array.isArray(match.teamMembers) || match.teamMembers.length < 1 ||
+        match.teamMembers.length > 4) throw Error('盗罐车次或 UID 不匹配');
     const host = Number(match.myPosition) === 1;
     const hostOnly = host && info.hostOnly === true;
-    const dragonName = hostOnly ? String(settings.finishDragon || '').trim() : '';
+    const solo = match.teamMembers.length === 1;
+    const dragonName = hostOnly && !solo ? String(settings.finishDragon || '').trim() : '';
     const ctx = { uid, rideId: info.rideIdentifier, channel: match.placeholderChannel };
     roster = match.teamMembers.map(({position, uid, username}) =>
         ({ position:Number(position), uid:String(uid), username })).sort((a,b) => a.position - b.position);
     if (roster.some((member,i) => member.position !== i+1 || !/^\d{8,10}$/.test(member.uid)) ||
-        new Set(roster.map(m => m.uid)).size !== 4 || roster[Number(match.myPosition)-1]?.uid !== uid)
+        new Set(roster.map(m => m.uid)).size !== roster.length || roster[Number(match.myPosition)-1]?.uid !== uid)
         throw Error('本车名单或席位不匹配');
     const command = (command, extra) => post('command.json', { 'mojiang-command':true, command, params:{ ...ctx, ...extra } });
     // 回到单人后只交一次收尾。当前车可能仍在补报，实际次数由桌面等结算后向服务端核对。
@@ -314,25 +317,27 @@ async function runJar() {
     await command('jar-declare', {dragonName});
     const initial = await call(ctx, 'poll');
     if (initial.jar.phase !== 'entering') throw Error('已过接人阶段，不重复执行');
+    // 普通车仍须四人。仅服务端明确确认了实际席数，才允许少人开跑。
+    if ((initial.jar.forcedSeats ?? 4) !== roster.length) throw Error('本车人数与服务端不符');
     const prior = await getPlayerSign();
     if (prior < 0) throw Error('未能确认当前联机状态');
     if (prior > 0) await leaveTeam(prior === 1);
-    await switchPartyIfNeeded(settings.partyName);
+    if (!solo || !hostOnly) await switchPartyIfNeeded(settings.partyName);
     const timeout = Math.max(0.05, (initial.jar.entryUntil - Date.now() - 25000) / 60000);
     let player;
-    const joined = await autoEnter({
-        timeout, enterMode: host ? '等待他人进入' : '进入他人世界', enteringUID: roster[0].uid,
-        permissionMode:'白名单', nameToPermit1:roster[1].username, nameToPermit2:roster[2].username, nameToPermit3:roster[3].username
+    const joined = solo || await autoEnter({
+        timeout, maxEnterCount:roster.length - 1, enterMode: host ? '等待他人进入' : '进入他人世界', enteringUID: roster[0].uid,
+        permissionMode:'白名单', nameToPermit1:roster[1]?.username, nameToPermit2:roster[2]?.username, nameToPermit3:roster[3]?.username
     }, p => { player = p; });
     let jar;
     if (host) {
-        const evidence = hostEvidence || await collectHostEvidence();
+        const evidence = solo ? null : hostEvidence || await collectHostEvidence();
         jar = (await call(ctx, 'host', evidence?.missingUids ? {present:evidence.enteredUids, confirmed:true} : {})).jar;
     } else {
         jar = (await call(ctx, joined ? 'entered' : 'failed', {player})).jar;
     }
     while (jar.phase === 'entering') {
-        if (host && jar.missing?.length && Object.keys(jar.entered).length === 3) {
+        if (host && jar.missing?.length && Object.keys(jar.entered).length === roster.length - 1) {
             const check = await collectHostEvidence();
             if (check?.missingUids?.length === 0) {
                 jar = (await call(ctx, 'host', {present:check.enteredUids, confirmed:true})).jar;
@@ -347,7 +352,7 @@ async function runJar() {
         await returned();
         return;
     }
-    const state = { member:!host, detector:true, scan:detector(), stage:0 };
+    const state = { member:!host, solo, detector:true, scan:detector(), stage:0 };
     if (hostOnly) {
         if (['F1','F2'].includes(settings.energySavingKey)) await keyPress(settings.energySavingKey);
         if (dragonName) {

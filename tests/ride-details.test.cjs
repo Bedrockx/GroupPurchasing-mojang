@@ -287,6 +287,10 @@ for(const file of ['client/index.html','mobile/mojang.html']) {
             myPointChanges:[{seat:2,kind:'jar',before:2,after:1},{seat:3,kind:'jar',before:1,after:0}]}]);
         for(const term of ['已按有效车结算','3 号席在第 6 段获得游医的药壶','2 号席当日第 2 次','3 号席当日第 5 次','盗罐队员','本车净变动 -2']) assert.ok(paid.includes(term),term);
         assert.doesNotMatch(paid,/null 次|首程奖励|缺发车明细/);
+        const [solo]=render(file,[{...team,riders:[record.riders[1]],status:'completed',
+            jar:{forcedSeats:1,phase:'ended',settlement:'solo',stages:[]}}]);
+        assert.match(solo,/强制发车 1 人.*地主单人跑.*单人不计分、不计次/);
+        assert.doesNotMatch(solo,/等待队员获得|无有效证据|未记录本车积分/);
         const [old]=render(file,[{...record,jar:{phase:'cancelled',settlement:'previewCrash'}}]);
         assert.match(old,/未结算/);
         assert.doesNotMatch(old,/已按炸车处理|本车净变动|未记录本车积分/);

@@ -4798,13 +4798,15 @@ X6k6SxVU7gMzAX3LZXoSbonoAAA=") format("woff2");
         function jarDetails(record) {
             const j = record.jar;
             if (!j) return '';
-            const conclusion = {pending:'等待队员获得', paid:'已按有效车结算',
+            const conclusion = {pending:j.forcedSeats === 1 ? '单人不计分、不计次' : '等待队员获得',
+                solo:'单人不计分、不计次', paid:'已按有效车结算',
                 empty:'无有效证据，未计次', crashPending:'入场取消，正在收证', crashed:'已按炸车处理'};
             const member = uid => (record.riders.findIndex(r => String(r.uid) === String(uid)) + 1) + ' 号席';
             const proof = j.proof ? member(j.proof.uid) + '在第 ' + j.proof.stage + ' 段获得' + j.proof.item :
                 Object.values(j.detection || {}).includes('unavailable') ? '部分席位检测不可用' : '';
             const owner = record.riders.flatMap((r,i) => r.accountId === loggedInAccountId && j.counts?.[i] ? [member(r.uid)+'当日第 '+j.counts[i]+' 次'] : []);
-            const line = [j.hostOnly ? '地主不跟跑' : '全员跟跑', jarStageText(j),
+            const line = [j.forcedSeats && '强制发车 ' + j.forcedSeats + ' 人',
+                j.hostOnly ? '地主不跟跑' : j.forcedSeats === 1 ? '地主单人跑' : '全员跟跑', jarStageText(j),
                 conclusion[j.settlement] || '未结算', proof, j.lateProof && '另有逾期报告，未计分', ...owner].filter(Boolean);
             return '<div class="point-note">盗罐 · '+ escapeRemoteText(line.join(' · ')) +'</div>';
         }

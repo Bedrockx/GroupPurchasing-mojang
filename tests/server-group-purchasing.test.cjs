@@ -2673,10 +2673,10 @@ for (const mode of ['写入恢复','持续失败','重试前下线','重试前�
 }
 
 // 使用真实的消息处理、四个桌面连接和隔离账本，时钟由测试推进。
-async function jarApp(t, { cancel = false, shared = false, hostOnly = true, now } = {}) {
+async function jarApp(t, { cancel = false, shared = false, hostOnly = true, now, forceSeats } = {}) {
   const dir = temporaryData(t);
   let app = await boot(dir, { now });
-  const ids = ['A','B','C','D'];
+  const ids = ['A','B','C','D'].slice(0,forceSeats ?? 4);
   const uids = ids.map((_, i) => '10000000' + i);
   const keys = ids.map(() => require('node:crypto').randomUUID());
   let rideId;
@@ -2707,7 +2707,22 @@ async function jarApp(t, { cancel = false, shared = false, hostOnly = true, now 
   const users = ids.map((id,i) => ({ username: id, accountId: owner(i), socketId: id, uid: uids[i],
     roomType: 'jar', hostOnly: !i && hostOnly }));
   app.get('roomUsers').set(room.name, { ...room, users });
-  await app.get('checkAndHandleRideInternal')(room.name);
+  if (forceSeats) {
+    if(forceSeats<4) await app.get('checkAndHandleRideInternal')(room.name);
+    assert.equal(app.get('RideManager').activeRides.size,0);
+    app.connect('管理');
+    app.get('adminConnections').set('管理',{adminInfo:{username:'管理'},connections:[{socketId:'管理'}]});
+    const force={type:'force-jar-ride',roomName:room.name,confirmed:true};
+    await app.send('管理',force);
+    const receipt=app.messages.at(-1).data;
+    assert.equal(receipt.type,'jar-ride-forced',receipt.message);
+    assert.equal(receipt.count,forceSeats);
+    assert.equal(app.messages.filter(m=>m.data.type==='ride-message-1').length,forceSeats);
+    assert.equal(room.count,4);
+    await app.send('管理',force);
+    assert.equal(app.messages.at(-1).data.type,'error');
+    assert.equal(app.get('RideManager').activeRides.size,1);
+  } else await app.get('checkAndHandleRideInternal')(room.name);
   const ride = [...app.get('RideManager').activeRides.values()][0];
   assert.ok(ride);
   rideId = ride.record.rideId;
@@ -2722,20 +2737,135 @@ async function jarApp(t, { cancel = false, shared = false, hostOnly = true, now 
   assert.equal(ride.record.jar?.phase, 'entering');
   const record = () => app.get('rideRecords').find(r => r.rideId === rideId);
   const balance = () => ids.map((_,i) => app.get('userAccounts')[owner(i)].points);
-  assert.deepEqual(balance(), [0,0,0,0]);
+  assert.deepEqual(balance(), ids.map(()=>0));
   return { send, uids, record, balance, active, get app() { return app; },
     tick(ms) { app.clock.now += ms; app.get('Jar').tick(); },
     async restart() { app = await boot(dir, { now: app.clock.now }); configure(); },
     async enter() {
       await send(0, 'host');
-      for (let i=1; i<=3; i++) await send(i, 'entered', { player:i+1 });
-      assert.equal(record().jar.phase, 'running');
+      for (let i=1; i<ids.length; i++) await send(i, 'entered', { player:i+1 });
+      assert.equal(record().jar.phase, ids.length===1 && hostOnly ? 'ended' : 'running');
     },
     decide() { app.get('processCrashReports')(rideId); }
   };
 }
 
 const jarProof = { stage: 1, source: 'obtained', item: '游医的药壶', route: 'winter-1' };
+
+test('盗罐强制发车限管理员确认，保留暂停、重启、身份和连接检查，按队列取实际席位',async t=>{
+  const app=await boot(temporaryData(t));
+  const get=app.get, manager=get('RideManager');
+  const config={name:'北方',type:'jar',count:4,mode:'random'};
+  get('rooms').push(config,{name:'团购房',count:4,mode:'random'});
+  app.connect('管理');
+  get('adminConnections').set('管理',{adminInfo:{username:'管理'},connections:[{socketId:'管理'}]});
+  const users=[];
+  for (const [i,id] of Array.from('ABCDE').entries()) {
+    app.connect(id);
+    get('userConnections').set(id,{userInfo:{username:id},connections:[{socketId:id,jarProtocol:1,supportsRidePrecheck:true}]});
+    get('userAccounts')[id]={points:id==='D'?-1:0,rooms:[config.name]};
+    users.push({uid:String(100000001+i),username:id,accountId:id,socketId:id,roomType:'jar',hostOnly:id==='C'});
+  }
+  get('roomUsers').set(config.name,{...config,users});
+  const force=async (id='管理',fields={})=>{
+    await app.send(id,{type:'force-jar-ride',roomName:config.name,confirmed:true,...fields});
+    return app.messages.at(-1).data;
+  };
+  assert.equal((await force('A')).message,'权限不足');
+  assert.equal((await force('管理',{confirmed:false})).type,'error');
+  assert.equal((await force('管理',{roomName:'团购房'})).type,'error');
+  assert.match((await force()).message,/地主/);
+  for(const i of [1,2]) await app.send(users[i].socketId,{type:'jar',uid:users[i].uid,action:'activate',
+      source:'jar',route:'winter-1',success:true,start:app.clock.now-2000,end:app.clock.now});
+  for (const flag of ['groupPurchasingFrozen','restartPending']) {
+    get(flag+'=true');
+    assert.equal((await force()).type,'error');
+    get(flag+'=false');
+  }
+  manager.protectSocket('B');
+  get('userAccounts').C.isFrozen=true;
+  assert.equal((await force()).type,'error');
+  assert.equal(manager.activeRides.size,0);
+  manager.clearProtection('B');
+  get('userAccounts').C.isFrozen=false;
+  await get('checkAndHandleRideInternal')(config.name);
+  assert.equal(manager.activeRides.size,0);
+  const {rideId,count}=await force();
+  assert.equal(count,3);
+  assert.equal(Array.from(manager.activeRides.get(rideId).riders,r=>r.accountId).join(''),'BAE');
+  assert.equal(Array.from(get('roomUsers').get(config.name).users,r=>r.accountId).join(''),'CD');
+});
+
+test('盗罐强制单人车开跑消耗地主资格，跟跑七段或直接收尾，不等队员、不计分计次',async t=>{
+  for(const hostOnly of [true,false]) {
+    const a=await jarApp(t,{forceSeats:1,hostOnly});
+    await a.enter();
+    assert.equal((await a.send(0,'query')).used,true);
+    if (!hostOnly) {
+      for(let stage=1;stage<=7;stage++) {
+        assert.equal((await a.send(0,'ready',{stage})).jar.stages[stage-1].release.length,1);
+        if(stage===1) assert.equal((await a.send(0,'proof',jarProof)).ok,false);
+        await a.send(0,'done',{stage});
+      }
+      await a.send(0,'finish');
+    }
+    const j=a.record().jar;
+    assert.equal(j.stages.length,hostOnly?0:7);
+    assert.equal(j.forcedSeats,1);
+    assert.equal(j.phase,'ended');
+    assert.equal(j.settlement,'solo');
+    assert.equal(j.reportUntil,undefined);
+    assert.equal(a.app.get('Jar').occupied(a.uids[0],'A'),false);
+    await a.restart();
+    const q=await a.send(0,'query');
+    assert.equal(q.host,false);
+    assert.equal(q.used,true);
+    assert.equal(q.count,0);
+    assert.deepEqual(a.balance(),[0]);
+  }
+});
+
+test('盗罐强制发车只按实际名单集合和离场，有效车按实际队员人数加分，重启与补报不重复',async t=>{
+  for(const n of [2,3,4]) {
+    const hostOnly=n===2;
+    const a=await jarApp(t,{forceSeats:n,hostOnly});
+    await a.enter();
+    if(hostOnly) assert.equal((await a.send(0,'handoff',{state:'registered'})).canClose,true);
+    for(let i=Number(hostOnly);i<n;i++) await a.send(i,'ready',{stage:1});
+    assert.equal(a.record().jar.stages[0].release.length,n-Number(hostOnly));
+    assert.equal((await a.send(1,'proof',jarProof)).ok,true);
+    for(let i=Number(hostOnly);i<n;i++) await a.send(i,'finish');
+    for(let i=1;i<n;i++) await a.send(i,'left',{player:0});
+    assert.equal(a.record().jar.phase,'ended');
+    assert.equal(a.record().jar.settlement,'paid');
+    const deltas=[n-1,...Array(n-1).fill(-1)];
+    assert.deepEqual(a.balance(),deltas);
+    assert.deepEqual(Array.from(a.record().jar.deltas),deltas);
+    assert.equal(a.record().pointEntries.length,n);
+    await a.restart();
+    await a.send(1,'proof',jarProof);
+    assert.deepEqual(a.balance(),deltas);
+    for(let i=0;i<n;i++) assert.equal((await a.send(i,'query')).count,1);
+  }
+});
+
+test('盗罐强制车入场未齐沿用实际队员归责，空位不算缺席且不消耗地主资格',async t=>{
+  for(const n of [2,3]) {
+    const a=await jarApp(t,{forceSeats:n});
+    if(n===2) await a.send(1,'failed');
+    else {
+      await a.send(1,'entered',{player:2});
+      await a.send(0,'host',{present:[a.uids[1]],confirmed:true});
+    }
+    a.tick(600000);
+    a.tick(120001);
+    a.decide();
+    assert.deepEqual(a.balance(),n===2?[-6,2]:[2,2,-6]);
+    assert.equal(a.record().jar.settlement,'crashed');
+    assert.equal((await a.send(0,'query')).used,false);
+    for(let i=0;i<n;i++) assert.equal((await a.send(i,'query')).count,0);
+  }
+});
 
 test('盗罐全席实际入场后才接管，同账号多个零分 UID 不预留，四 UID 和余额重启去重', async t => {
   const a = await jarApp(t, { shared: true });

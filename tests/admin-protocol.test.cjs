@@ -1259,6 +1259,53 @@ test('管理端盗罐房间提示缺位，匹配齐全或切回团购即移除',
     }
 });
 
+test('只有盗罐房卡和房间管理显示强制发车，确认后提交一次，切换房间或断线后旧确认失效',()=>{
+    const view=adminBrowser(), socket=startAdminSession(view), field=view.element;
+    const packets=()=>socket.outbound.map(r=>r.message).filter(p=>p.type==='force-jar-ride');
+    const name='北方';
+    const show=type=>{
+        socket.receiveMessage({type:'rooms-status',data:{[name]:{type,missingRole:'member',mode:'random',count:4,users:[]}}});
+        return field('rooms-container').children[0].children[0].children[1].children;
+    };
+    assert.equal(show('group').length,0);
+    const [button]=show('jar');
+    assert.equal(button.textContent,'强制发车');
+    button.onclick();
+    assert.equal(field('custom-modal').style.display,'flex');
+    assert.match(field('modal-message').textContent,/北方.*只有地主.*不计分.*不能再当地主/);
+    view.evaluate('closeCustomModal(false)');
+    assert.equal(packets().length,0);
+    button.onclick();
+    view.evaluate('closeCustomModal(true)');
+    button.onclick();
+    view.evaluate('closeCustomModal(true)');
+    assert.deepEqual(packets(),[{type:'force-jar-ride',confirmed:true,roomName:name}]);
+    socket.receiveMessage({type:'error',requestType:'force-jar-ride',message:'暂无可发车的地主'});
+    assert.match(field('modal-message').textContent,/地主/);
+    view.evaluate('closeCustomModal(true)');
+    const select=(room,type)=>{
+        field('admin-room-select').value=room;
+        view.evaluate('loadRoomUsers()');
+        assert.equal(field('force-jar-room').hidden,true);
+        socket.receiveMessage({type:'room-users',roomProperties:{name:room,mode:'random',type,count:4},users:[]});
+    };
+    select(name,'jar');
+    assert.equal(field('force-jar-room').hidden,false);
+    view.evaluate('confirmForceJarRide()');
+    select('其他','group');
+    view.evaluate('closeCustomModal(true);confirmForceJarRide();closeCustomModal(true)');
+    assert.equal(field('force-jar-room').hidden,true);
+    assert.equal(packets().length,1);
+    select(name,'jar');
+    view.evaluate('confirmForceJarRide();closeCustomModal(true)');
+    assert.equal(packets().length,2);
+    socket.receiveMessage({type:'jar-ride-forced',roomName:name,count:2,rideId:'车1'});
+    assert.match(field('modal-message').textContent,/北方.*2 人准备.*车1/);
+    button.onclick();
+    view.evaluate("logout();closeCustomModal(true)");
+    assert.equal(packets().length,2);
+});
+
 test('管理端盗罐锁定四人顺序发车，切回团购可修改模式和人数',()=>{
     const view=adminBrowser(), socket=startAdminSession(view), field=view.element;
     field('new-room-mode').options=[{value:'none'},{value:'random'},{value:'points'}];
@@ -1294,6 +1341,13 @@ test('管理端盗罐锁定四人顺序发车，切回团购可修改模式和�
     view.evaluate('saveRoomProperties()');
     assert.deepEqual(socket.outbound.findLast(r=>r.message.type==='edit-room-properties').message,
         {type:'edit-room-properties',roomName:'北方',newRoomName:'北方',roomType:'group',roomMode:'vip',roomCount:'3'});
+});
+
+test('管理端盗罐强制单人车显示真实席数和不计次，空席不报缺席',()=>{
+    const view=adminBrowser();
+    const html=view.evaluate("renderJarRecord({riders:[{uid:'1'}],jar:{forcedSeats:1,phase:'ended',settlement:'solo'}})");
+    assert.match(html,/强制发车 1 人.*单人不计分、不计次/);
+    assert.doesNotMatch(html,/2 号席|未收到入场报告/);
 });
 
 test('管理端盗罐按实列出游戏位置、地主复核、放行、迟报和按账号扣补',()=>{

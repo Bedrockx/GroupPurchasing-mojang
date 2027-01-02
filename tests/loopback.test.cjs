@@ -1902,10 +1902,12 @@ for (const [file,renameOnly] of [['rooms.json',false],['user_accounts.json',fals
   });
 }
 
-for (const busy of [false,true]) test('盗罐回环：四个桌面与实际盗罐脚本，逐段集合、回单人和三端明细 · '+(busy?'证据文件占用':'正常'), {timeout:30000}, async t=>{
+for (const [scenario,n,busy=false,hostOnly=false] of [
+    ['四人自动发车',4],['证据文件占用',4,true],['强制三人',3],['强制两人',2],['地主单人跑',1],['地主不跟跑直接收尾',1,false,true]
+]) test('盗罐回环：桌面与实际盗罐脚本，逐段集合、回单人和三端明细 · '+scenario, {timeout:30000}, async t=>{
     const app=await start(t);
     app.get('rooms').find(r=>r.name===room).type='jar';
-    const team=await Promise.all(accounts.slice(0,4).map(id=>app.login(id,{jarProtocol:1,supportsRidePrecheck:true})));
+    const team=await Promise.all(accounts.slice(0,n).map(id=>app.login(id,{jarProtocol:1,supportsRidePrecheck:true})));
     const admin=await app.login('admin',{isAdminLogin:true});
     const mobile=await app.login('B',{isMobile:true});
     const html=fs.readFileSync(path.join(__dirname,'../client/index.html'),'utf8');
@@ -1980,7 +1982,9 @@ for (const busy of [false,true]) test('盗罐回环：四个桌面与实际盗�
         vm.runInContext(source.slice(0,source.lastIndexOf('(async () =>')),js);
         js.getPlayerSign=js.playerSignOnFrame=()=>sign;
         js.autoEnter=async(config,entered)=>{
-            sign=[1,4,2,3][i];
+            assert.ok(n>1);
+            assert.equal(config.maxEnterCount,n-1);
+            sign=n===4?[1,4,2,3][i]:i+1;
             if(i) {assert.equal(config.enteringUID,team[0].uid);entered(sign);}
             return true;
         };
@@ -2000,40 +2004,56 @@ for (const busy of [false,true]) test('盗罐回环：四个桌面与实际盗�
             const result=(await mobile.next('mobile-command-result')).data;
             assert.equal(result.success,true,result.message);
         } else {
-            const result=await pc.online({roomType:'jar',hostOnly:false,notHost:false});
+            const result=await pc.online({roomType:'jar',hostOnly:i===0&&hostOnly,notHost:false});
             assert.equal(result.type,'user-online-success',result.message);
         }
     }
+    if (n<4) {
+        admin.send({type:'force-jar-ride',roomName:room,confirmed:true});
+        const res=await admin.next(['jar-ride-forced','error']);
+        assert.equal(res.type,'jar-ride-forced',res.message);
+        assert.equal(res.count,n);
+    }
     const notices=await Promise.all(team.map(p=>p.next('ride-message-1')));
     const rideId=notices[0].rideId;
+    assert.equal(notices[0].rideInfo.members.length,n-1);
+    assert.equal(notices[0].rideInfo.forcedSeats,n<4?n:undefined);
     for(const [i,pc] of pcs.entries()) {
         assert.equal(notices[i].rideInfo.roomType,'jar');
         await pc.run('handleRideMessage1')(notices[i]);
     }
     const starts=await Promise.all(team.map(p=>p.next('ride-message-2')));
     for(const [i,pc] of pcs.entries()) await pc.run('handleRideMessage2')(starts[i]);
-    team[3].send({type:'get-current-user-info'});
-    await team[3].next('user-info');
+    team.at(-1).send({type:'get-current-user-info'});
+    await team.at(-1).next('user-info');
     const balances=()=>accounts.slice(0,4).map(id=>app.get('userAccounts')[id].points);
     assert.deepEqual(balances(),[20,20,20,20]);
     await Promise.all(pcs.map(pc=>pc.play()));
     for(const pc of pcs) {
-        assert.deepEqual(pc.actions,['盗罐',...Array.from({length:7},(_,i)=>['传送'+(i+1),'执行'+(i+1)]).flat(),'单人']);
+        assert.deepEqual(pc.actions,['盗罐',...Array.from({length:hostOnly?0:7},(_,i)=>['传送'+(i+1),'执行'+(i+1)]).flat(),'单人']);
         assert.equal(pc.run('jarClient.busy()'),false);
     }
-    assert.deepEqual(balances(),[23,19,19,19]);
+    assert.deepEqual(balances(),[19+n,...Array(n-1).fill(19),...Array(4-n).fill(20)]);
     admin.send({type:'get-ride-records',date:rideId.slice(0,10)});
     const record=(await admin.next('ride-records')).data.find(r=>r.rideId===rideId);
     assert.equal(record.jar.phase,'ended');
-    assert.equal(record.jar.settlement,'paid');
-    assert.equal(record.jar.stages.length,7);
-    assert.ok(record.jar.stages.every(stage=>stage.release.length===4 && stage.done.length===4));
-    assert.equal(record.jar.proof.uid,team[1].uid);
-    assert.equal(record.jar.proof.stage,2);
-    assert.equal(record.jar.entered[team[1].uid].player,4);
-    assert.deepEqual(Array.from(record.jar.counts),[1,1,1,1]);
-    assert.equal(record.jarPoints.length,4);
-    for(const reader of [mobile,team[1]]){
+    assert.equal(record.jar.settlement,n===1?'solo':'paid');
+    assert.equal(record.jar.stages.length,hostOnly?0:7);
+    assert.ok(record.jar.stages.every(stage=>stage.release.length===n && stage.done.length===n));
+    assert.equal(record.jar.forcedSeats,n<4?n:undefined);
+    if(n>1) {
+        assert.equal(record.jar.proof.uid,team[1].uid);
+        assert.equal(record.jar.proof.stage,2);
+        assert.equal(record.jar.entered[team[1].uid].player,n===4?4:2);
+        assert.deepEqual(Array.from(record.jar.counts),Array(n).fill(1));
+        assert.equal(record.jarPoints.length,n);
+    } else {
+        assert.equal(record.jar.proof,undefined);
+        assert.equal(record.jar.counts,undefined);
+    }
+    const counts=Array(n).fill(null);
+    if(n>1) counts[1]=1;
+    for(const reader of n>1?[mobile,team[1]]:[]){
         reader.send({type:'get-my-ride-records'});
         const data=(await reader.next('my-ride-records')).data.find(r=>r.rideId===rideId);
         assert.equal(data.jar.settlement,'paid');
@@ -2041,7 +2061,7 @@ for (const busy of [false,true]) test('盗罐回环：四个桌面与实际盗�
         assert.equal(data.jar.hashes,undefined);
         assert.equal(data.jar.sockets,undefined);
         assert.equal(data.myPointChanges.length,1);
-        assert.deepEqual(Array.from(data.jar.counts),[null,1,null,null]);
+        assert.deepEqual(Array.from(data.jar.counts),counts);
         assert.deepEqual([data.myPointChanges[0].before,data.myPointChanges[0].after],[20,19]);
         reader.send({type:'get-my-point-history'});
         const entries=(await reader.next('my-point-history')).data.filter(r=>r.rideId===rideId);
@@ -2053,14 +2073,14 @@ for (const busy of [false,true]) test('盗罐回环：四个桌面与实际盗�
         const detail=(await reader.next('my-point-ride',m=>m.requestId===7)).data;
         assert.equal(detail.rideId,rideId);
         assert.equal(detail.jar.proof.stage,2);
-        assert.equal(detail.jar.entered[team[1].uid].player,4);
-        assert.deepEqual(Array.from(detail.jar.counts),[null,1,null,null]);
+        assert.equal(detail.jar.entered[team[1].uid].player,n===4?4:2);
+        assert.deepEqual(Array.from(detail.jar.counts),counts);
         assert.equal(detail.jar.hashes,undefined);
         assert.equal(detail.jar.sockets,undefined);
         assert.equal(detail.pointEntries,undefined);
         assert.deepEqual(detail.myPointChanges,data.myPointChanges);
     }
-    // 只推进桌面保护计时。第 1 次已生效，0 和 1 不再排，4 和默认值带原车标识请求重排。
+    // 只推进桌面保护计时。0 不再排，第 1 次已生效的队员目标为 1 时也不排，其他队员带原车标识重排。
     for (const [i,pc] of pcs.entries()) {
         pc.run('const after=Date.now()+121000;Date.now=()=>after;dragonTimer=timerType=null;resetPreparedRide()');
         await pc.step();

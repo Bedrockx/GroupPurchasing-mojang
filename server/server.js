@@ -612,7 +612,7 @@ const Jar = (() => {
     return eligibility(user.uid, user.accountId, user.hostOnly).reason;
   }
 
-  function select(config, users, selectMembers) {
+  function select(config, users, selectMembers, allowPartial = false) {
     const seats = users.filter(user => !validate(user, config) && userAccounts[user.accountId].rooms?.includes(config.name) !== false)
       .map(user => ({ user, ...eligibility(user.uid, user.accountId, user.hostOnly) }));
     // 队列已按本次入房顺序排列。先定地主，不能为凑满四人改选后来的地主。
@@ -620,7 +620,7 @@ const Jar = (() => {
     if (!host) return { missingRole:'host' };
     const candidates = seats.filter(s => s.member && s.user !== host).map(s => s.user);
     const teamMembers = selectMembers(host, candidates);
-    return teamMembers.length === 3 ? { host, teamMembers } : { missingRole:'member' };
+    return allowPartial || teamMembers.length === 3 ? { host, teamMembers } : { missingRole:'member' };
   }
 
   // 通道校验值与连接号只在服务端使用，公开详情保留匹配席位和游戏位置。
@@ -647,9 +647,12 @@ const Jar = (() => {
 
   function start(ride) {
     const { record, riders, placeholderKeys } = ride;
-    if (riders.length !== 4 || riders.some(r => !placeholderKeys?.has(r.uid))) throw new Error('盗罐启动回执不完整');
+    const { forcedSeats } = record.rideInfo;
+    if (riders.length !== (forcedSeats ?? 4) || riders.length < 1 || riders.length > 4 ||
+        riders.some(r => !placeholderKeys?.has(r.uid))) throw new Error('盗罐启动回执不完整');
     const now = Date.now();
     write(record, {
+      ...(forcedSeats ? { forcedSeats } : {}),
       day: record.rideInfo.day, hostOnly: record.rideInfo.host.hostOnly, phase: 'entering', settlement: 'pending',
       entryUntil: now + 600000, expires: now + 5400000,
       sockets: riders.map(r => r.socketId), hashes: riders.map(r => placeholderKeyHash(placeholderKeys.get(r.uid))),
@@ -661,7 +664,7 @@ const Jar = (() => {
     if (j.settlement !== 'pending' || !j.permitAt) return;
     j.proof = proof;
     j.settlement = 'paid';
-    j.deltas = [3, -1, -1, -1];
+    j.deltas = ride.riders.map((_, i) => i === 0 ? ride.riders.length - 1 : -1);
     const changes = Object.create(null);
     const entries = ride.riders.map(({ accountId, uid }, i) => {
       if (!isOriginalRideAccount(ride, accountId)) throw new Error('原席位账号已变更');
@@ -694,9 +697,11 @@ const Jar = (() => {
         return;
       }
       if (j.hostReady && (j.verified || guests.every(uid => j.entered[uid])) && !j.missing?.length) {
-        j.phase = 'running';
         j.permitAt = now;
-        openStage(j, ride.riders.slice(j.hostOnly ? 1 : 0).map(r => r.uid), now);
+        const runners = ride.riders.slice(j.hostOnly ? 1 : 0).map(r => r.uid);
+        // 单独发车且不跟跑的地主直接收尾，不等待空席，也无需接管。
+        j.phase = runners.length ? 'running' : 'leaving';
+        if (runners.length) openStage(j, runners, now);
       }
     }
     if (j.phase === 'running') {
@@ -736,7 +741,8 @@ const Jar = (() => {
     if (j.phase === 'leaving' && (guests.every(uid => j.left.includes(uid)) || now >= j.leaveUntil)) {
       j.unconfirmed = guests.filter(uid => !j.left.includes(uid));
       j.endedAt = now;
-      j.reportUntil = now + 120000;
+      if (!guests.length) j.settlement = 'solo';
+      else j.reportUntil = now + 120000;
       j.phase = j.settlement === 'pending' ? 'reporting' : 'ended';
     }
     if (j.phase === 'reporting' && (now >= j.reportUntil || j.settlement !== 'pending')) {
@@ -4769,6 +4775,9 @@ async function handleReceivedMessage(socket, message) {
         case 'toggle-user-status':
           handleToggleUserStatus(message, socket);
           break;
+        case 'force-jar-ride':
+          await handleForceJarRide(message, socket);
+          break;
         case 'move-user':
           await handleMoveUser(message, socket);
           break;
@@ -5540,17 +5549,35 @@ function jarRoomStatus(config, room) {
   return status;
 }
 
+// 管理员确认只对本次撮合有效。仍按当前资格和队列选人，不修改房间人数或自动发车规则。
+async function handleForceJarRide({ roomName, confirmed }, socket) {
+  const admin = requireAdmin(socket);
+  if (!admin) return;
+  const reject = message => emitSocketError(socket, message, 'force-jar-ride');
+  if (confirmed !== true) return reject('请先确认强制发车');
+  const config = rooms.find(room => room.name === roomName);
+  if (!Jar.isJar(config) || config.count !== 4 || config.mode === 'none') return reject('仅可在盗罐发车房间操作');
+  if (groupPurchasingFrozen || restartPending) return reject('发车已暂停或服务端即将重启');
+  if (RideManager.roomLocks.get(roomName) || RideManager.getRoomActiveRide(roomName)) return reject('该房间正在发车');
+  const result = await checkAndHandleRideInternal(roomName, 0, true);
+  if (!result?.rideId) return reject(result?.reason || '该房间暂无可发车的地主');
+  log('管理员强制发车，实际 ' + result.count + ' 席', LOG_TYPES.ADMIN,
+    { accountId:admin.accountId, room:roomName, rideId:result.rideId });
+  socket.emit('message', { type:'jar-ride-forced', roomName, ...result });
+}
+
 /**
  * 实际执行发车检查（带锁机制）
  * @param {string} roomName - 房间名称
  */
-async function checkAndHandleRideInternal(roomName, retry = 0) {
+async function checkAndHandleRideInternal(roomName, retry = 0, forceJar = false) {
   // 已排定的检查可能在冻结发车或受理重启后才执行。
   if (groupPurchasingFrozen || restartPending) return;
   if (RideManager.roomLocks.get(roomName)) return;
   const roomInfo = rooms.find(room => room.name === roomName);
   const room = roomUsers.get(roomName);
   if (!roomInfo || !room || roomInfo.mode === 'none') return;
+  if (forceJar && !Jar.isJar(roomInfo)) return;
   if (Jar.isJar(roomInfo) && roomInfo.count !== 4) return;
 
   RideManager.roomLocks.set(roomName, true);
@@ -5558,7 +5585,7 @@ async function checkAndHandleRideInternal(roomName, retry = 0) {
     const { onlineUsers, selectMembers } = rideCandidates(roomInfo, room);
 
     // 检查人数是否大于等于房间的发车人数
-    if (onlineUsers.length < roomInfo.count) {
+    if (!forceJar && onlineUsers.length < roomInfo.count) {
       log(`房间 ${roomName} 在线用户数 ${onlineUsers.length}，需要至少 ${roomInfo.count} 人才能发车`, LOG_TYPES.DEBUG, { room: roomName, current: onlineUsers.length, required: roomInfo.count });
       return;
     }
@@ -5574,7 +5601,7 @@ async function checkAndHandleRideInternal(roomName, retry = 0) {
     let host;
     let teamMembers;
     if (Jar.isJar(roomInfo)) {
-      ({ host, teamMembers } = Jar.select(roomInfo, onlineUsers, selectMembers));
+      ({ host, teamMembers } = Jar.select(roomInfo, onlineUsers, selectMembers, forceJar));
     } else if (roomInfo.mode === 'random') { // 顺序发车
       // 选择最早进入房间且没有勾选不当房主的用户作为房主
       // 按照用户加入房间的顺序排序（这里假设onlineUsers已经按照加入顺序排序）
@@ -5625,7 +5652,7 @@ async function checkAndHandleRideInternal(roomName, retry = 0) {
       return;
     }
 
-    if (!host || teamMembers.length !== roomInfo.count - 1) {
+    if (!host || (!forceJar && teamMembers.length !== roomInfo.count - 1)) {
       log(`房间 ${roomName} 可用的独立桌面连接不足`, LOG_TYPES.DEBUG, { room: roomName });
       return;
     }
@@ -5650,6 +5677,7 @@ async function checkAndHandleRideInternal(roomName, retry = 0) {
     // 构建发车信息
     const rideInfo = {
       ...(Jar.isJar(roomInfo) ? { roomType: 'jar', day: getTodayDateStr(), route: 'winter-1' } : {}),
+      ...(forceJar ? { forcedSeats: allRiders.length } : {}),
       host: {
         ...Jar.identity(host),
         username: host.username,
@@ -5695,6 +5723,10 @@ async function checkAndHandleRideInternal(roomName, retry = 0) {
       byRoom.set(roomName, rideNumber);
     } catch (error) {
       // 记录尚未保存，不动队列、不通知发车。重试时重新检查当前房间和每个席位。
+      if (forceJar) {
+        handleError(error, `房间 ${roomName} 强制发车记录保存失败`);
+        return { reason:'发车记录保存失败，未发车' };
+      }
       handleError(error, `房间 ${roomName} 创建发车记录失败，${retry < 3 ? '等待重试' : '重试已达上限'}`);
       if (retry < 3) scheduleRideCheck(roomName, retry + 1);
       return;
@@ -5745,7 +5777,7 @@ async function checkAndHandleRideInternal(roomName, retry = 0) {
         RideManager.handleRideCancel(rideId, '超时未收到所有回复');
       }
     }, 30000);
-
+    if (forceJar) return { rideId, count:allRiders.length };
   } finally {
     RideManager.roomLocks.delete(roomName);
   }
