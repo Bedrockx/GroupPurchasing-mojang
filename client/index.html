@@ -1965,10 +1965,6 @@ elEAAA==") format("woff2");
                     <label for="modal-dragon">5. 包含联机js的一条龙（默认为“联机团购”）</label>
                     <input type="text" id="modal-dragon" value="联机团购">
                 </div>
-                <div>
-                    <label for="modal-jar-room">6. 盗罐房间（可选，留空保持原流程）</label>
-                    <input type="text" id="modal-jar-room" placeholder="填写房名后加入盗罐和联机等待循环">
-                </div>
                 <div class="dialog-actions">
                     <button type="button" class="button" onclick="closePresetModal()">取消</button>
                     <button type="submit" class="button button-success">确定</button>
@@ -6070,7 +6066,6 @@ elEAAA==") format("woff2");
             const uid = document.getElementById('modal-uid').value.trim();
             const room = document.getElementById('modal-room').value;
             const dragon = document.getElementById('modal-dragon').value;
-            const jarRoom = document.getElementById('modal-jar-room')?.value?.trim();
             
             // 验证输入
             if (!bgiFolder || bgiFolder === BGI_FOLDER_PLACEHOLDER || bgiFolder === '未选择文件夹') {
@@ -6094,14 +6089,6 @@ elEAAA==") format("woff2");
             if (existing) {
                 alert('已存在同游戏名、同 UID 的发车调度“' + existing.name + '”，请先手工处理该调度。本次未填充预设。');
                 return;
-            }
-            if (jarRoom) {
-                if (jarRoom === room || (roomCatalog[jarRoom] && roomCatalog[jarRoom].type !== 'jar'))
-                    return alert('请为盗罐单独选择盗罐房间');
-                try {
-                    const problem = await window.electronAPI.checkJarPreset(bgiFolder);
-                    if (problem) return alert(problem);
-                } catch { return alert('检查盗罐预设目录失败，未保存'); }
             }
 
             // 关闭填充预设模态框
@@ -6198,11 +6185,6 @@ elEAAA==") format("woff2");
                     }
                 }
             });
-            if (jarRoom) presetSchedules.push({
-                id:(Date.now()+4).toString(), name:getUniqueName('盗罐启动'),
-                trigger:{type:'trigger-ride',config:{username:gameName,uid,roomType:'jar'}},
-                action:{type:'start-online-dragon',config:{configName:'盗罐',jsFolder:bgiFolder + '\\User\\JsScript\\ArtifactsJarRaiding'}}
-            });
             
             // 主进程只允许向已经选定并保存的 BGI 目录写入预设。
             if (!await persistSchedules([...schedules, ...presetSchedules], bgiFolder)) {
@@ -6230,10 +6212,6 @@ elEAAA==") format("woff2");
                 'ScriptGroup\\异常处理.json',
                 'ScriptGroup\\狗粮批发.json'
             ];
-            if (jarRoom) {
-                oneDragonFiles.push('OneDragon\\盗罐.json');
-                scriptGroupFiles.push('ScriptGroup\\联机盗罐.json');
-            }
             
             // 读取文件内容
             function readFile(filePath) {
@@ -6280,22 +6258,7 @@ elEAAA==") format("woff2");
                         const project = data.projects.find(item => item.name === 'AAA狗粮批发');
                         if (!project?.jsScriptSettingsObject) throw new Error('缺少 AAA狗粮批发 脚本配置');
                         project.jsScriptSettingsObject.autoOnline = gameName + '-' + uid + '-' + room;
-                        if (jarRoom) project.jsScriptSettingsObject.activateJar = true;
                         content = JSON.stringify(data, null, 2);
-                    }
-                    if (jarRoom && file.startsWith('ScriptGroup\\')) {
-                        const data = JSON.parse(content);
-                        const projects = data.projects;
-                        const online = {commandType:'自动上线',param1:gameName,param2:uid,param3:jarRoom,
-                            roomType:'盗罐',hostOnly:false,waitDragon:'联机等待'};
-                        for (const item of projects) {
-                            if (item.folderName === 'ArtifactsGroupPurchasing') item.jsScriptSettingsObject.runExtraSnezhnaya = false;
-                            if (data.name === '联机盗罐' && item.folderName === 'AutoMojang') item.jsScriptSettingsObject = online;
-                        }
-                        if (data.name === '额外狗粮') projects.push({name:'自动莫酱',folderName:'AutoMojang',
-                            jsScriptSettingsObject:online,index:projects.length+1,type:'Javascript',status:'Enabled',
-                            schedule:'Daily',runNum:1,allowJsNotification:true,allowJsHTTPHash:''});
-                        content = JSON.stringify(data,null,2);
                     }
                     await writeFile(target, content);
                     addLog('已写入预设：' + file, 'info');

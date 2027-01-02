@@ -317,10 +317,6 @@ function isDefaultGroup(folder, bgi) {
   return validPath(folder) && validPath(bgi) && key(folder) === key(path.join(bgi, 'User', 'JsScript', 'ArtifactsGroupPurchasing'));
 }
 
-function isDefaultJar(folder, bgi) {
-  return validPath(folder) && validPath(bgi) && key(folder) === key(path.join(bgi, 'User', 'JsScript', 'ArtifactsJarRaiding'));
-}
-
 function isScriptCommand(file, bgi) {
   return validPath(bgi) && ['AutoMojang', 'AAA-Artifacts-Bulk-Supply', 'ArtifactsGroupPurchasing']
     .some(script => key(file) === key(path.join(bgi, 'User', 'JsScript', script, 'command.json')));
@@ -335,7 +331,6 @@ function validateDesktopConfig(config) {
       const jar = schedule.trigger.config?.roomType === 'jar';
       if ((jar && isDefaultGroup(folder, bgi)) ||
           (!jar && jarDirectories(config).some(dir => key(dir) === key(folder)))) throw new Error('团购和盗罐目录不能混用');
-      if (jar && isDefaultJar(folder, bgi)) continue;
     }
     if (validPath(folder) && !selectedFolders.has(key(folder)) && !isDefaultGroup(folder, bgi)) throw new Error('未选择联机脚本目录');
     for (const file of [schedule.trigger?.config?.filePath, schedule.action?.config?.filePath]) {
@@ -633,8 +628,7 @@ ipcMain.handle('write-file', (_event, { filePath, content }) => {
     // 当前会话也要记住已验证的预设路径。切换主目录后，原调度仍指向填充时的目录。
     for (const schedule of next.schedules || []) {
       const folder = schedule.action?.config?.jsFolder;
-      if (isDefaultGroup(folder, next.bgiFolder) || (schedule.trigger?.type === 'trigger-ride' &&
-          schedule.trigger.config?.roomType === 'jar' && isDefaultJar(folder, next.bgiFolder))) selectedFolders.add(key(folder));
+      if (isDefaultGroup(folder, next.bgiFolder)) selectedFolders.add(key(folder));
       for (const file of [schedule.trigger?.config?.filePath, schedule.action?.config?.filePath]) {
         if (validPath(file) && isScriptCommand(file, next.bgiFolder)) selectedFiles.add(key(file));
       }
@@ -676,29 +670,6 @@ ipcMain.handle('read-ride-progress', (_event, folder) => {
   const info = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!info?.isFile() || info.size < 2 || info.size > 8192) return null;
   return fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
-});
-
-// 预设先检查用户选中的目录，不覆盖同名的日常与既有配置。
-ipcMain.handle('check-jar-preset', (_event, folder) => {
-  if (!validPath(folder) || !selectedFolders.has(key(folder))) return '请重新选择 BGI 目录';
-  const user = path.join(folder, 'User');
-  for (const name of ['回到单人','世界权限','AutoMojang','AAA-Artifacts-Bulk-Supply','ArtifactsGroupPurchasing','ArtifactsJarRaiding']) {
-    try {
-      const dir = path.join(user, 'JsScript', name);
-      const manifest = readLocalJson(path.join(dir, 'manifest.json'));
-      if (!manifest.main || !fs.existsSync(path.join(dir, manifest.main))) return name + ' 入口缺失';
-      if (name === 'ArtifactsJarRaiding' && manifest.jarProtocol !== 1) return '请安装支持盗罐的脚本';
-      const option = name === 'AutoMojang' ? 'hostOnly' : name === 'AAA-Artifacts-Bulk-Supply' ? 'activateJar' : null;
-      if (option && !readLocalJson(path.join(dir,manifest.settings_ui)).some(setting=>setting.name===option))
-        return name + ' 需更新到支持盗罐的版本';
-    } catch { return '请检查脚本安装 ' + name; }
-  }
-  for (const [dir, names] of [['OneDragon',['狗粮批发','联机等待','联机后','联机团购','盗罐']],
-      ['ScriptGroup',['狗粮批发','联机狗粮','联机盗罐','额外狗粮','异常处理']]]) {
-    for (const name of names) if (fs.existsSync(path.join(user, dir, name+'.json')))
-      return '已有同名配置 ' + name + '，为保留现有设置，请手动添加盗罐调度或使用新预设目录';
-  }
-  return '';
 });
 
 // 内置监听只读本机已登记的盗罐目录及批发激活文件，不让脚本指定回写位置。

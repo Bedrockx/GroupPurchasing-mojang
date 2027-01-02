@@ -707,8 +707,7 @@ test('一键预设使用弹窗目录和通用模板，主进程拒绝未选路�
     const main = fs.readFileSync(path.join(__dirname, '..', 'client', 'main.js'), 'utf8');
     const permissions = main.slice(main.indexOf('const configPath ='), main.indexOf("ipcMain.on('get-app-path'"));
     const fileIpc = main.slice(main.indexOf("ipcMain.handle('read-file'"), main.indexOf('function commandSnapshot('));
-    for (const mode of ['', '未选择', '写入失败', '替换失败', '盗罐']) {
-        const jar=mode==='盗罐', failure=jar?'':mode;
+    for (const failure of ['', '未选择', '写入失败', '替换失败']) {
         const root = 'C:\\模拟客户端', bgi = 'D:\\临时目录\\模拟 BGI';
         const files = new Map(), ipc = new Map();
         for (const folder of ['OneDragon', 'ScriptGroup']) {
@@ -717,7 +716,6 @@ test('一键预设使用弹窗目录和通用模板，主进程拒绝未选路�
                 files.set(path.win32.join(root, 'modelUser', folder, name), fs.readFileSync(path.join(dir, name), 'utf8'));
             }
         }
-        const sourceCount = files.size;
         const ctx = vm.createContext({
             path: path.win32, clientFolder: root, app: { getAppPath: () => root }, crypto: require('node:crypto'),
             ipcMain: { on() {}, handle: (name, handler) => ipc.set(name, handler) },
@@ -750,10 +748,6 @@ test('一键预设使用弹窗目录和通用模板，主进程拒绝未选路�
             try { callback(null, ipc.get(name)(null, args)); } catch (e) { callback(e.message); }
         };
         d.api.getAppPath = () => root;
-        if (jar) {
-            d.api.checkJarPreset=async()=> '';
-            d.run("document.getElementById('modal-jar-room').value='罐子房'");
-        }
         d.api.readFile = (file, callback) => invoke('read-file', file, callback);
         d.api.writeFile = (filePath, content, callback) => invoke('write-file', { filePath, content }, callback);
         d.run("updateScheduleList = () => {}; let alerts = [], popups = []; alert = msg => alerts.push(msg)");
@@ -771,37 +765,25 @@ test('一键预设使用弹窗目录和通用模板，主进程拒绝未选路�
             assert.equal(d.run('getBgiFolderPath()'), '旧目录');
             assert.equal(d.run('schedules.length'), 0);
             if (failure === '替换失败') assert.equal(files.get(root + '\\config.json'), '已有配置');
-            assert.equal(files.size, sourceCount + Number(failure !== '未选择'));
+            assert.equal(files.size, failure === '未选择' ? 8 : 9);
             continue;
         }
         assert.equal(d.run('getBgiFolderPath()'), bgi);
         const saved = JSON.parse(files.get(root + '\\config.json'));
         assert.equal(saved.bgiFolder, bgi);
-        assert.equal(saved.schedules.length, jar ? 5 : 4);
+        assert.equal(saved.schedules.length, 4);
         const oldContents = [...files.entries()];
         d.run("document.getElementById('modal-bgi-folder').value = 'D:\\\\新目录'");
         await d.run('handlePresetFormSubmit({preventDefault(){}})');
         assert.match(d.run('alerts.at(-1)'), /同游戏名、同 UID.*手工处理/);
         assert.equal(d.run('getBgiFolderPath()'), bgi);
-        assert.equal(d.run('schedules.length'), jar ? 5 : 4);
+        assert.equal(d.run('schedules.length'), 4);
         assert.deepEqual([...files.entries()], oldContents);
-        assert.equal(files.size, sourceCount + (jar ? 11 : 9));
+        assert.equal(files.size, 17);
         if (failure === '写入失败') assert.equal(files.get(old), '已有模板');
         if (failure) assert.match(d.run('alerts[0]'), /联机等待\.json/);
         const group = JSON.parse(files.get(bgi + '\\User\\ScriptGroup\\狗粮批发.json'));
         assert.equal(group.projects.find(p => p.name === 'AAA狗粮批发').jsScriptSettingsObject.autoOnline, '队员-100000002-房间');
-        if (jar) {
-            const fromGroup=name=>JSON.parse(files.get(bgi+'\\User\\ScriptGroup\\'+name+'.json')).projects;
-            assert.equal(saved.schedules.filter(s=>s.trigger.config.roomType==='jar').length,1);
-            assert.equal(group.projects.find(p=>p.name==='AAA狗粮批发').jsScriptSettingsObject.activateJar,true);
-            assert.equal(JSON.parse(files.get(bgi+'\\User\\OneDragon\\盗罐.json')).TaskEnabledList['联机盗罐'],true);
-            assert.deepEqual(fromGroup('联机盗罐').map(p=>p.folderName),['世界权限','ArtifactsJarRaiding','回到单人','AutoMojang']);
-            for(const name of ['联机盗罐','额外狗粮']){
-                assert.deepEqual(fromGroup(name).at(-1).jsScriptSettingsObject,{commandType:'自动上线',param1:'队员',
-                    param2:'100000002',param3:'罐子房',roomType:'盗罐',hostOnly:false,waitDragon:'联机等待'});
-            }
-            assert.equal(fromGroup('额外狗粮')[0].jsScriptSettingsObject.runExtraSnezhnaya,false);
-        }
         if (!failure) {
             const next = 'D:\\另一个已选择的目录';
             ctx.next = next;
@@ -4014,7 +3996,6 @@ test('盗罐主进程按清单隔离目录、同 UID 调度与团购更新，接
         action:{type:'start-online-dragon',config:{jsFolder:roomType==='jar'?jar:group,configName:roomType==='jar'?'盗罐':'团购'}}});
     put(root,'config.json',{bgiFolder:root,schedules:[preset('jar'),preset('group')]});
     run(src+'\nloadDesktopPermissions();validateDesktopConfig(desktopConfig)');
-    assert.equal(invoke('check-jar-preset',root),'');
     assert.equal(run('canUpdateGroup(group)'),true);
     assert.equal(run('canUpdateGroup(jar)'),false);
     assert.throws(()=>run('validateDesktopConfig({...desktopConfig,schedules:[{...desktopConfig.schedules[1],action:desktopConfig.schedules[0].action}]})'),/混用/);
@@ -4029,7 +4010,6 @@ test('盗罐主进程按清单隔离目录、同 UID 调度与团购更新，接
     }
     put(dragons,'盗罐.json',{Name:'盗罐'});
     assert.equal(await invoke('check-ride-setup',info),'DRAGON_INVALID');
-    assert.match(invoke('check-jar-preset',root),/已有同名/);
     put(dragons,'盗罐.json',{Name:'回到单人'});
     put(jar,'jar-request.json',{action:'poll'});
     put(group,'jar-request.json',{action:'poll'});
