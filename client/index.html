@@ -3234,6 +3234,7 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                 task.rideId === currentRideIdentifier && task.folder === getBgiFolderPath() && isScheduleCurrent(task.schedule);
             // 只当地主已由桌面关掉 BGI 时，散队后不会有脚本再写归还。取消或失败不能继续占用。
             const released = task => task.returned || (task.bgiClosed && task.ended && ['failed','cancelled'].includes(task.handoff));
+            const canCancelHandoff = task => current(task) && !released(task) && task.hostOnly && task.dragonName && task.handoff !== 'fallback';
             const busy = () => current(saved.task) && !released(saved.task) && Date.now() < saved.task.deadline;
             const validPlan = plan => plan && plan === saved.plan && plan.owner === accountId &&
                 (!plan.rideId || plan.rideId === currentRideIdentifier) && plan.folder === getBgiFolderPath() &&
@@ -3335,7 +3336,7 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                     info && quota.uid === task.uid ? '' : 'UID ' + task.uid + (task.count == null ? '' : ' · 今日 ' + task.count + '/6'),
                     task.preview ? '试运行' : ''].filter(Boolean).join(' · ') : '';
                 const cancelButton = document.getElementById('jar-cancel');
-                if (cancelButton) cancelButton.hidden = !(current(task) && !released(task) && task.hostOnly && task.dragonName);
+                if (cancelButton) cancelButton.hidden = !canCancelHandoff(task);
             }
 
             function send(payload, meta = {}) {
@@ -3492,6 +3493,7 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                     if (!current(task) || task.handoff !== 'taking') return;
                     task.handoff = 'fallback';
                     persist();
+                    render();
                     remote(task,'handoff',{state:'fallback'});
                     addLog('地主交接未确认，请检查 BGI，存活脚本将继续留守。' + error.message, 'warning');
                 } finally { taking = false; }
@@ -3628,7 +3630,11 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                     if (task && !current(task)) cancel(task.rideId);
                     if (current(task)) {
                         if (task.handoff === 'taking' && !task.returned) await take(task);
-                        if (task.handoff === 'registering' && Date.now()-task.startedAt >= 45000) task.handoff = 'fallback';
+                        if (task.handoff === 'registering' && Date.now()-task.startedAt >= 45000) {
+                            task.handoff = 'fallback';
+                            persist();
+                            render();
+                        }
                         if (Date.now() >= nextPoll && !task.settled && Date.now() < task.deadline) {
                             const register = task.handoff === 'registering' && !task.returned;
                             remote(task,register ? 'handoff' : 'poll',register ? {state:'registered'} : {},{register});
@@ -3674,7 +3680,7 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                 },
                 cancelHandoff() {
                     const task = saved.task;
-                    if (!current(task)) return;
+                    if (!canCancelHandoff(task)) return;
                     task.handoff = 'cancelled';
                     task.dragonName = '';
                     persist();

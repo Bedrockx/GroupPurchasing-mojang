@@ -4181,6 +4181,34 @@ test('盗罐激活与证据在服务端要求重试后退出或切号，只在�
     }
 });
 
+test('盗罐接管登记超时或关闭失败后立即隐藏取消，脚本留守时不再受理撤销',async()=>{
+    for(const mode of ['未设置','登记超时','关闭失败','已接管']) {
+        const d=await jarDesktop({host:true});
+        const button=d.run("document.getElementById('jar-cancel')");
+        const status=d.run("document.getElementById('jar-status')");
+        await d.cmd('declare',{dragonName:mode==='未设置'?'':'地主收尾'});
+        assert.equal(button.hidden,mode==='未设置');
+        if(mode==='未设置') continue;
+        await d.cmd('ready',{startedAt:d.run('Date.now()')});
+        await d.poll('entering');
+        assert.equal(button.hidden,false);
+        const register=d.sent.findLast(m=>m.action==='handoff'&&m.state==='registered');
+        if(mode==='登记超时') {
+            d.advance(45000);
+            await d.cycle();
+        } else {
+            if(mode==='关闭失败') d.api.takePlaceholder=async()=>false;
+            await d.reply(register,{canClose:true,jar:{phase:'running',handoff:'registered'}});
+        }
+        assert.equal(button.hidden,mode!=='已接管',mode);
+        assert.match(status.textContent,mode==='已接管'?/已接管/:/未接管，由脚本留守/);
+        d.run('jarClient.cancelHandoff()');
+        assert.equal(button.hidden,true);
+        assert.equal(d.run('stored().task.handoff'),mode==='已接管'?'cancelled':'fallback');
+        assert.equal(d.actions.length,Number(mode==='已接管'));
+    }
+});
+
 test('盗罐地主确认关闭并散队后，取消和恢复失败均解除占用，不自动补开也不影响下一车',async()=>{
     for(const mode of ['已取消','关闭中取消','配置不符','清理失败','尚未关闭','正常']) {
         const d=await jarDesktop({host:true});
@@ -4205,7 +4233,8 @@ test('盗罐地主确认关闭并散队后，取消和恢复失败均解除占�
             await d.cmd('returned');
         }
         assert.equal(d.run('placeholderBusy()'),false,mode);
-        assert.equal(d.run('stored().task.handoff'),mode==='正常'?'started':['清理失败','配置不符'].includes(mode)?'failed':'cancelled');
+        const expected=mode==='正常'?'started':mode==='尚未关闭'?'fallback':['清理失败','配置不符'].includes(mode)?'failed':'cancelled';
+        assert.equal(d.run('stored().task.handoff'),expected);
         assert.equal(d.actions.filter(a=>a==='地主收尾').length,Number(mode==='正常'));
         d.api.closeProcess=async()=>true;
         d.run('dragonTimer=timerType=null');
