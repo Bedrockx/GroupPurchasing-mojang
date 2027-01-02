@@ -3798,6 +3798,45 @@ test('盗罐资格提示随只当地主选项变化，不重复查询或显示�
     assert.equal(check.checked,false);
 });
 
+test('本车轮询立即更新同 UID 资格，迟到查询和其他 UID 不覆盖当前显示',async()=>{
+    const d=await jarDesktop({host:true});
+    const field=d.run('id=>document.getElementById(id)');
+    const hint=field('jar-quota'),status=field('jar-status');
+    field('online-room').value='罐';
+    field('online-uid').value='100000001';
+    field('not-host').checked=true;
+    d.run("roomCatalog={罐:{type:'jar'}};syncJarOptions()");
+    const old={count:2,activated:true,host:true,member:true,used:false};
+    await d.reply(d.sent.at(-1),{...old,serverNow:1000});
+    assert.match(hint.textContent,/2\/6.*仅当地主/);
+    const poll=async(serverNow,count)=>{
+        d.advance(3000);
+        await d.cycle();
+        await d.reply(d.sent.findLast(m=>m.action==='poll'),{
+            serverNow,count,activated:true,host:false,member:true,used:true,jar:{phase:'running',scoring:true,stages:[]}
+        });
+    };
+    await poll(4000,2);
+    assert.match(hint.textContent,/2\/6.*已当地主.*暂不能当地主/);
+    d.advance(8000);
+    d.run('syncJarOptions()');
+    const late=d.sent.at(-1);
+    assert.equal(late.action,'query');
+    await poll(15000,3);
+    await d.reply(late,{...old,serverNow:12000});
+    assert.match(hint.textContent,/3\/6.*已当地主/);
+    assert.doesNotMatch(status.textContent,/今日/);
+    field('online-uid').value='100000002';
+    d.run('syncJarOptions()');
+    await d.reply(d.sent.at(-1),{...old,uid:'100000002',count:1,serverNow:16000});
+    await poll(18000,3);
+    assert.match(hint.textContent,/1\/6.*仅当地主/);
+    assert.match(status.textContent,/100000001.*今日 3\/6/);
+    d.run("bindCommandAccount('乙')");
+    assert.equal(hint.textContent,'');
+    assert.equal(status.textContent,'');
+});
+
 async function jarDesktop({storage=new Map(),host=false,reverse=false,restore=false}={}) {
     const d=desktop(storage), actions=[], rows=new Map(), output=new Map();
     const jsFolder='D:/模拟/User/JsScript/ArtifactsJarRaiding';

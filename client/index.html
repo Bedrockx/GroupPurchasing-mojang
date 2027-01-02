@@ -3249,6 +3249,7 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                 inflight.clear();
                 nextPoll = 0;
                 saved = {};
+                render();
                 try { localStorage.removeItem(storage); } catch {}
             }
 
@@ -3309,6 +3310,15 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                     persist();
                 }
                 const hint = document.getElementById('jar-quota');
+                if (result && quota && result.uid === quota.uid &&
+                    result.uid === document.getElementById('online-uid')?.value?.trim()) {
+                    const { serverNow, count, activated, used, host, member } = result;
+                    const previous = quota.result?.serverNow;
+                    if (!Number.isFinite(previous) || serverNow > previous || (result.jar && serverNow === previous)) {
+                        if (!result.ok) quota.result = null;
+                        else if (Number.isInteger(count)) quota.result = { serverNow, count, activated, used, host, member };
+                    }
+                }
                 const info = quota?.result;
                 if (hint) {
                     const only = document.getElementById('not-host')?.checked;
@@ -3454,10 +3464,7 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                     return;
                 }
                 if (meta.query) {
-                    if (quota?.requestId === result.requestId && meta.query === document.getElementById('online-uid').value.trim()) {
-                        quota.result = result.ok ? result : null;
-                        render();
-                    }
+                    if (quota?.requestId === result.requestId) render(result);
                     return;
                 }
                 if (task && result.ok) render(result);
