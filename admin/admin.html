@@ -2461,6 +2461,11 @@ DQAAAA==") format("woff2");
                         <option value="completed">已完成</option>
                         <option value="collecting">炸车收证中</option>
                         <option value="waiting_for_ready">等待中</option>
+                        <option value="jar-entering">盗罐 · 接人中</option>
+                        <option value="jar-running">盗罐 · 跑图中</option>
+                        <option value="jar-leaving">盗罐 · 等待离场</option>
+                        <option value="jar-cancelled">盗罐 · 入场取消</option>
+                        <option value="jar-reporting">盗罐 · 等待补报</option>
                         <option value="crashed">已炸车</option>
                         <option value="cancelled">已取消</option>
                     </select>
@@ -2959,7 +2964,7 @@ DQAAAA==") format("woff2");
                             }[roomInfo.mode] || '顺序发车';
                             
                             // 根据房间模式决定是否显示发车人数
-                            let roomPropertiesHTML = `<span>${escapeHtml(modeText)}</span>`;
+                            let roomPropertiesHTML = `<span>${roomInfo.type === 'jar' ? '盗罐 · ' : ''}${escapeHtml(modeText)}</span>`;
                             if (roomInfo.mode !== 'none') {
                                 roomPropertiesHTML += `<span>${escapeHtml(roomInfo.count)}人发车</span>`;
                             }
@@ -2990,7 +2995,7 @@ DQAAAA==") format("woff2");
                                     userItem.className = 'room-user-item online';
                                     
                                     // 精简显示不当房主状态：用👑表示房主，无标记表示队员
-                                    const hostIcon = user.notHost ? '' : ' 👑';
+                                    const hostIcon = user.roomType === 'jar' ? (user.hostOnly ? ' · 地主不跟跑' : ' · 跟跑') : user.notHost ? '' : ' 👑';
                                     
                                     userItem.innerHTML = `
                                         <span>${userText(user.accountId)}-${userText(user.connectionId)}-${userText(user.username)} <span class="room-uid">(UID: ${escapeHtml(user.uid)})${hostIcon}</span></span>
@@ -3105,6 +3110,7 @@ DQAAAA==") format("woff2");
                         let propertiesHTML = `
                             <div style="padding: 0.625rem;">
                                 <p><strong>房间名称：</strong>${userText(data.roomProperties.name)}</p>
+                                <p><strong>玩法</strong> ${data.roomProperties.type === 'jar' ? '至冬盗罐' : '团购'}</p>
                                 <p><strong>发车模式：</strong>${escapeHtml(modeText)}</p>
                         `;
                         if (data.roomProperties.mode !== 'none') {
@@ -4433,6 +4439,42 @@ DQAAAA==") format("woff2");
         }
         
         // 筛选发车记录
+        function renderJarRecord(record) {
+            const j = record.jar;
+            if (!j) return '';
+            const phases = {entering:'接人中',running:'跑图中',leaving:'等待离场',reporting:'等待补报',ended:'已结束',cancelled:'入场取消'};
+            const verdict = {pending:'待确认',paid:'有效车已结算',preview:'试运行已检出，未扣分',previewCrash:'试运行已判责，未扣分',
+                empty:'无有效证据',crashPending:'炸车待判',crashed:'已按炸车处理'};
+            const takeover = {registered:'已登记',closed:'已接管',fallback:'脚本留守'};
+            const seat = uid => (record.riders.findIndex(r => String(r.uid) === String(uid)) + 1) + ' 号席';
+            const list = ids => ids?.map(seat).join('、') || '无';
+            const proofText = proof => seat(proof.uid) + ' · 第 ' + proof.stage + ' 段 · ' + proof.item;
+            const lines = record.riders.map((r,i) => {
+                const entry = j.entered?.[r.uid];
+                const verified = Array.isArray(j.missing) ? j.missing.includes(String(r.uid)) ? '地主确认缺席' : '地主确认入场' : '';
+                const role = i === 0 ? j.hostOnly ? '地主不跟跑' : '地主跟跑' :
+                    entry ? '已报入场 ' + entry.player + 'P' : verified ? '' : '未收到入场报告';
+                const points = record.jarPoints?.filter(p => p.uid && String(p.uid) === String(r.uid)).map(p => p.before + ' → ' + p.after).join('，');
+                return [seat(r.uid),role,i && verified,j.detection?.[r.uid] === 'unavailable' && '检测不可用',
+                    points && '积分 ' + points, j.left?.includes(r.uid) && '已离场'].filter(Boolean).join(' · ');
+            });
+            const accountPoints = (record.jarPoints || []).filter(p => !p.uid).map(p =>
+                '账号 ' + p.accountId + (p.kind === 'penalty' ? ' · 炸车扣分 ' : ' · 炸车补偿 ') + p.before + ' → ' + p.after);
+            const stages = (j.stages || []).flatMap((s,i) => {
+                if (!s.release && !s.noProgressUntil && !s.ready.length && !s.skipped.length) return [];
+                const missing = s.missed?.filter(uid => !s.skipped.includes(uid));
+                return [['第 ' + (i+1) + ' 段', '应到 ' + s.expected.length, '已到 ' + list(s.ready),
+                    s.skipped.length && '跳过 ' + list(s.skipped), s.release ? '放行 ' + list(s.release) : '集合中',
+                    missing?.length && '未到 ' + list(missing), s.done.length && '完成 ' + list(s.done)].filter(Boolean).join(' · ')];
+            });
+            const rows = ['业务日 ' + j.day, ...lines, ...accountPoints, '地主接管 · ' + (takeover[j.handoff] || '未接管'),
+                '首次获得 · ' + (j.proof ? proofText(j.proof) : '暂无'), j.lateProof && '逾期未计 · ' + proofText(j.lateProof),
+                j.unconfirmed?.length && '未确认离场 · ' + list(j.unconfirmed),...stages].filter(Boolean);
+            return '<details class="ride-progress"><summary>盗罐 · ' + escapeHtml(phases[j.phase]) + ' · ' +
+                escapeHtml(verdict[j.settlement]) + '</summary><div class="ride-progress-body">' +
+                rows.map(text => '<div>' + escapeHtml(text) + '</div>').join('') + '</div></details>';
+        }
+
         function rideDisplayStatus(record) {
             return record.status === 'completed' && record.pendingCrashReports?.length ? 'collecting' : record.status;
         }
@@ -4492,7 +4534,7 @@ DQAAAA==") format("woff2");
                 recordDiv.className = 'ride-record-item';
                 
                 const status = rideDisplayStatus(record);
-                const statusLabels = { completed: '已完成', crashed: '已炸车', collecting: '炸车收证中',
+                const statusLabels = { 'jar-entering':'接人中','jar-running':'跑图中','jar-leaving':'等待离场','jar-cancelled':'入场取消','jar-reporting':'等待补报', completed: '已完成', crashed: '已炸车', collecting: '炸车收证中',
                     cancelled: '已取消', waiting_for_ready: '等待中', waiting_for_launch: '等待启动确认', starting: '启动中', launching: '发车中' };
                 const knownStatus = Object.hasOwn(statusLabels, status);
 
@@ -4529,7 +4571,7 @@ DQAAAA==") format("woff2");
                         'host-and-unreported-guest': '两名队员报告入场失败，房主和另一名队员均未报炸车，且该队员无入场或到位确认，两人共同负责',
                         'reported-failures': '队员报告入场失败'
                     };
-                    const reason = Object.hasOwn(reasonMap, verdict.reason) ? reasonMap[verdict.reason] : '';
+                    const reason = Object.hasOwn(reasonMap, verdict.reason) ? reasonMap[verdict.reason].replace('房主', record.jar ? '地主' : '房主') : '';
                     verdictHTML = `<p><strong>最终过错方:</strong> ${verdict.atFaultUids.map(formatCrashParticipant).join(', ')}</p>
                         ${reason ? `<p><strong>归责依据:</strong> ${escapeHtml(reason)}</p>` : ''}`;
                 } else if (verdict?.status === 'unresolved') {
@@ -4633,12 +4675,12 @@ DQAAAA==") format("woff2");
                     </div>
                     <div class="admin-ride-info">
                         <p><strong>发车标识:</strong> ${escapeHtml(record.rideId || '无')}</p>
-                        <p><strong>房主:</strong> ${host ? `${userText(host.accountId || '未知')}-${userText(host.username)} (UID: ${escapeHtml(host.uid)})` : '无'}</p>
+                        <p><strong>${record.jar ? '地主' : '房主'}:</strong> ${host ? `${userText(host.accountId || '未知')}-${userText(host.username)} (UID: ${escapeHtml(host.uid)})` : '无'}</p>
                         <p class="ride-members"><strong>队员:</strong> ${members.length > 0 ? members.map(m => `<span>${userText(m.accountId || '未知')}-${userText(m.username)} (UID: ${escapeHtml(m.uid)})</span>`).join('') : '无'}</p>
                     </div>
                     ${verdictHTML ? '<div class="admin-ride-verdict">' + verdictHTML + '</div>' : ''}
                     ${crashReportHTML}
-                    ${rideProgressAvailable ? `<details id="ride-progress-${originalIndex}" class="ride-progress"
+                    ${record.jar ? renderJarRecord(record) : rideProgressAvailable ? `<details id="ride-progress-${originalIndex}" class="ride-progress"
                         ontoggle="loadRideProgress(this, ${originalIndex})">
                         <summary>单车进度</summary>
                         <div class="ride-progress-body" aria-live="polite"></div>
@@ -5456,6 +5498,22 @@ DQAAAA==") format("woff2");
         };
         
         // 打开编辑房间属性模态框
+        function setRoomType(prefix) {
+            const type = document.getElementById(prefix+'-room-type');
+            const count = document.getElementById(prefix+'-room-count');
+            const mode = document.getElementById(prefix+'-room-mode');
+            if (!type || !count || !mode) return;
+            const jar = type.value === 'jar';
+            count.disabled = jar;
+            if (jar) {
+                count.value = '4';
+                if (mode.value === 'none') mode.value = 'random';
+            }
+            for (const option of Array.from(mode.options || [])) {
+                if (option.value === 'none') option.disabled = jar;
+            }
+        }
+
         function openEditRoomModal() {
             const roomName = document.getElementById('admin-room-select').value;
             if (!roomName) {
@@ -5481,6 +5539,8 @@ DQAAAA==") format("woff2");
                 count.appendChild(option);
             }
             count.value = String(details.count);
+            document.getElementById('edit-room-type').value = details.type || 'group';
+            setRoomType('edit');
             document.getElementById('edit-room-modal').style.display = 'flex';
         }
         
@@ -5504,7 +5564,7 @@ DQAAAA==") format("woff2");
         function saveRoomProperties() {
             const roomName = document.getElementById('admin-room-select').value;
             if (!editingRoom || editingRoom.name !== roomName || selectedRoomProperties?.name !== roomName ||
-                editingRoom.mode !== selectedRoomProperties.mode || editingRoom.count !== selectedRoomProperties.count) {
+                editingRoom.type !== selectedRoomProperties.type || editingRoom.mode !== selectedRoomProperties.mode || editingRoom.count !== selectedRoomProperties.count) {
                 closeEditRoomModal();
                 showAlertModal('提示', '房间属性已更新，请重新编辑');
                 return;
@@ -5524,6 +5584,8 @@ DQAAAA==") format("woff2");
                 roomName: roomName,
                 newRoomName: newRoomName,
                 roomMode: roomMode,
+                ...(editingRoom.type === 'jar' || document.getElementById('edit-room-type').value === 'jar'
+                    ? {roomType:document.getElementById('edit-room-type').value} : {}),
                 roomCount: roomCount
             });
             
@@ -5568,6 +5630,7 @@ DQAAAA==") format("woff2");
                 type: 'create-room', 
                 roomName: roomName,
                 roomMode: roomMode,
+                ...(document.getElementById('new-room-type').value === 'jar' ? {roomType:'jar'} : {}),
                 roomCount: roomCount
             });
             
@@ -5581,6 +5644,8 @@ DQAAAA==") format("woff2");
             document.getElementById('new-room-name').value = '';
             document.getElementById('new-room-mode').value = 'random';
             document.getElementById('new-room-count').value = '4';
+            document.getElementById('new-room-type').value = 'group';
+            setRoomType('new');
             
             // 刷新房间状态显示
             refreshRoomsStatus();
@@ -5589,11 +5654,18 @@ DQAAAA==") format("woff2");
     
     <!-- 编辑房间属性对话框 -->
     <div id="edit-room-modal" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background-color: rgba(0,0,0,0.5); z-index: 1000; justify-content: center; align-items: center;">
-        <div style="background-color: white; padding: 1.25rem; border-radius: 0.5rem; box-shadow: 0 0 0.625rem rgba(0,0,0,0.2); width: 25rem; max-width: 90%;">
+        <div style="background-color: white; padding: 1.25rem; border-radius: 0.5rem; box-shadow: 0 0 0.625rem rgba(0,0,0,0.2); width: 25rem; max-width: 90%; max-height: 92dvh; overflow: auto;">
             <h3>编辑房间属性</h3>
             <div class="form-group">
                 <label for="edit-room-name">房间名称：</label>
                 <input type="text" id="edit-room-name" placeholder="请输入房间名称" style="width: 100%;">
+            </div>
+            <div class="form-group">
+                <label for="edit-room-type">房间类型</label>
+                <select id="edit-room-type" style="width:100%" onchange="setRoomType('edit')">
+                    <option value="group">团购</option>
+                    <option value="jar">至冬盗罐（固定四人）</option>
+                </select>
             </div>
             <div class="form-group">
                 <label for="edit-room-mode">发车模式：</label>
@@ -5621,11 +5693,18 @@ DQAAAA==") format("woff2");
     
     <!-- 新增房间对话框 -->
     <div id="create-room-modal" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background-color: rgba(0,0,0,0.5); z-index: 1000; justify-content: center; align-items: center;">
-        <div style="background-color: white; padding: 1.25rem; border-radius: 0.5rem; box-shadow: 0 0 0.625rem rgba(0,0,0,0.2); width: 25rem; max-width: 90%;">
+        <div style="background-color: white; padding: 1.25rem; border-radius: 0.5rem; box-shadow: 0 0 0.625rem rgba(0,0,0,0.2); width: 25rem; max-width: 90%; max-height: 92dvh; overflow: auto;">
             <h3>新增房间</h3>
             <div class="form-group">
                 <label for="new-room-name">房间名称：</label>
                 <input type="text" id="new-room-name" placeholder="请输入房间名称" style="width: 100%;">
+            </div>
+            <div class="form-group">
+                <label for="new-room-type">房间类型</label>
+                <select id="new-room-type" style="width:100%" onchange="setRoomType('new')">
+                    <option value="group">团购</option>
+                    <option value="jar">至冬盗罐（固定四人）</option>
+                </select>
             </div>
             <div class="form-group">
                 <label for="new-room-mode">发车模式：</label>

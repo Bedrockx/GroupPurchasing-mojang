@@ -627,9 +627,12 @@ const Jar = (() => {
   }
 
   // 通道校验值与连接号只在服务端使用，公开详情保留匹配席位和游戏位置。
-  function detail(j) {
+  function detail(j, riders, accountId) {
     if (!j) return {};
     const { hashes, sockets, ...jar } = j;
+    if (accountId != null && jar.counts) {
+      jar.counts = jar.counts.map((count, i) => riders[i]?.accountId === accountId ? count : null);
+    }
     return { jar };
   }
 
@@ -863,7 +866,7 @@ const Jar = (() => {
         return fail('当前阶段不接受此操作');
       advance(ride, j, now);
       const state = ride.jar;
-      reply({ ok: true, ...status(), ...detail(state), canClose: host && state.hostOnly &&
+      reply({ ok: true, ...status(), ...detail(state, ride.riders, accountId), canClose: host && state.hostOnly &&
         state.phase === 'running' && state.handoff === 'registered' });
     } catch (error) {
       handleError(error, '盗罐请求');
@@ -2750,7 +2753,7 @@ function mobileRequeueItems(accountId) {
     const connectionId = getConnectionByAccountIdAndSocketId(accountId, seat.socketId)?.connectionId;
     if (!connectionId) continue;
     for (const item of removedUsersCache) {
-      pending.push({ accountId, connectionId, uid: seat.uid, username: seat.username,
+      pending.push({ accountId, ...Jar.identity(item.user), connectionId, uid: seat.uid, username: seat.username,
         room: item.originalRoom, cancelledRideId: record.rideId });
     }
   }
@@ -4281,7 +4284,7 @@ async function handleGetMyPointRide(message, socket) {
         !ride.riders?.some(seat => seat.accountId === accountId) ||
         !ride.pointEntries?.some(item => item.accountId === accountId && item.serial === serial)) return respond();
     const { roomName, createdAt, status, riders, crashReports, pendingCrashReports, crashVerdict } = ride;
-    respond({ rideId, roomName, createdAt, status, riders, ...Jar.detail(ride.jar), crashReports, pendingCrashReports, crashVerdict,
+    respond({ rideId, roomName, createdAt, status, riders, ...Jar.detail(ride.jar, riders, accountId), crashReports, pendingCrashReports, crashVerdict,
       myPointChanges: myPointChanges(ride.pointEntries, accountId) });
   } catch (error) {
     handleError(error, '读取个人车次详情');
@@ -7009,7 +7012,7 @@ function handleGetMyRideRecords(message, socket) {
     isOriginalRideAccount(record, accountId) && record.riders?.some(rider => rider.accountId === accountId)
   ).map(({ pointEntries = [], jar, ...record }) => ({
     ...record,
-    ...Jar.detail(jar),
+    ...Jar.detail(jar, record.riders, accountId),
     myPointChanges: socketData.isAdmin ? [] : myPointChanges(pointEntries, accountId)
   }));
 
@@ -8474,7 +8477,13 @@ async function handleGetRideRecords(data, socket) {
     }
     socket.emit('message', {
       type: 'ride-records', date, supportsRideProgress: true,
-      data: Array.from(records.values(), ({ pointEntries, jar, ...record }) => ({ ...record, ...Jar.detail(jar) }))
+      data: Array.from(records.values(), ({ pointEntries, jar, ...record }) => {
+        if (!jar) return record;
+        // 正常车按席位记账，入场炸车按账号扣补，不能把同账号的扣分归到第一席。
+        const jarPoints = (pointEntries || []).map(({accountId,uid,kind,before,after}) =>
+          uid ? {uid,kind,before,after} : {accountId,kind,before,after});
+        return { ...record, ...Jar.detail(jar), jarPoints };
+      })
     });
     log(`发送 ${date} 的发车记录给管理员，共 ${records.size} 条`, LOG_TYPES.DEBUG);
   } catch (error) {

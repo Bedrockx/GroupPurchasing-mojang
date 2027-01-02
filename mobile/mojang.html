@@ -2344,20 +2344,21 @@ iMdmeNQAAAA=") format("woff2");
                 </div>
                 <div class="form-group">
                     <label>UID:</label>
-                    <input type="text" id="online-uid" placeholder="请输入UID">
+                    <input type="text" id="online-uid" onchange="mobileJarOption()" placeholder="请输入UID">
                 </div>
                 <div class="form-group">
                     <label>选择房间:</label>
-                    <select id="online-room">
+                    <select id="online-room" onchange="mobileJarOption()">
                         <option value="大澡堂">大澡堂</option>
                     </select>
                 </div>
                 <div class="form-group">
                     <div class="checkbox-group">
                         <input type="checkbox" id="online-not-host">
-                        <label for="online-not-host">不当房主</label>
+                        <label id="mobile-role" for="online-not-host">不当房主</label>
                     </div>
                 </div>
+                <small id="mobile-jar-quota" hidden></small>
                 <div class="button-row">
                     <button class="button button-success" onclick="sendOnlineCommand()">上线</button>
                 </div>
@@ -2539,6 +2540,11 @@ iMdmeNQAAAA=") format("woff2");
                         <option value="completed">已完成</option>
                         <option value="collecting">炸车收证中</option>
                         <option value="waiting_for_ready">等待中</option>
+                        <option value="jar-entering">盗罐 · 接人中</option>
+                        <option value="jar-running">盗罐 · 跑图中</option>
+                        <option value="jar-leaving">盗罐 · 等待离场</option>
+                        <option value="jar-cancelled">盗罐 · 入场取消</option>
+                        <option value="jar-reporting">盗罐 · 等待补报</option>
                         <option value="crashed">已炸车</option>
                         <option value="cancelled">已取消</option>
                     </select>
@@ -2658,6 +2664,34 @@ iMdmeNQAAAA=") format("woff2");
         let isLoggedIn = false;
         let selectedConnectionId = null;
         let connections = [];
+        let mobileRooms = {};
+        let mobileJarQuery, mobileJarSequence = 0;
+        function mobileJarOption() {
+            const room = document.getElementById('online-room').value;
+            const uid = document.getElementById('online-uid').value.trim();
+            const jar = mobileRooms[room]?.type === 'jar';
+            const check = document.getElementById('online-not-host');
+            const label = document.getElementById('mobile-role');
+            const hint = document.getElementById('mobile-jar-quota');
+            if (!check || !label || !hint) return;
+            if (check.dataset && check.dataset.jar !== String(jar)) {
+                check.checked = false;
+                check.dataset.jar = String(jar);
+            }
+            label.textContent = jar ? '不当队员（地主不跟跑）' : '不当房主';
+            hint.hidden = !jar;
+            if (!jar || !/^\d{8,10}$/.test(uid) || !socket?.connected || !selectedConnectionId) {
+                hint.textContent = '';
+                mobileJarQuery = null;
+                return;
+            }
+            if (mobileJarQuery?.uid === uid && mobileJarQuery.room === room &&
+                mobileJarQuery.connection === selectedConnectionId && Date.now()-mobileJarQuery.at < 10000) return;
+            if (mobileJarQuery?.uid !== uid) hint.textContent = '';
+            const requestId = 'jar-' + (++mobileJarSequence);
+            mobileJarQuery = {requestId,uid,room,connection:selectedConnectionId,at:Date.now()};
+            socket.emit('message',{type:'jar',action:'query',uid,requestId});
+        }
         let onlineUsers = [];
         let selectedUser = null;
         let loggedInAccountId = '';
@@ -2904,6 +2938,10 @@ iMdmeNQAAAA=") format("woff2");
         }
 
         function resetRemoteControlState(clearResults = false) {
+            mobileJarQuery = null;
+            const hint = document.getElementById('mobile-jar-quota');
+            if (hint) hint.textContent = '';
+            if (!isLoggedIn) mobileRooms = {};
             setRideProblem();
             stopScreenshotRefresh();
             clearSchedules();
@@ -3756,8 +3794,16 @@ iMdmeNQAAAA=") format("woff2");
                     const element = document.getElementById(id);
                     if (element) element.classList.add('hidden');
                 });
+            } else if (data.type === 'jar-result') {
+                if (data.ok && mobileJarQuery && mobileJarQuery.requestId === data.requestId && mobileJarQuery.connection === selectedConnectionId &&
+                    mobileJarQuery.room === document.getElementById('online-room').value && data.uid === document.getElementById('online-uid').value.trim()) {
+                    document.getElementById('mobile-jar-quota').textContent = '今日 ' + data.count + '/6 · ' +
+                        (data.used ? '已当地主' : data.activated ? '已激活' : '未激活') + (data.member ? ' · 可当队员' : ' · 不可当队员');
+                }
             } else if (data.type === 'rooms-status') {
                 const rooms = data.data || {};
+                mobileRooms = rooms;
+                mobileJarOption();
                 const allOnlineItems = [...(data.allOnlineItems || []), ...(data.pendingRequeues || [])];
                 if (selectedConnectionId) {
                     onlineUsers = allOnlineItems.filter(user =>
@@ -3773,6 +3819,7 @@ iMdmeNQAAAA=") format("woff2");
                 updateMobileRoomsDisplay(rooms);
             } else if (data.type === 'available-rooms') {
                 const roomSelect = document.getElementById('online-room');
+                const before = roomSelect.value;
                 roomSelect.innerHTML = '';
                 (Array.isArray(data.data) ? data.data : []).forEach(room => {
                     const option = document.createElement('option');
@@ -3780,6 +3827,8 @@ iMdmeNQAAAA=") format("woff2");
                     option.textContent = room;
                     roomSelect.appendChild(option);
                 });
+                if (data.data?.includes(before)) roomSelect.value = before;
+                mobileJarOption();
             } else if (data.type === 'user-online-success' || data.type === 'user-offline-success') {
                 loadConnections();
                 if (selectedConnectionId) {
@@ -3869,7 +3918,7 @@ iMdmeNQAAAA=") format("woff2");
                 const permissionText = hasPermission ? '有权限' : '无权限';
                 const permissionColor = hasPermission ? '#4caf50' : '#f44336';
 
-                let roomPropertiesHTML = `<span>${modeText}</span>`;
+                let roomPropertiesHTML = `<span>${roomInfo.type === 'jar' ? '盗罐 · ' : ''}${modeText}</span>`;
                 if (roomInfo.mode !== 'none') {
                     roomPropertiesHTML += `<span>${escapeRemoteText(roomInfo.count)}人发车</span>`;
                 }
@@ -3896,7 +3945,7 @@ iMdmeNQAAAA=") format("woff2");
                         const item = document.createElement('div');
                         item.style.marginBottom = '0.25rem';
 
-                        const hostIcon = user.notHost ? '' : ' 👑';
+                        const hostIcon = user.roomType === 'jar' ? (user.hostOnly ? ' · 地主不跟跑' : ' · 跟跑') : user.notHost ? '' : ' 👑';
                         const maskedUid = maskUid(user.uid);
 
                         item.innerHTML = `${userText(user.username)} (UID: ${escapeRemoteText(maskedUid)})${hostIcon}`;
@@ -4043,6 +4092,7 @@ iMdmeNQAAAA=") format("woff2");
             const changed = selectedConnectionId !== connectionId;
             if (changed) resetRemoteControlState(true);
             selectedConnectionId = connectionId;
+            if (changed) mobileJarOption();
             if (changed && !document.getElementById('schedule-panel').classList.contains('hidden')) loadSchedules();
             if (changed && !document.getElementById('offline-panel').classList.contains('hidden')) loadOnlineUsers();
             document.querySelectorAll('.connection-item').forEach(item => {
@@ -4324,7 +4374,7 @@ iMdmeNQAAAA=") format("woff2");
         function pointRow(entry, showRide, supportsRideDetails = false) {
             const delta = entry.after - entry.before;
             const refund = delta < 0 ? '撤回基础加分' : delta > 0 ? '返还基础扣分' : '基础分冲回';
-            const labels = { ride: '发车结算', refund, compensation: '非过错方补偿', penalty: '过错方扣分', admin: '管理员调分' };
+            const labels = { jar: '盗罐' + (entry.seat === 1 ? '地主' : '队员') + ' · ' + Number(entry.seat) + ' 号席', ride: '发车结算', refund, compensation: '非过错方补偿', penalty: '过错方扣分', admin: '管理员调分' };
             const label = Object.hasOwn(labels, entry.kind) ? labels[entry.kind] : '积分变动';
             const time = new Date(entry.at).toLocaleString('zh-CN', { hour12: false });
             const split = entry.kind === 'ride' ? '基础 ' + signedPoints(entry.base) + '，首程奖励 ' + signedPoints(entry.bonus) :
@@ -4402,12 +4452,12 @@ iMdmeNQAAAA=") format("woff2");
 
         function renderRidePointDetails(record) {
             if (record.status === 'cancelled') return '<div class="point-note">已取消，未结算发车积分</div>';
-            if (!['completed', 'crashed'].includes(record.status)) return '';
+            if (!record.jar && !['completed', 'crashed'].includes(record.status)) return '';
             const entries = record.myPointChanges;
-            if (!Array.isArray(entries) || !entries.length) return '<div class="point-note">未记录本车积分明细</div>';
+            if (!Array.isArray(entries) || !entries.length) return record.jar ? '' : '<div class="point-note">未记录本车积分明细</div>';
             // 期间可能有管理调分或其他车次，只合计本车实际提交的各笔变动。
             const net = entries.reduce((sum, row) => sum + (row.after - row.before), 0);
-            const complete = entries.some(row => row.kind === 'ride');
+            const complete = record.jar || entries.some(row => row.kind === 'ride');
             const label = complete ? '本车净变动 ' : '已记录变动（缺发车明细） ';
             const pending = rideDisplayStatus(record) === 'collecting' ? ' · 待归责' : '';
             return '<details class="ride-points"><summary>' + label + escapeRemoteText(signedPoints(net)) + ' 分' + pending +
@@ -4563,7 +4613,7 @@ iMdmeNQAAAA=") format("woff2");
                     name.innerHTML = userText(user.username) + (user.cancelledRideId ? ' · 待自动重排' : '');
                     const detail = document.createElement('div');
                     detail.style.cssText = 'font-size: 0.8rem; color: #666;';
-                    detail.innerHTML = `UID: ${escapeRemoteText(user.uid)} - 房间: ${userText(user.room)}`;
+                    detail.innerHTML = `UID: ${escapeRemoteText(user.uid)} - 房间: ${userText(user.room)}${user.roomType === 'jar' ? user.hostOnly ? ' · 地主不跟跑' : ' · 跟跑' : ''}`;
                     info.append(name, detail);
                     item.appendChild(info);
                     listEl.appendChild(item);
@@ -4706,11 +4756,38 @@ iMdmeNQAAAA=") format("woff2");
             return state;
         }
 
+        function jarStageText(jar) {
+            if (jar.phase !== 'running') return '';
+            const stages = jar.stages || [];
+            // 下一段可能已建好集合表，尚无人传送时仍显示正在执行的段。
+            let i = stages.length - 1;
+            const next = stages[i];
+            if (i > 0 && !next.release && !next.noProgressUntil && !next.ready.length && !next.skipped.length) i--;
+            const stage = stages[i];
+            if (!stage) return '等待传送';
+            return '第 ' + (i+1) + '/7 段 · ' + (stage.release ? '已放行' :
+                '集合 ' + stage.ready.length + '/' + stage.expected.length);
+        }
+
+        function jarDetails(record) {
+            const j = record.jar;
+            if (!j) return '';
+            const conclusion = {pending:'等待队员获得', paid:'已按有效车结算', preview:'试运行已检出，未扣分',
+                previewCrash:'试运行已判责，未扣分', empty:'无有效证据，未计次', crashPending:'入场取消，正在收证', crashed:'已按炸车处理'};
+            const member = uid => (record.riders.findIndex(r => String(r.uid) === String(uid)) + 1) + ' 号席';
+            const proof = j.proof ? member(j.proof.uid) + '在第 ' + j.proof.stage + ' 段获得' + j.proof.item :
+                Object.values(j.detection || {}).includes('unavailable') ? '部分席位检测不可用' : '';
+            const owner = record.riders.flatMap((r,i) => r.accountId === loggedInAccountId && j.counts?.[i] ? [member(r.uid)+'当日第 '+j.counts[i]+' 次'] : []);
+            const line = [j.hostOnly ? '地主不跟跑' : '全员跟跑', jarStageText(j),
+                conclusion[j.settlement], proof, j.lateProof && '另有逾期报告，未计分', ...owner].filter(Boolean);
+            return '<div class="point-note">盗罐 · '+ escapeRemoteText(line.join(' · ')) +'</div>';
+        }
+
         function createRideCard(record) {
             const recordDiv = document.createElement('div');
             recordDiv.className = 'ride-card';
             const status = rideDisplayStatus(record);
-            const statusMap = { completed: '已完成', collecting: '炸车收证中', crashed: '已炸车', cancelled: '已取消', waiting_for_ready: '等待中', waiting_for_launch: '等待启动确认', starting: '启动中' };
+            const statusMap = { 'jar-entering':'接人中','jar-running':'跑图中','jar-leaving':'等待离场','jar-cancelled':'入场取消','jar-reporting':'等待补报', completed: '已完成', collecting: '炸车收证中', crashed: '已炸车', cancelled: '已取消', waiting_for_ready: '等待中', waiting_for_launch: '等待启动确认', starting: '启动中' };
             const knownStatus = Object.hasOwn(statusMap, status);
             const startTime = new Date(record.createdAt).toLocaleString('zh-CN', {
                 year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit',
@@ -4718,9 +4795,9 @@ iMdmeNQAAAA=") format("woff2");
             });
             const riders = record.riders || [];
             const roles = riders.flatMap((rider, index) =>
-                rider.accountId === loggedInAccountId ? [index === 0 ? '房主' : '队员' + (index + 1)] : []);
+                rider.accountId === loggedInAccountId ? [index === 0 ? (record.jar ? '地主' : '房主') : '队员' + (index + 1)] : []);
             const members = riders.map((rider, index) =>
-                '<div class="ride-person"><b>' + (index ? '队员' + (index + 1) : '房主') + '</b><span>' +
+                '<div class="ride-person"><b>' + (index ? '队员' + (index + 1) : (record.jar ? '地主' : '房主')) + '</b><span>' +
                 escapeRemoteText(rider.accountId || '未知') + ' · ' + escapeRemoteText(rider.username || '未知') +
                 '</span><small>UID ' + escapeRemoteText(maskUid(rider.uid)) + '</small></div>').join('');
             recordDiv.innerHTML = `
@@ -4730,6 +4807,7 @@ iMdmeNQAAAA=") format("woff2");
                 </div>
                 <div class="ride-meta"><span>我的身份 · ${roles.join('、') || '未知席位'}</span><time>${startTime}</time></div>
                 <div class="ride-actions">
+                    ${jarDetails(record)}
                     ${renderRidePointDetails(record)}
                     ${renderRideCrashDetails(record, loggedInAccountId)}
                 </div>
@@ -4807,7 +4885,7 @@ iMdmeNQAAAA=") format("woff2");
                 showCmdMessage('请选择上线房间');
                 return;
             }
-            remoteRequest('online', { uid, roomName, username, notHost });
+            remoteRequest('online', { uid, roomName, username, ...(mobileRooms[roomName]?.type === 'jar' ? {roomType:'jar',hostOnly:notHost} : {notHost}) });
         }
 
         function sendOfflineCommand() {

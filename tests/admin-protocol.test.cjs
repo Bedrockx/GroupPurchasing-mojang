@@ -1249,3 +1249,61 @@ test('属性未到、切房、收到旧房回执、其他管理员变更或重�
     browser.evaluate('openEditRoomModal()');
     assert.notEqual(modal.style.display,'flex');
 });
+
+test('管理端盗罐房间独立选玩法，锁定四人并保留模式，切回团购可修改人数',()=>{
+    const view=adminBrowser(), socket=startAdminSession(view), field=view.element;
+    field('new-room-mode').options=[{value:'none'},{value:'random'},{value:'points'}];
+    field('new-room-type').value='jar';
+    field('new-room-mode').value='none';
+    field('new-room-name').value='北方';
+    field('new-room-count').value='2';
+    view.evaluate("setRoomType('new')");
+    assert.equal(field('new-room-count').disabled,true);
+    assert.equal(field('new-room-count').value,'4');
+    assert.equal(field('new-room-mode').value,'random');
+    assert.equal(field('new-room-mode').options[0].disabled,true);
+    field('new-room-mode').value='points';
+    view.evaluate('createRoom()');
+    assert.deepEqual(socket.outbound.findLast(r=>r.message.type==='create-room').message,
+        {type:'create-room',roomType:'jar',roomName:'北方',roomMode:'points',roomCount:'4'});
+    assert.equal(field('new-room-count').disabled,false);
+    assert.equal(field('new-room-mode').options[0].disabled,false);
+    field('admin-room-select').value='北方';
+    view.evaluate('loadRoomUsers()');
+    socket.receiveMessage({type:'room-users',roomProperties:{name:'北方',mode:'vip',type:'jar',count:4},users:[]});
+    view.evaluate('openEditRoomModal()');
+    assert.equal(field('edit-room-type').value,'jar');
+    assert.equal(field('edit-room-count').disabled,true);
+    field('edit-room-type').value='group';
+    view.evaluate("setRoomType('edit')");
+    assert.equal(field('edit-room-count').disabled,false);
+    field('edit-room-count').value='3';
+    view.evaluate('saveRoomProperties()');
+    assert.deepEqual(socket.outbound.findLast(r=>r.message.type==='edit-room-properties').message,
+        {type:'edit-room-properties',roomName:'北方',newRoomName:'北方',roomType:'group',roomMode:'vip',roomCount:'3'});
+});
+
+test('管理端盗罐按实列出游戏位置、地主复核、放行、迟报和按账号扣补',()=>{
+    const r=crashRideRecord({jar:{phase:'cancelled',settlement:'crashed',day:'2027-01-02',hostOnly:true,
+        entered:{100000002:{player:4}},missing:['100000003'],reports:[],left:[],stages:[]},
+        crashVerdict:{status:'attributed',atFaultUids:['100000003'],reason:'verified-missing'},
+        jarPoints:[{accountId:'账号2',kind:'penalty',before:20,after:14}]});
+    r.riders[2].accountId='账号2';
+    const html=renderCrashRide(r);
+    assert.match(html,/地主不跟跑/);
+    assert.match(html,/2 号席 · 已报入场 4P · 地主确认入场/);
+    assert.match(html,/3 号席 · 地主确认缺席/);
+    assert.match(html,/4 号席 · 地主确认入场/);
+    assert.match(html,/账号 账号2 · 炸车扣分 20 → 14/);
+    assert.equal(html.match(/20 → 14/g).length,1);
+    const guests=r.riders.slice(1).map(s=>s.uid);
+    const paid=renderCrashRide({...r,status:'completed',crashReports:[],crashVerdict:null,
+        jarPoints:[{uid:guests[0],before:20,after:19}],
+        jar:{phase:'ended',settlement:'paid',day:'2027-01-02',hostOnly:true,handoff:'closed',
+            proof:{uid:guests[0],stage:1,item:'游医的药壶'},lateProof:{uid:guests[1],stage:2,item:'<迟到>'},
+            detection:{[guests[1]]:'unavailable'},unconfirmed:[guests[2]],stages:[
+                {expected:guests,ready:[guests[0]],done:[guests[0]],release:[guests[0]],missed:guests.slice(1),skipped:[guests[1]]}
+            ]}});
+    for (const term of ['有效车已结算','地主接管 · 已接管','积分 20 → 19','首次获得 · 2 号席 · 第 1 段 · 游医的药壶',
+        '逾期未计 · 3 号席 · 第 2 段 · &lt;迟到&gt;','跳过 3 号席','未到 4 号席','放行 2 号席','检测不可用','未确认离场 · 4 号席']) assert.ok(paid.includes(term),term);
+});

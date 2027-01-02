@@ -3213,7 +3213,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
         // 启动文件监听（轮询方式）
         // 盗罐内置通信只处理自己的目录。按账号保留待确认报告和待执行的一条龙。
         const jarClient = (() => {
-            let saved = {}, timer, processing = false, nextPoll = 0;
+            let saved = {}, quota, timer, processing = false, nextPoll = 0;
             const inflight = new Map();
             const samePath = (a,b) => String(a).replace(/\\/g,'/').toLowerCase() === String(b).replace(/\\/g,'/').toLowerCase();
             const storage = 'mojang-jar-v1';
@@ -3238,6 +3238,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             }
 
             function stop() {
+                quota = null;
                 clearTimeout(timer);
                 inflight.clear();
                 nextPoll = 0;
@@ -3291,7 +3292,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                     const j = result.jar;
                     if (task.settled && !['ended','cancelled'].includes(j.phase)) return;
                     task.phase = j.phase;
-                    task.step = j.stages?.length || 0;
+                    task.step = jarStageText(j);
                     task.deadline = Math.min(task.deadline, j.expires || task.deadline);
                     task.count = result.count;
                     task.preview = !j.scoring;
@@ -3302,7 +3303,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                     persist();
                 }
                 if (!label) return;
-                const phase = { entering:'接人中', running:'第 ' + (task?.step || 1) + '/7 段', leaving:'等待离场',
+                const phase = { entering:'接人中', running:task?.step || '等待传送', leaving:'等待离场',
                     reporting:'等待补报', ended:'已结束', cancelled:'入场取消' };
                 label.textContent = current(task) ? ['盗罐', task.hostOnly ? '地主不跟跑' : '跟跑',
                     phase[task.phase] || '准备中', ({holding:'已接管',taking:'正在接管',starting:'启动待核实',fallback:'未接管，由脚本留守',failed:'后续启动失败',cancelled:'已取消接管'})[task.handoff] || '',
@@ -3438,7 +3439,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                 }
                 if (meta.query) {
                     const label = document.getElementById('jar-quota');
-                    if (label && meta.query === document.getElementById('online-uid').value.trim() && result.ok)
+                    if (label && quota?.requestId === result.requestId && meta.query === document.getElementById('online-uid').value.trim() && result.ok)
                         label.textContent = '今日 ' + result.count + '/6 · ' + (result.used ? '已当地主' : result.activated ? '已激活' : '未激活') +
                             ' · ' + (result.member ? '可当队员' : '不可当队员');
                     return;
@@ -3637,7 +3638,18 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             }
 
             return { begin, stop, cancel, restore, busy, batch, reply, wake, groupStarted,
-                query(uid) { if (/^\d{8,10}$/.test(uid)) send({uid, action:'query'},{query:uid}); },
+                query(uid, room) {
+                    const label = document.getElementById('jar-quota');
+                    if (!room || !/^\d{8,10}$/.test(uid) || !isLoggedIn || !socket?.connected) {
+                        quota = null;
+                        if (label) label.textContent = '';
+                        return;
+                    }
+                    if (quota?.uid === uid && quota.room === room && Date.now()-quota.at < 10000) return;
+                    if (label && quota?.uid !== uid) label.textContent = '';
+                    quota = { uid, room, requestId:crypto.randomUUID(), at:Date.now() };
+                    send({uid,action:'query',requestId:quota.requestId},{query:uid});
+                },
                 cancelHandoff() {
                     const task = saved.task;
                     if (!current(task)) return;
@@ -3676,7 +3688,7 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
                         hint.hidden = !jar;
                         if (!jar) hint.textContent = '';
                     }
-                    if (jar) jarClient.query(document.getElementById('online-uid').value.trim());
+                    jarClient.query(document.getElementById('online-uid')?.value?.trim(), jar && document.getElementById(id).value);
                 }
             }
         }
@@ -5829,6 +5841,19 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             return state;
         }
 
+        function jarStageText(jar) {
+            if (jar.phase !== 'running') return '';
+            const stages = jar.stages || [];
+            // 下一段可能已建好集合表，尚无人传送时仍显示正在执行的段。
+            let i = stages.length - 1;
+            const next = stages[i];
+            if (i > 0 && !next.release && !next.noProgressUntil && !next.ready.length && !next.skipped.length) i--;
+            const stage = stages[i];
+            if (!stage) return '等待传送';
+            return '第 ' + (i+1) + '/7 段 · ' + (stage.release ? '已放行' :
+                '集合 ' + stage.ready.length + '/' + stage.expected.length);
+        }
+
         function jarDetails(record) {
             const j = record.jar;
             if (!j) return '';
@@ -5837,8 +5862,9 @@ tkMn7o4sJr4lgp1DgiH92JBAckLNjdmnOqFFuhgnqidPkqMUydR5FBT/WtNL+JTxOmKsBOJVE1MDnLE5
             const member = uid => (record.riders.findIndex(r => String(r.uid) === String(uid)) + 1) + ' 号席';
             const proof = j.proof ? member(j.proof.uid) + '在第 ' + j.proof.stage + ' 段获得' + j.proof.item :
                 Object.values(j.detection || {}).includes('unavailable') ? '部分席位检测不可用' : '';
-            const owner = record.riders.flatMap((r,i) => r.accountId === accountId && j.counts ? [member(r.uid)+'当日第 '+j.counts[i]+' 次'] : []);
-            const line = [j.hostOnly ? '地主不跟跑' : '全员跟跑', conclusion[j.settlement],proof,...owner].filter(Boolean);
+            const owner = record.riders.flatMap((r,i) => r.accountId === accountId && j.counts?.[i] ? [member(r.uid)+'当日第 '+j.counts[i]+' 次'] : []);
+            const line = [j.hostOnly ? '地主不跟跑' : '全员跟跑', jarStageText(j),
+                conclusion[j.settlement], proof, j.lateProof && '另有逾期报告，未计分', ...owner].filter(Boolean);
             return '<div class="point-note">盗罐 · '+ escapeText(line.join(' · ')) +'</div>';
         }
 
