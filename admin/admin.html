@@ -5521,13 +5521,10 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
             const mode = document.getElementById(prefix+'-room-mode');
             if (!type || !count || !mode) return;
             const jar = type.value === 'jar';
-            count.disabled = jar;
+            count.disabled = mode.disabled = jar;
             if (jar) {
                 count.value = '4';
-                if (mode.value === 'none') mode.value = 'random';
-            }
-            for (const option of Array.from(mode.options || [])) {
-                if (option.value === 'none') option.disabled = jar;
+                mode.value = 'random';
             }
         }
 
@@ -5587,7 +5584,7 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
                 return;
             }
             const newRoomName = document.getElementById('edit-room-name').value.trim();
-            const roomMode = document.getElementById('edit-room-mode').value;
+            const roomMode = document.getElementById('edit-room-type').value === 'jar' ? 'random' : document.getElementById('edit-room-mode').value;
             const roomCount = document.getElementById('edit-room-count').value;
             
             if (!newRoomName) {
@@ -5635,7 +5632,7 @@ ngzbCIzbZpZFIoeA65omZTlR1UgxNRvOehbmBcU8aQLuEil5RFWxvTFUTUVY9UR24ZJdc5q0lEEcMKk5
         // 修改创建房间函数
         function createRoom() {
             const roomName = document.getElementById('new-room-name').value.trim();
-            const roomMode = document.getElementById('new-room-mode').value;
+            const roomMode = document.getElementById('new-room-type').value === 'jar' ? 'random' : document.getElementById('new-room-mode').value;
             const roomCount = document.getElementById('new-room-count').value;
             
             if (!roomName) {

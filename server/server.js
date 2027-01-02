@@ -615,15 +615,12 @@ const Jar = (() => {
   function select(config, users, selectMembers) {
     const seats = users.filter(user => !validate(user, config) && userAccounts[user.accountId].rooms?.includes(config.name) !== false)
       .map(user => ({ user, ...eligibility(user.uid, user.accountId, user.hostOnly) }));
-    const hosts = seats.filter(s => s.host).sort((a, b) =>
-      Number(a.member) - Number(b.member) || (config.mode === 'points' ?
-        (userAccounts[b.user.accountId].points || 0) - (userAccounts[a.user.accountId].points || 0) : 0));
-    const candidates = seats.filter(s => s.member).map(s => s.user);
-    for (const { user: host } of hosts) {
-      const teamMembers = selectMembers(host, candidates);
-      if (teamMembers.length === 3) return { host, teamMembers };
-    }
-    return { missingRole: hosts.length ? 'member' : 'host' };
+    // 队列已按本次入房顺序排列。先定地主，不能为凑满四人改选后来的地主。
+    const host = seats.find(s => s.host)?.user;
+    if (!host) return { missingRole:'host' };
+    const candidates = seats.filter(s => s.member && s.user !== host).map(s => s.user);
+    const teamMembers = selectMembers(host, candidates);
+    return teamMembers.length === 3 ? { host, teamMembers } : { missingRole:'member' };
   }
 
   // 通道校验值与连接号只在服务端使用，公开详情保留匹配席位和游戏位置。
@@ -957,9 +954,16 @@ const RideManager = {
       // 发车期间最后一名候补离开可能导致空队列被回收，房间配置仍在时允许重建。
       const queue = getOrCreateRoom(originalRoom).users;
       if (queue.some(item => item.uid === user.uid)) continue;
-      const prior = this.queueOrder.get(user);
-      const index = queue.findIndex(other => (this.queueOrder.get(other) ?? Infinity) > prior);
-      queue.splice(index < 0 ? queue.length : index, 0, user);
+      if (user.roomType === 'jar') {
+        // 盗罐取消恢复与手动重新上线一样，重新排在仍等待的玩家之后。
+        this.queueOrder.delete(user);
+        user.joinedAt = Date.now();
+        queue.push(user);
+      } else {
+        const prior = this.queueOrder.get(user);
+        const index = queue.findIndex(other => (this.queueOrder.get(other) ?? Infinity) > prior);
+        queue.splice(index < 0 ? queue.length : index, 0, user);
+      }
       restored.push(originalRoom);
       log(`已恢复排队：${originalRoom}`, LOG_TYPES.RIDE, { rideId: ride.record.rideId, uid: user.uid, accountId: user.accountId });
     }
@@ -2346,6 +2350,10 @@ async function initData() {
   try {
     // 加载房间数据
     rooms = await loadData(ROOMS_FILE, []);
+    // 旧版盗罐房曾允许选择积分或 VIP 模式，统一沿用顺序发车的协议值。
+    for (const room of rooms) {
+      if (Jar.isJar(room) && ['points', 'vip'].includes(room.mode)) room.mode = 'random';
+    }
 
     // 加载用户账户数据
     userAccounts = await loadData(USER_ACCOUNTS_FILE, {});
@@ -4930,7 +4938,7 @@ async function handleCreateRoom(data, socket) {
   const newRoom = {
     ...(data.roomType === 'jar' ? { type: 'jar' } : {}),
     name: roomName,
-    mode: roomMode,
+    mode: data.roomType === 'jar' ? 'random' : roomMode,
     count: normalizedRoomCount
   };
   
@@ -4942,7 +4950,7 @@ async function handleCreateRoom(data, socket) {
     type: 'room-created',
     message: '房间创建成功'
   });
-  log(`创建新房间: ${roomName}, 发车模式: ${roomMode}, 发车人数: ${roomCount}`, LOG_TYPES.ADMIN);
+  log(`创建新房间: ${roomName}, 发车模式: ${newRoom.mode}, 发车人数: ${roomCount}`, LOG_TYPES.ADMIN);
   
   // 发送更新后的房间状态给所有客户端
   sendRoomsStatusToAll();
@@ -5241,6 +5249,7 @@ async function handleMoveUser(data, socket) {
   
   // 添加用户到目标房间
   RideManager.queueOrder.delete(userToMove);
+  if (userToMove.roomType === 'jar') userToMove.joinedAt = Date.now();
   toRoomObj.users.push(userToMove);
   const userConnection = getConnectionBySocketId(userToMove.socketId);
   if (userConnection?.uid === uid && userConnection.roomName === fromRoom) {
@@ -5439,14 +5448,15 @@ async function handleEditRoomProperties(data, socket) {
   if (jar !== Jar.isJar(rooms[roomIndex]) &&
       (roomUsers.get(roomName)?.users.length || RideManager.getRoomActiveRide(roomName)))
     return emitSocketError(socket, '请在房间无人排队或启动时更改玩法');
-  commitRoomEdit(roomIndex, { ...rooms[roomIndex], type: jar ? 'jar' : undefined, name: newRoomName, mode: roomMode, count: normalizedRoomCount });
+  const mode = jar ? 'random' : roomMode;
+  commitRoomEdit(roomIndex, { ...rooms[roomIndex], type: jar ? 'jar' : undefined, name: newRoomName, mode, count: normalizedRoomCount });
 
   socket.emit('message', {
     type: 'room-edited',
     message: '房间属性修改成功'
   });
   
-  log(`更新房间 ${roomName} 的属性: 新名称=${newRoomName}, 发车模式=${roomMode}, 发车人数=${roomCount}`, LOG_TYPES.ADMIN);
+  log(`更新房间 ${roomName} 的属性: 新名称=${newRoomName}, 发车模式=${mode}, 发车人数=${roomCount}`, LOG_TYPES.ADMIN);
   
   // 发送更新后的房间状态给所有客户端
   sendRoomsStatusToAll();

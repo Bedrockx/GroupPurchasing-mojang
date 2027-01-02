@@ -1259,7 +1259,7 @@ test('管理端盗罐房间提示缺位，匹配齐全或切回团购即移除',
     }
 });
 
-test('管理端盗罐房间独立选玩法，锁定四人并保留模式，切回团购可修改人数',()=>{
+test('管理端盗罐锁定四人顺序发车，切回团购可修改模式和人数',()=>{
     const view=adminBrowser(), socket=startAdminSession(view), field=view.element;
     field('new-room-mode').options=[{value:'none'},{value:'random'},{value:'points'}];
     field('new-room-type').value='jar';
@@ -1270,22 +1270,26 @@ test('管理端盗罐房间独立选玩法，锁定四人并保留模式，切�
     assert.equal(field('new-room-count').disabled,true);
     assert.equal(field('new-room-count').value,'4');
     assert.equal(field('new-room-mode').value,'random');
-    assert.equal(field('new-room-mode').options[0].disabled,true);
+    assert.equal(field('new-room-mode').disabled,true);
     field('new-room-mode').value='points';
     view.evaluate('createRoom()');
     assert.deepEqual(socket.outbound.findLast(r=>r.message.type==='create-room').message,
-        {type:'create-room',roomType:'jar',roomName:'北方',roomMode:'points',roomCount:'4'});
+        {type:'create-room',roomType:'jar',roomName:'北方',roomMode:'random',roomCount:'4'});
     assert.equal(field('new-room-count').disabled,false);
-    assert.equal(field('new-room-mode').options[0].disabled,false);
+    assert.equal(field('new-room-mode').disabled,false);
     field('admin-room-select').value='北方';
     view.evaluate('loadRoomUsers()');
     socket.receiveMessage({type:'room-users',roomProperties:{name:'北方',mode:'vip',type:'jar',count:4},users:[]});
     view.evaluate('openEditRoomModal()');
     assert.equal(field('edit-room-type').value,'jar');
     assert.equal(field('edit-room-count').disabled,true);
+    assert.equal(field('edit-room-mode').value,'random');
+    assert.equal(field('edit-room-mode').disabled,true);
     field('edit-room-type').value='group';
     view.evaluate("setRoomType('edit')");
     assert.equal(field('edit-room-count').disabled,false);
+    assert.equal(field('edit-room-mode').disabled,false);
+    field('edit-room-mode').value='vip';
     field('edit-room-count').value='3';
     view.evaluate('saveRoomProperties()');
     assert.deepEqual(socket.outbound.findLast(r=>r.message.type==='edit-room-properties').message,
