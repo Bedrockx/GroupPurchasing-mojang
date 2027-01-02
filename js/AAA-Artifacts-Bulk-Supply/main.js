@@ -7,12 +7,15 @@ let minIntervalTime = settings.fastMode
 let maxWaitingTime = settings.maxWaitingTime || 0;//最大额外等待时间（分钟）
 let forceAlternate = settings.forceAlternate;//强制交替
 let onlyActivate = settings.onlyActivate;//只运行激活额外和收尾
+let snezhnayaActivate = settings.snezhnayaActivate;//至冬额外激活开关
+let snezhnayaExecute = settings.snezhnayaExecute;//至冬额外执行开关
 let decomposeMode = settings.decomposeMode || "保留";//狗粮分解模式
 let keep4Star = settings.keep4Star;//保留四星
 let autoSalvage = settings.autoSalvage;//启用自动分解
 let notify = settings.notify;//启用通知
 let accountName = settings.accountName || "默认账户";//账户名
 let tmThreshold = +settings.TMthreshold || 0.9;//拾取阈值
+let pickup_Mode = settings.pickup_Mode || "模板匹配拾取";//拾取模式：模板匹配拾取（脚本自行识别） / bgi原版拾取（BetterGI自动拾取触发器）
 
 //文件路径
 const DeleteButtonRo = RecognitionObject.TemplateMatch(file.ReadImageMatSync("assets/RecognitionObject/DeleteButton.png"));
@@ -33,6 +36,9 @@ const scrollRo = RecognitionObject.TemplateMatch(file.ReadImageMatSync("assets/�
 const normalPathA = settings.fastMode ? "" : "assets/ArtifactsPath/普通98点1号线";
 const normalPathB = settings.fastMode ? "" : "assets/ArtifactsPath/普通98点2号线";
 const extraPath = settings.fastMode ? "" : "assets/ArtifactsPath/额外";
+const snezhnayaPath = settings.fastMode ? "" : "assets/ArtifactsPath/额外/至冬额外";//至冬额外基路径
+const snezhnayaActivatePath = snezhnayaPath + "/激活";//至冬额外激活
+const snezhnayaExecutePath = snezhnayaPath + "/执行";//至冬额外执行
 
 //初始化变量
 let artifactExperienceDiff = 0;
@@ -63,10 +69,18 @@ let timeMoveDown = Math.round(timeMove * 0.55);
 let rollingDelay = 25;
 let gameRegion;
 let lastsettimeTime = 0;
+let routeProgress = null;
+let progressWindow = null;
+let progressTask = null;
 
 (async function () {
     setGameMetrics(1920, 1080, 1);
     dispatcher.AddTrigger(new RealtimeTimer("AutoSkip"));
+    if (pickup_Mode === "bgi原版拾取") {
+        // bgi原版拾取模式：物品拾取由 BetterGI AutoPick 实时触发器完成，
+        // 触发器由 setActivatePickUp 跟随 activatePickUp 开关启停（关闭时清空并恢复 AutoSkip）
+        log.info("拾取模式：bgi原版拾取（由 BetterGI AutoPick 触发器完成拾取）");
+    }
     targetItems = await loadTargetItems();
     state.activatePickUp = false;
     {
@@ -111,25 +125,30 @@ let lastsettimeTime = 0;
 
     const startingMora = await mora();
 
-    //执行普通路线，直到预定激活开始时间
-    log.info("开始执行普通路线");
-    await runNormalPath(true);
-    if (state.cancel) return;
-
-    //执行激活路线
-    log.info("开始执行激活路线");
-    await runActivatePath();
-    if (state.cancel) return;
-
-    //执行剩余普通路线
-    log.info("开始执行剩余普通路线");
-    await runNormalPath(false);
-    if (state.cancel) return;
-
-    if (!onlyActivate || state.runningEndingAndExtraRoute != "收尾额外A") {
-        //执行收尾和额外路线
-        await runEndingAndExtraPath();
+    openProgressPanel();
+    try {
+        //执行普通路线，直到预定激活开始时间
+        log.info("开始执行普通路线");
+        await runNormalPath(true);
         if (state.cancel) return;
+
+        //执行激活路线
+        log.info("开始执行激活路线");
+        await runActivatePath();
+        if (state.cancel) return;
+
+        //执行剩余普通路线
+        log.info("开始执行剩余普通路线");
+        await runNormalPath(false);
+        if (state.cancel) return;
+
+        if (!onlyActivate || state.runningEndingAndExtraRoute != "收尾额外A") {
+            //执行收尾和额外路线
+            await runEndingAndExtraPath();
+            if (state.cancel) return;
+        }
+    } finally {
+        await closeProgressPanel();
     }
 
     //切回黑芙
@@ -271,7 +290,7 @@ async function generateCommandFile() {
     }
 }
 
-async function readRecord(accountName) {
+async function readRecord(configuredAccountName) {
     /* ---------- 文件名合法性校验 ---------- */
     const illegalCharacters = /[\\/:*?"<>|]/;
     const reservedNames = [
@@ -280,21 +299,23 @@ async function readRecord(accountName) {
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
     ];
 
-    let finalAccountName = accountName;
+    let finalAccountName = configuredAccountName;
 
-    if (accountName === "" ||
-        accountName.startsWith(" ") ||
-        accountName.endsWith(" ") ||
-        illegalCharacters.test(accountName) ||
-        reservedNames.includes(accountName.toUpperCase()) ||
-        accountName.length > 255
+    if (configuredAccountName === "" ||
+        configuredAccountName.startsWith(" ") ||
+        configuredAccountName.endsWith(" ") ||
+        illegalCharacters.test(configuredAccountName) ||
+        reservedNames.includes(configuredAccountName.toUpperCase()) ||
+        configuredAccountName.length > 255
     ) {
-        log.error(`账户名 "${accountName}" 不合法，将使用默认值`);
+        log.error(`账户名 "${configuredAccountName}" 不合法，将使用默认值`);
         finalAccountName = "默认账户";
         await sleep(5000);
     } else {
-        log.info(`账户名 "${accountName}" 合法`);
+        log.info(`账户名 "${configuredAccountName}" 合法`);
     }
+
+    accountName = finalAccountName;
 
     /* ---------- 读取记录文件 ---------- */
     const recordFolderPath = "records/";
@@ -303,7 +324,7 @@ async function readRecord(accountName) {
     const filesInSubFolder = file.ReadPathSync(recordFolderPath);
     let fileExists = false;
     for (const filePath of filesInSubFolder) {
-        if (filePath === `records\\${accountName}.txt`) {
+        if (filePath === `records\\${finalAccountName}.txt`) {
             fileExists = true;
             break;
         }
@@ -795,7 +816,7 @@ async function readFolder(folderPath, ext = '') {
                     if (fileExt !== targetExt) continue;
                 }
 
-                const fileName = filePath.split('\\').pop();
+                const fileName = filePath.split(/[\\/]/).pop();
                 const folderPathArray = filePath.split('\\').slice(0, -1);
                 files.push({ fullPath: filePath, fileName, folderPathArray });
             }
@@ -850,6 +871,23 @@ async function writeCDInfo(accountName) {
     }
 }
 
+/**
+ * 设置是否激活拾取（bgi原版拾取模式下同步启停 BetterGI AutoPick 实时触发器）
+ * - 开启（true）：添加 AutoPick 触发器，保留 AutoSkip
+ * - 关闭（false）：清除所有实时触发后重新开启 AutoSkip，防止 AutoPick 在非拾取路线误拾取
+ * 模板匹配拾取模式下无额外操作
+ */
+function setActivatePickUp(value) {
+    state.activatePickUp = value;
+    if (pickup_Mode !== "bgi原版拾取") return;
+    if (value) {
+        dispatcher.AddTrigger(new RealtimeTimer("AutoPick"));
+    } else {
+        dispatcher.clearAllTriggers();
+        dispatcher.AddTrigger(new RealtimeTimer("AutoSkip"));
+    }
+}
+
 //运行普通路线
 async function runNormalPath(doStop) {
     if (settings.fastMode) { return; }
@@ -861,11 +899,15 @@ async function runNormalPath(doStop) {
     const normalExecutePath = normalPath + "/执行";
     if (combatPartyName) {
         log.info("填写了清怪队伍，执行清怪路线");
-        await runPaths(normalCombatPath, combatPartyName, doStop, "black");
+        await runPaths(normalCombatPath, "清怪", combatPartyName, doStop, "black");
     }
-    state.activatePickUp = true;
-    await runPaths(normalExecutePath, artifactPartyName, doStop, "white");
-    state.activatePickUp = false;
+    if (state.cancel) return;
+    setActivatePickUp(true);
+    try {
+        await runPaths(normalExecutePath, "普通", artifactPartyName, doStop, "white");
+    } finally {
+        setActivatePickUp(false);
+    }
 }
 
 async function runActivatePath() {
@@ -918,39 +960,62 @@ async function runActivatePath() {
     const extraPreparePath = extraPath + "/准备";
     if (!settings.fastMode) {
         if (!forceAlternate && state.runningEndingAndExtraRoute === "收尾额外A") {
-            await runPaths(endingActivatePath, "", false);
+            await runPaths(endingActivatePath, "激活", "", false);
         }
-        await runPaths(extraActivatePath, "", false);
+        await runPaths(extraActivatePath, "激活", "", false);
 
-        // 普通批发的预记时间不能证明本世界已经激活。只在本次真正跑完路线后登记。
-        if (settings.activateJar && !state.cancel && !state.activatedToday &&
-            (forceAlternate ? state.runningRoute === 'A' : state.runningEndingAndExtraRoute === '收尾额外A')) {
-            const uid = String(await genshin.uid());
-            if (!/^\d{8,10}$/.test(uid)) throw Error('至冬激活前无法识别 UID');
-            const winter = JSON.parse(file.ReadTextSync('assets/ArtifactsPath/额外/至冬额外/激活/7至冬额外激活CD.json'));
-            if (winter.info?.name !== '7至冬额外激活CD' || winter.positions?.length !== 10 ||
-                winter.positions.filter(p=>p.type === 'teleport').map(p=>p.id).join(',') !== '1,2,7,8,9')
-                throw Error('至冬激活文件不完整，未登记');
-            const start = Date.now();
-            const result = await pathingScript.run(JSON.stringify(winter));
-            if (!state.cancel && (result?.success === true || result?.Success === true) && uid === String(await genshin.uid())) {
-                const report = { action: 'activate', source: 'bulk', route: 'winter-1', uid, start,
-                    end: Date.now(), success: true, requestId: 'bulk-' + uid + '-' + start };
-                const previous = file.ReadTextSync('jar-activation.json');
-                if (!/^\s*\{\s*\}\s*$/.test(previous)) throw Error('上次至冬激活尚未签收');
-                if (file.WriteTextSync('jar-activation.json', JSON.stringify(report)) === false) throw Error('写入至冬激活记录失败');
-                log.info('至冬激活已完成，等待客户端登记');
-            } else log.warn('至冬激活未完成，未登记地主资格');
-        }
-
-        await runPaths(endingPreparePath, "", false);
-        await runPaths(extraPreparePath, "", false);
+        await runPaths(endingPreparePath, "准备", "", false);
+        await runPaths(extraPreparePath, "准备", "", false);
 
         if (combatPartyName) {
             log.info("填写了清怪队伍，执行清怪路线");
-            await runPaths(extraCombatPath, combatPartyName, false, "black");
-            await runPaths(endingCombatPath, combatPartyName, false, "black");
+            await runPaths(extraCombatPath, "清怪", combatPartyName, false, "black");
+            await runPaths(endingCombatPath, "清怪", combatPartyName, false, "black");
         }
+
+        if (!state.cancel && (snezhnayaActivate || snezhnayaExecute) && state.runningEndingAndExtraRoute === "收尾额外A") {
+            log.info("启用至冬额外激活路线，开始执行激活");
+            await runPaths(snezhnayaActivatePath, "激活", "", false);
+        }
+    }
+}
+
+// 只有原至冬激活路线本次实际执行，且没有启用单人拾取时，才登记地主资格。
+async function beginJarActivation(pathInfo) {
+    if (!pathInfo.jarActivation) {
+        log.warn("至冬激活文件不完整，未登记地主资格");
+        return null;
+    }
+    try {
+        const uid = String(await genshin.uid());
+        if (/^\d{8,10}$/.test(uid)) return { uid, start: Date.now() };
+    } catch (error) {
+        if (error.message === "A task was canceled.") throw error;
+    }
+    log.warn("至冬激活前无法识别 UID，未登记地主资格");
+    return null;
+}
+
+async function reportJarActivation({ uid, start }) {
+    try {
+        const end = Date.now();
+        if (uid !== String(await genshin.uid())) throw Error("激活期间 UID 变化");
+        if (state.cancel) return;
+        // 桌面签收后会写回空对象，读取失败或上次未签收时都不能覆盖。
+        if (!/^\s*\{\s*\}\s*$/.test(file.ReadTextSync("jar-activation.json"))) {
+            throw Error("上次至冬激活尚未签收或无法读取登记文件");
+        }
+        const report = {
+            action: "activate", source: "bulk", route: "winter-1", uid, start, end,
+            success: true, requestId: "bulk-" + uid + "-" + start
+        };
+        if (file.WriteTextSync("jar-activation.json", JSON.stringify(report)) !== true) {
+            throw Error("写入至冬激活记录失败");
+        }
+        log.info("至冬激活已完成，等待客户端登记");
+    } catch (error) {
+        if (error.message === "A task was canceled.") throw error;
+        log.warn("未登记地主资格：" + error.message);
     }
 }
 
@@ -987,15 +1052,76 @@ async function runEndingAndExtraPath() {
         }
         extraPath = "";
     }
-    state.activatePickUp = true;
-    await runPaths(endingPath, artifactPartyName, false, "white");
-    await runPaths(extraPath, artifactPartyName, false, "white");
-    state.activatePickUp = false;
+    setActivatePickUp(true);
+    try {
+        await runPaths(endingPath, settings.fastMode ? "高铁" : "收尾", artifactPartyName, false, "white");
+        await runPaths(extraPath, "额外", artifactPartyName, false, "white");
+        if (!state.cancel && !settings.fastMode && snezhnayaExecute && state.runningEndingAndExtraRoute === "收尾额外A") {
+            log.info("启用至冬额外执行路线，开始执行收尾");
+            await runPaths(snezhnayaExecutePath, "额外", artifactPartyName, false, "white");
+        }
+    } finally {
+        setActivatePickUp(false);
+    }
 }
 
-async function runPaths(folderFilePath, PartyName, doStop, furinaRequirement = "") {
+function openProgressPanel() {
+    if (typeof htmlMask === "undefined") return;
+    try {
+        const mainUi = RecognitionObject.TemplateMatch(file.ReadImageMatSync("assets/MainUI.png"), 0, 0, 150, 150);
+        progressWindow = htmlMask.show("assets/progress.html", "aaa-artifacts-progress");
+        if (!progressWindow) return;
+        htmlMask.setClickThrough(progressWindow, true);
+        progressTask = refreshProgressPanel(progressWindow, mainUi);
+    } catch (error) {
+        log.warn(`打开路线进度面板失败：${error.message}`);
+        closeProgressWindow(progressWindow);
+    }
+}
+
+function closeProgressWindow(id) {
+    progressWindow = null;
+    try {
+        if (id && htmlMask.exists(id)) htmlMask.close(id);
+    } catch { /* 窗口可能已由宿主关闭 */ }
+}
+
+async function refreshProgressPanel(id, mainUi) {
+    try {
+        while (progressWindow && htmlMask.exists(id)) {
+            let visible = false;
+            if (routeProgress) {
+                // 独立释放截图，避免影响拾取循环使用的 gameRegion。
+                const region = captureGameRegion();
+                try {
+                    visible = region.find(mainUi).isExist();
+                } finally {
+                    region.dispose();
+                }
+            }
+            htmlMask.send(id, "/progress", JSON.stringify(visible ? { visible, ...routeProgress } : { visible: false }));
+            await sleep(200);
+        }
+    } catch (error) {
+        if (progressWindow) log.warn(`路线进度面板停止更新：${error.message}`);
+    } finally {
+        closeProgressWindow(id);
+    }
+}
+
+async function closeProgressPanel() {
+    progressWindow = null;
+    routeProgress = null;
+    if (progressTask) await progressTask;
+}
+
+async function runPaths(folderFilePath, stage, PartyName, doStop, furinaRequirement = "") {
     if (state.cancel) return;
     if (folderFilePath === "") {
+        return;
+    }
+    // 路线目录按配置可选，目录不存在时直接跳过，不让 ReadPathSync 产生无意义的异常日志
+    if (!file.IsFolder(folderFilePath)) {
         return;
     }
     let Paths = await readFolder(folderFilePath, "json");
@@ -1050,9 +1176,21 @@ async function runPaths(folderFilePath, PartyName, doStop, furinaRequirement = "
             autoSalvageCount++;
         }
         const pathInfo = await parsePathing(Path.fullPath);
+        const register = folderFilePath === snezhnayaActivatePath && snezhnayaActivate && !snezhnayaExecute &&
+            Path.fileName === "7至冬额外激活CD.json";
+        const activation = register ? await beginJarActivation(pathInfo) : null;
+        if (state.cancel) return;
+        let pathRes;
         try {
             log.info(`当前进度：${Path.fileName}为${folderFilePath}第${i + 1}/${Paths.length}个`);
-            await runPath(Path.fullPath, null);
+            routeProgress = {
+                stage,
+                routeName: Path.fileName.replace(/\.json$/i, ""),
+                index: i + 1,
+                total: Paths.length,
+                description: pathInfo.description || ""
+            };
+            pathRes = await runPath(Path.fullPath, null);
             await sleep(1);
         } catch (error) {
             skiprecord = true;
@@ -1063,8 +1201,27 @@ async function runPaths(folderFilePath, PartyName, doStop, furinaRequirement = "
                 return;
             }
             throw error;
+        } finally {
+            routeProgress = null;
         }
-        if (pathInfo.ok) {
+        if (state.cancel) return;
+        const succeeded = pathRes?.success ?? pathRes?.Success;
+        if (succeeded === true) {
+            if (activation) await reportJarActivation(activation);
+        } else if (succeeded === false) {
+            const message = pathRes.message ?? pathRes.Message;
+            if (message === "地图追踪被手动取消" || message === "A task was canceled.") {
+                state.cancel = true;
+                log.warn("任务取消");
+                return;
+            }
+            log.error(`路线运行失败：${message || Path.fileName}`);
+            failcount++;
+            skiprecord = true;
+            await sleep(5000);
+        } else if (pathInfo.ok) {
+            // 旧版 BGI 可以用终点校验保留批发断点，但坐标不能代替地主激活成功回执。
+            if (activation) log.warn("地图追踪未返回成功结果，未登记地主资格");
             await genshin.returnMainUi();
             await sleep(500);
 
@@ -1123,10 +1280,11 @@ async function parsePathing(pathFilePath) {
         const raw = await file.readText(pathFilePath);
         const json = JSON.parse(raw);
 
+        const description = typeof json.info?.description === "string" ? json.info.description.trim() : "";
         // 只要 positions 不是数组就直接失败
         if (!Array.isArray(json.positions)) {
             log.error("文件positions字段异常");
-            return { ok: false };
+            return { ok: false, description };
         }
 
         // 从 info.map_name 读取，不存在时兜底为 "Teyvat"
@@ -1148,10 +1306,13 @@ async function parsePathing(pathFilePath) {
                     x: p.x,
                     y: p.y,
                     map_name,
+                    description,
+                    jarActivation: json.info?.name === "7至冬额外激活CD" && json.positions.length === 10 &&
+                        json.positions.filter(point => point.type === "teleport").map(point => point.id).join(",") === "1,2,7,8,9",
                 };
             }
         }
-        return { ok: false };
+        return { ok: false, description };
     } catch (err) {
         log.error(`解析路径文件失败: ${err.message}`);
         return { ok: false };
@@ -1262,8 +1423,9 @@ async function runPath(fullPath, targetItemPath = null) {
         try {
             log.info(`开始执行路线: ${fullPath}`);
             await fakeLog(fullPath, false, true, 0);
-            await pathingScript.runFile(fullPath);
+            const result = await pathingScript.runFile(fullPath);
             await fakeLog(fullPath, false, false, 0);
+            return result;
         } finally {
             state.running = false;
         }
@@ -1273,6 +1435,7 @@ async function runPath(fullPath, targetItemPath = null) {
 
     const pickupTask = (async () => {
         if (state.activatePickUp) {
+            // 原版拾取模式只由脚本调查，其余交给 BGI 的 AutoPick。
             await recognizeAndInteract();
         }
     })();
@@ -1297,6 +1460,7 @@ async function runPath(fullPath, targetItemPath = null) {
     const results = await Promise.allSettled([pathingTask, pickupTask, errorProcessTask]);
     const failure = results.find(result => result.status === 'rejected');
     if (failure) throw failure.reason;
+    return results[0].value;
 }
 
 //加载拾取物图片
@@ -1322,13 +1486,18 @@ async function recognizeAndInteract() {
     let lastMoveDown = 0;
 
     gameRegion = captureGameRegion();
+    // 原版拾取模式：物品拾取由 BetterGI AutoPick 完成，脚本维持交互循环但仅交互"调查"
+    const pickTargetItems = pickup_Mode === "bgi原版拾取"
+        ? targetItems.filter(it => it.itemName === "调查")
+        : targetItems;
     //主循环
     while (state.running) {
         gameRegion.dispose();
         gameRegion = captureGameRegion();
         let centerYF = await findFIcon();
         if (!centerYF) {
-            if (new Date() - lastRoll >= 200) {
+            // 原版拾取模式下不执行滚轮动作（拾取由 BetterGI AutoPick 完成）
+            if (pickup_Mode !== "bgi原版拾取" && new Date() - lastRoll >= 200) {
                 lastRoll = new Date();
                 if (await hasScroll()) {
                     await keyMouseScript.runFile(`assets/滚轮下翻.json`);
@@ -1354,6 +1523,8 @@ async function recognizeAndInteract() {
                 await sleep(pickupDelay);
             }
         } else {
+            // 识别失败：等待一帧，让出事件循环，避免同步紧密循环饿死 pathingTask
+            await sleep(checkDelay);
             /*
             log.info("识别失败，尝试截图");
             await refreshTargetItems(centerYF);
@@ -1361,7 +1532,8 @@ async function recognizeAndInteract() {
             */
         }
 
-        if (!foundTarget) {
+        if (!foundTarget && pickup_Mode !== "bgi原版拾取") {
+            // 原版拾取模式下不执行滚轮动作（拾取由 BetterGI AutoPick 完成）
             //log.info(`调试-执行滚轮动作`);
             const currentTime = new Date().getTime();
             if (currentTime - lastMoveDown > timeMoveUp) {
@@ -1382,7 +1554,7 @@ async function recognizeAndInteract() {
         try {
             let result;
             let itemName = null;
-            for (const targetItem of targetItems) {
+            for (const targetItem of pickTargetItems) {
                 //log.info(`正在尝试匹配${targetItem.itemName}`);
                 const cnLen = Math.min([...targetItem.itemName].filter(c => c >= '\u4e00' && c <= '\u9fff').length, 5);
                 const recognitionObject = RecognitionObject.TemplateMatch(
