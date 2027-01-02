@@ -2864,6 +2864,61 @@ test('盗罐只当地主第六车、零分无预留，等待补写的日账重�
   assert.deepEqual([...a.record().jar.counts],[6,6,6,6]);
 });
 
+test('盗罐房间缺位按实际撮合资格和独立连接计算，主动查询与推送一致',async t=>{
+    const app=await boot(temporaryData(t));
+    const name='盗罐测试',config={name,type:'jar',mode:'random',count:4};
+    const accounts=app.get('userAccounts'),connections=app.get('userConnections');
+    const ids=['A','B','C','D'];
+    connections.clear();
+    const users=ids.map((id,i)=>{
+        accounts[id]={points:0,rooms:[name]};
+        connections.set(id,{userInfo:{username:id},connections:[{socketId:id,jarProtocol:true,supportsRidePrecheck:true}]});
+        return {username:id,uid:String(100000001+i),roomType:'jar',socketId:id,accountId:id,hostOnly:false};
+    });
+    const room={...config,users};
+    app.get('rooms').push(config);
+    app.get('roomUsers').set(name,room);
+    const lastRoom=()=>app.messages.findLast(m=>m.uid==='A'&&m.data.type==='rooms-status').data.data[name];
+    const verify=async missingRole=>{
+        await app.send('A',{type:'get-rooms-status'});
+        const current=lastRoom();
+        assert.equal(current.missingRole,missingRole);
+        assert.doesNotMatch(JSON.stringify(current),/"(points|activated|used|socketId|lastStart|counts)"/);
+        app.get('sendRoomsStatusToAll')();
+        assert.deepEqual(lastRoom(),current);
+        if(missingRole) {
+            await app.get('checkAndHandleRideInternal')(name);
+            assert.equal(app.get('RideManager').activeRides.size,0);
+        }
+    };
+    const activate=async i=>app.send(ids[i],{type:'jar',action:'activate',uid:users[i].uid,source:'jar',
+        route:'winter-1',success:true,start:app.clock.now-1000,end:app.clock.now});
+    await verify('host');
+    await activate(0);
+    assert.equal(lastRoom().missingRole,undefined);
+    await verify(undefined);
+    accounts.D.points=-1;
+    await verify('member');
+    accounts.D.points=0;
+    room.users=users.slice(0,3);
+    await verify('member');
+    room.users=[...room.users,{...users[3],socketId:'B',accountId:'B'}];
+    await verify('member');
+    room.users=users;
+    for(const i of [1,2,3]) await activate(i);
+    for(const user of users) user.hostOnly=true;
+    await verify('member');
+    for(const i of [0,2,3]) users[i].hostOnly=false;
+    await verify(undefined);
+    const before=app.get('Jar').eligibility(users[1].uid,'B');
+    assert.equal(before.used,false);
+    assert.equal(before.count,0);
+    await app.get('checkAndHandleRideInternal')(name);
+    const ride=[...app.get('RideManager').activeRides.values()][0];
+    assert.equal(ride.host.uid,users[1].uid);
+    assert.equal(new Set(ride.riders.map(s=>s.socketId)).size,4);
+});
+
 test('盗罐优先让只能当地主的候选提供世界，跨玩法与缺少跟跑声明拒绝',async t=>{
   const a = await jarApp(t);
   const jar = a.app.get('Jar');

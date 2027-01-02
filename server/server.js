@@ -623,7 +623,7 @@ const Jar = (() => {
       const teamMembers = selectMembers(host, candidates);
       if (teamMembers.length === 3) return { host, teamMembers };
     }
-    return {};
+    return { missingRole: hosts.length ? 'member' : 'host' };
   }
 
   // 通道校验值与连接号只在服务端使用，公开详情保留匹配席位和游戏位置。
@@ -791,6 +791,9 @@ const Jar = (() => {
           saveDataSync(activationFile, { ...Object.fromEntries(activations), [uid]: record });
           activations.set(uid, record);
           for (const name of roomUsers.keys()) scheduleRideCheck(name);
+          if ([...roomUsers.values()].some(room => room.users.some(item => item.uid === uid && item.roomType === 'jar'))) {
+            sendRoomsStatusToAll();
+          }
         }
         return reply({ ok: true, ...status() });
       }
@@ -5488,6 +5491,44 @@ function scheduleQueuedRideChecks() {
   }
 }
 
+function rideCandidates(roomInfo, room) {
+  // 一个桌面连接同一时间只能为一个 BetterGI 进程准备一席，同账号的其他连接不受影响。
+  const occupiedUids = new Set();
+  const busy = activePlaceholders(occupiedUids);
+  for (const id of RideManager.protectedSockets.keys()) busy.add(id);
+  for (const recovery of RideManager.launchRecoveries.values()) busy.add(recovery.seat.socketId);
+  for (const ride of RideManager.activeRides.values()) {
+    for (const rider of ride.riders) busy.add(rider.socketId);
+  }
+  const onlineUsers = room.users.filter(item => !item.disconnected && userAccounts[item.accountId] &&
+    !userAccounts[item.accountId].isFrozen && io.sockets.sockets.has(item.socketId) &&
+    !Jar.occupied(item.uid, item.socketId) && !busy.has(item.socketId) && !occupiedUids.has(item.uid));
+  function selectMembers(host, candidates) {
+    if (roomInfo.count === 1) return [];
+    const connections = new Set([host.socketId]);
+    const selected = [];
+    for (const candidate of candidates) {
+      if (connections.has(candidate.socketId) || candidate.uid === host.uid) continue;
+      connections.add(candidate.socketId);
+      selected.push(candidate);
+      if (selected.length === roomInfo.count - 1) break;
+    }
+    return selected;
+  }
+  return { onlineUsers, selectMembers };
+}
+
+function jarRoomStatus(config, room) {
+  if (!Jar.isJar(config)) return {};
+  const status = { type: 'jar' };
+  if (!room?.users.length) return status;
+  const { onlineUsers, selectMembers } = rideCandidates(config, room);
+  if (!onlineUsers.length) return status;
+  const { missingRole } = Jar.select(config, onlineUsers, selectMembers);
+  if (missingRole) status.missingRole = missingRole;
+  return status;
+}
+
 /**
  * 实际执行发车检查（带锁机制）
  * @param {string} roomName - 房间名称
@@ -5503,29 +5544,7 @@ async function checkAndHandleRideInternal(roomName, retry = 0) {
 
   RideManager.roomLocks.set(roomName, true);
   try {
-    // 一个桌面连接同一时间只能为一个 BetterGI 进程准备一席，同账号的其他连接不受影响。
-    const occupiedUids = new Set();
-    const busy = activePlaceholders(occupiedUids);
-    for (const id of RideManager.protectedSockets.keys()) busy.add(id);
-    for (const recovery of RideManager.launchRecoveries.values()) busy.add(recovery.seat.socketId);
-    for (const ride of RideManager.activeRides.values()) {
-      for (const rider of ride.riders) busy.add(rider.socketId);
-    }
-    const onlineUsers = room.users.filter(item => !item.disconnected && userAccounts[item.accountId] &&
-      !userAccounts[item.accountId].isFrozen && io.sockets.sockets.has(item.socketId) &&
-      !Jar.occupied(item.uid, item.socketId) && !busy.has(item.socketId) && !occupiedUids.has(item.uid));
-    function selectMembers(host, candidates) {
-      if (roomInfo.count === 1) return [];
-      const connections = new Set([host.socketId]);
-      const selected = [];
-      for (const candidate of candidates) {
-        if (connections.has(candidate.socketId) || candidate.uid === host.uid) continue;
-        connections.add(candidate.socketId);
-        selected.push(candidate);
-        if (selected.length === roomInfo.count - 1) break;
-      }
-      return selected;
-    }
+    const { onlineUsers, selectMembers } = rideCandidates(roomInfo, room);
 
     // 检查人数是否大于等于房间的发车人数
     if (onlineUsers.length < roomInfo.count) {
@@ -6867,7 +6886,7 @@ function handleGetRoomsStatus(socket) {
     // 即使没有在线用户，也包含该房间，并添加房间属性
     roomsStatus[roomName] = {
       users: onlineUsers,
-      ...(Jar.isJar(room) ? { type: 'jar' } : {}),
+      ...jarRoomStatus(room, roomData),
       mode: room.mode,
       count: room.count
     };
@@ -6893,6 +6912,7 @@ function handleGetRoomsStatus(socket) {
  * sendRoomsStatusToAll();
  */
 function sendRoomsStatusToAll() {
+  const jarStatuses = new Map(rooms.filter(Jar.isJar).map(room => [room, jarRoomStatus(room, roomUsers.get(room.name))]));
   // 向活跃的客户端发送房间状态和已上线用户信息
   for (const connData of getAllConnections()) {
     const socketId = connData.socketId;
@@ -6942,7 +6962,7 @@ function sendRoomsStatusToAll() {
         // 即使没有在线用户，也包含该房间，并添加房间属性
         roomsStatus[roomName] = {
           users: onlineUsers,
-          ...(Jar.isJar(room) ? { type: 'jar' } : {}),
+          ...jarStatuses.get(room),
           mode: room.mode,
           count: room.count
         };

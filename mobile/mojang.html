@@ -3943,6 +3943,10 @@ E4ywsUM4dOUoY4iF92285Eb3aAb7nvWqV6FpMKUY22PR8ZQkPeZHQGZQCospg3CTcIiDLETCdqMUoCmY
                 let roomPropertiesHTML = `<span>${roomInfo.type === 'jar' ? '盗罐 · ' : ''}${modeText}</span>`;
                 if (roomInfo.mode !== 'none') {
                     roomPropertiesHTML += `<span>${escapeRemoteText(roomInfo.count)}人发车</span>`;
+                    if (roomInfo.type === 'jar' && ['host','member'].includes(roomInfo.missingRole)) {
+                        roomHeader.style.flexWrap = roomProperties.style.flexWrap = 'wrap';
+                        roomPropertiesHTML += roomInfo.missingRole === 'host' ? '<span>缺地主</span>' : '<span>缺队员</span>';
+                    }
                 }
                 roomPropertiesHTML += `<span style="color: ${permissionColor};">${permissionText}</span>`;
 

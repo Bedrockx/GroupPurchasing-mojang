@@ -1250,6 +1250,15 @@ test('属性未到、切房、收到旧房回执、其他管理员变更或重�
     assert.notEqual(modal.style.display,'flex');
 });
 
+test('管理端盗罐房间提示缺位，匹配齐全或切回团购即移除',()=>{
+    const view=adminBrowser(),socket=startAdminSession(view);
+    for(const [type,missingRole,label] of [['jar','host','缺地主'],['jar','member','缺队员'],['jar',undefined,''],['group','host','']]) {
+        socket.receiveMessage({type:'rooms-status',data:{房间:{type,missingRole,mode:'random',count:4,users:[]}}});
+        const html=view.element('rooms-container').children[0].children[0].children[1].innerHTML;
+        assert.equal(html.match(/缺地主|缺队员/)?.[0]||'',label);
+    }
+});
+
 test('管理端盗罐房间独立选玩法，锁定四人并保留模式，切回团购可修改人数',()=>{
     const view=adminBrowser(), socket=startAdminSession(view), field=view.element;
     field('new-room-mode').options=[{value:'none'},{value:'random'},{value:'points'}];

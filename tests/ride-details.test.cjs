@@ -247,7 +247,7 @@ for (const file of ['client/index.html','mobile/mojang.html']) {
 }
 
 for (const file of ['client/index.html','mobile/mojang.html']) {
-    test(file + ' VIP 房间与管理端使用相同名称，保留人数和其他模式', () => {
+    test(file + ' VIP 房间名称与管理端一致，盗罐按队列缺位显示且不影响其他模式', () => {
         const {ctx} = page(file, []);
         const root = {children:[], appendChild(node) { this.children.push(node); }};
         const create = ctx.document.createElement;
@@ -261,6 +261,11 @@ for (const file of ['client/index.html','mobile/mojang.html']) {
             const html = root.children.at(-1).children[0].children[1].innerHTML;
             assert.ok(html.includes(label),html);
             assert.equal(html.includes('3人发车'),mode !== 'none');
+        }
+        for(const [type,missingRole,label] of [['jar','host','缺地主'],['jar','member','缺队员'],['jar',undefined,''],['group','host','']]) {
+            renderRooms({'房间':{type,missingRole,mode:'random',count:4,users:[]}});
+            const html=root.children.at(-1).children[0].children[1].innerHTML;
+            assert.equal(html.match(/缺地主|缺队员/)?.[0]||'',label);
         }
     });
 }
