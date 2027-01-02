@@ -3277,7 +3277,8 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                 saved.batchAfter = info.created;
                 if (ride.roomType === 'jar') {
                     saved.task = { ...info, owner:accountId, roomType:'jar', channel:ride.channel, key:ride.readyReply.placeholderKey,
-                        folder:ride.folder, jsFolder:ride.jsFolder, hostOnly:ride.host && ride.hostOnly, deadline:Date.now()+5400000 };
+                        username:ride.username, room:ride.room, folder:ride.folder, jsFolder:ride.jsFolder,
+                        hostOnly:ride.host && ride.hostOnly, deadline:Date.now()+5400000 };
                 } else saved.group = info;
                 persist();
                 wake();
@@ -3363,6 +3364,22 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                 queueReport({ requestId, action:'proof', uid:task.uid, rideId:task.rideId, key:task.key, stage, route, item, source }, task);
             }
 
+            // 只认本车核对过的房间、UID 和调度。旧版脚本没带目标时仍由原文件批次收尾。
+            function planReturn(task, { autoReonline:target, waitingOneDragon }) {
+                if (!Number.isInteger(target) || target < 0 || target > 6 || !task.username || !task.room) return;
+                task.scriptReturn = task.used = true;
+                if (task.handoff === 'cancelled') {
+                    delete saved.plan;
+                    return;
+                }
+                saved.plan = { owner:accountId, rideId:task.rideId, fromJar:true, protectedUntil:task.protectedUntil,
+                    queryId:crypto.randomUUID(), folder:task.folder, schedule:task.schedule, target,
+                    params:{ username:task.username, uid:task.uid, room:task.room, roomType:'jar',
+                        hostOnly:task.hostOnly, rideIdentifier:task.rideId },
+                    online:target > 0 && !task.onlineCancelled, dragonName:String(waitingOneDragon || '').trim(),
+                    accepted:true, until:Date.now()+5400000 };
+            }
+
             async function accept(row, generation) {
                 const { file, name, folder, source, content, modified, id } = row;
                 const task = saved.task;
@@ -3385,13 +3402,15 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                         task.startedAt = params.startedAt;
                         task.handoff = 'registering';
                     }
-                    if (command === 'jar-returned' && !['holding','starting','started'].includes(task.handoff)) {
+                    if (command === 'jar-returned' && !task.returned && !['holding','starting','started'].includes(task.handoff)) {
                         task.returned = true;
                         task.returnedAt = Date.now();
+                        planReturn(task, params);
                         resumePendingDragonTask();
                     }
                     persist();
                     await consume();
+                    if (command === 'jar-returned' && task.scriptReturn) updateOnlineList();
                     render();
                     return;
                 }
@@ -3453,7 +3472,11 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                 if (meta.plan) {
                     const plan = meta.plan;
                     if (!validPlan(plan) || !plan.online || !plan.accepted || busy() || preparedRide) return;
-                    if (!result.ok || (!result.host && !result.member)) {
+                    if (result.ok && plan.target != null && (!Number.isInteger(result.count) || result.count < 0 || result.count >= plan.target)) {
+                        plan.online = false;
+                        addLog((result.count >= plan.target ? '今日盗罐已达 ' + plan.target + ' 次' : '今日盗罐次数未确认') +
+                            '，跳过上线，日常照常执行','info');
+                    } else if (!result.ok || (!result.host && !result.member)) {
                         plan.online = false;
                         addLog((result.reason || '本次没有可用的盗罐身份') + '，跳过上线，日常照常执行','info');
                     } else if (dispatchFileCommand('online',plan.params,true,1,plan.schedule,plan.origin)) plan.online = false;
@@ -3507,7 +3530,10 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                 } else {
                     delete saved.group;
                     // 独立启动的日常不能继承上一车的冷却豁免来源。
-                    if (current(saved.task)) saved.task.used = true;
+                    if (current(saved.task)) {
+                        saved.task.used = true;
+                        delete saved.task.scriptReturn;
+                    }
                 }
                 persist();
             }
@@ -3526,6 +3552,12 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                 if (typeof params.hostOnly !== 'boolean' || !command.batchId || !params.username || !params.room || !/^\d{8,10}$/.test(params.uid) ||
                     !isScheduleCurrent(schedule)) throw Error('盗罐上线指令不完整');
                 if (!saved.seen?.includes(command.batchId)) {
+                    // 旧一条龙最后的自动莫酱可能晚于脚本归还。不能盖掉本车目标或再启动一次日常。
+                    if (current(saved.task) && saved.task.scriptReturn && saved.task.uid === String(params.uid) &&
+                        snapshot.modified < saved.task.returnedAt + FILE_CONTROL_TTL) {
+                        addLog('本车已由盗罐脚本处理，跳过重复上线','info');
+                        return window.electronAPI.consumeCommand(file,snapshot.id);
+                    }
                     const setup = rideSetup(params.username,params.uid,'jar');
                     // 两个文件由不同的监听器读取，批次可以先于本车的回单人通知到达。
                     const task = current(saved.task) && !saved.task.used && saved.task.uid === String(params.uid) &&
@@ -3688,6 +3720,8 @@ UfJ8bsni3svO3TpyqR3SX+g44Mn4sRO3ZtaELjHOIvJStABiKAAAAA==") format("woff2");
                 waiting(show) {
                     const plan = saved.plan;
                     if (validPlan(plan) && plan.online) show(plan.params, '等待本车结束后上线', () => {
+                        if (!validPlan(plan)) return;
+                        if (plan.fromJar) saved.task.onlineCancelled = true;
                         plan.online = false; persist(); updateOnlineList();
                     });
                 },

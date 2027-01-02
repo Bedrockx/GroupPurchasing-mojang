@@ -196,6 +196,39 @@ test('跟跑地主和队员只在七段放行期间启用拾取，跳段不捡�
   }
 });
 
+test('盗罐 JS 自行设置每日有效目标和同一条日常，入场取消也交一次，未回到单人不交',async()=>{
+  const defaults=Object.fromEntries(json('settings.json').map(x=>[x.name,x.default]));
+  assert.equal(defaults.autoReonline,'6');
+  assert.equal(defaults.waitingOneDragon,'');
+  for (const [value,expected] of [[undefined,6],['',6],[' 4 ',4],['0',0],[0,0],['7',0],['-1',0],['3.5',0]]) {
+    const {ctx,writes,actions,match}=simulatedRide();
+    Object.assign(ctx.settings,{autoReonline:value,waitingOneDragon:' 联机等待 '});
+    await ctx.runJar();
+    const ret=writes.filter(p=>p.command==='jar-returned');
+    assert.equal(ret.length,1);
+    assert.ok(actions.indexOf('left')<actions.indexOf('jar-returned'));
+    assert.equal(ret[0].params.autoReonline,expected);
+    assert.equal(ret[0].params.waitingOneDragon,'联机等待');
+    assert.equal(ret[0].params.rideId,'ride');
+    assert.equal(ret[0].params.uid,match.onlineInfo.uid);
+  }
+  for (const fail of [true,false]) {
+    const {ctx,writes,jar}=simulatedRide();
+    ctx.settings.autoReonline='4';
+    ctx.autoEnter=async()=>{jar.phase='cancelled';return false;};
+    if(fail) {
+      ctx.leaveTeam=()=>{throw Error('还在联机');};
+      await assert.rejects(ctx.runJar(),/还在联机/);
+    } else await ctx.runJar();
+    assert.deepEqual(writes.filter(p=>p.command==='jar-returned').map(p=>p.params.autoReonline),fail?[]:[4]);
+  }
+  const {ctx,writes}=simulatedRide();
+  ctx.settings.mode='仅激活';
+  ctx.activate=()=>{};
+  await ctx.runJar();
+  assert.equal(writes.length,0);
+});
+
 test('只当地主先等全员入场再交接，不跑图，不启用拾取',async()=>{
   const {ctx,match,actions,phases}=simulatedRide(1);
   match.onlineInfo.hostOnly=true;

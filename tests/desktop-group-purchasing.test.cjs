@@ -3972,6 +3972,97 @@ test('盗罐六次耗尽、取消自动上线和断网均不吞掉已归还后�
     }
 });
 
+test('盗罐脚本收尾按最终有效次数决定重排，达标、停用、无资格仍只启动一次日常',async()=>{
+    for(const [mode,target,count,expected] of [
+        ['第4次从未当地主',4,4,0],['第4次补报',4,4,0],['空车仍3次',4,3,1],['入场取消',4,3,1],
+        ['默认6次',6,5,1],['满6次',6,6,0],['停用',0,0,0],['无资格',4,3,0],['次数未知',4,undefined,0],
+        ['仅地主可用',4,3,1],['主动取消',4,2,0],['不启日常',4,3,1],['只当地主',4,3,0]
+    ]) {
+        const d=await jarDesktop({host:mode==='只当地主'});
+        const params={autoReonline:target,waitingOneDragon:mode==='不启日常'?'':'联机等待'};
+        d.run("schedules=schedules.filter(s=>s.id!=='自动')");
+        await d.cmd('returned',params);
+        if(mode==='主动取消') d.run('jarClient.waiting((params,label,cancel)=>cancel())');
+        if(mode==='第4次补报') {
+            await d.poll('reporting');
+            d.release();
+            await d.cycle();
+            assert.equal(d.sent.some(r=>r.action==='query'||r.type==='user-online'),false);
+            assert.deepEqual(d.actions,['BetterGI.exe','联机等待']);
+        }
+        await d.poll(mode==='入场取消'?'cancelled':'ended');
+        if(mode!=='第4次补报') d.release();
+        await d.cycle();
+        const query=d.sent.find(r=>r.action==='query');
+        if(mode==='主动取消'||!target) assert.equal(query,undefined,mode);
+        else {
+            assert.equal(query?.hostOnly,mode==='只当地主',mode);
+            const result={count,member:!['仅地主可用','无资格','只当地主'].includes(mode),host:mode==='仅地主可用',used:false};
+            await d.reply(query,result);
+            await d.reply(query,result);
+        }
+        await d.cmd('returned',params);
+        await d.cycle();
+        const online=d.sent.filter(r=>r.type==='user-online');
+        assert.equal(online.length,expected,mode);
+        if(expected) {
+            assert.equal(online[0].room,'罐');
+            assert.equal(online[0].username,'甲');
+            assert.equal(online[0].roomType,'jar');
+            assert.equal(online[0].uid,'100000001');
+            assert.equal(online[0].rideIdentifier,'本车');
+            assert.ok(online[0].autoOnlineRequestId);
+        }
+        assert.deepEqual(d.actions,mode==='不启日常'?[]:['BetterGI.exe','联机等待'],mode);
+        assert.equal(d.run('stored().plan'),undefined,mode);
+    }
+});
+
+test('盗罐旧尾步先到或晚到均不覆盖脚本目标，独立任务仍可首次上线',async()=>{
+    for(const mode of ['先到','晚到','已完成后','已取消']) {
+        const d=await jarDesktop();
+        if(mode==='先到'||mode==='已取消') await d.batch();
+        if(mode==='已取消') d.run('jarClient.waiting((params,label,cancel)=>cancel())');
+        await d.cmd('returned',{autoReonline:4,waitingOneDragon:'目标日常'});
+        if(mode==='晚到') await d.batch();
+        await d.poll('ended');
+        d.release();
+        await d.cycle();
+        if(mode!=='已取消') await d.reply(d.sent.findLast(r=>r.action==='query'),{member:true,count:4});
+        await d.cycle();
+        if(mode==='已完成后') await d.batch();
+        await d.cycle();
+        assert.equal(d.run('stored().plan'),undefined,mode);
+        assert.equal(d.sent.filter(r=>r.action==='query').length,Number(mode!=='已取消'),mode);
+        assert.equal(d.sent.some(r=>r.type==='user-online'),false,mode);
+        assert.deepEqual(d.actions,['BetterGI.exe','目标日常'],mode);
+        d.run("endProtection();jarClient.groupStarted()");
+        await d.batch('下一批');
+        await d.cycle();
+        await d.reply(d.sent.findLast(r=>r.action==='query'),{member:true,count:4});
+        const next=d.sent.filter(r=>r.type==='user-online');
+        assert.equal(next.length,1);
+        assert.equal(next[0].rideIdentifier,undefined);
+    }
+});
+
+test('盗罐脚本收尾复用发车调度，冷却仅重排一次，撤销调度后不再补试',async()=>{
+    for(const remove of [false,true]) {
+        const d=await jarDesktop();
+        await d.cmd('returned',{autoReonline:4,waitingOneDragon:''});
+        await d.poll('ended');
+        d.release();
+        await d.cycle();
+        await d.reply(d.sent.findLast(m=>m.action==='query'),{count:3,member:true});
+        const data=d.sent.find(m=>m.type==='user-online');
+        d.run('deferAutoOnline')({accountId:'甲',data,retryAfterMs:10000,autoOnlineRequestId:data.autoOnlineRequestId});
+        if(remove) d.run("schedules=schedules.filter(s=>s.id!=='jar')");
+        d.advance(10001);
+        d.run('drainFileControls();drainFileControls()');
+        assert.equal(d.sent.filter(r=>r.cooldownRetry).length,Number(!remove));
+    }
+});
+
 test('盗罐仅不跟跑地主可交接，服务许可前不关，断线重启保留接管，散队或90分钟只恢复一次',async()=>{
     for(const timeout of [false,true]) {
         const storage=new Map();
@@ -3985,6 +4076,8 @@ test('盗罐仅不跟跑地主可交接，服务许可前不关，断线重启�
         await d.reply(register,{canClose:true,jar:{phase:'running'}});
         assert.deepEqual(d.actions,['接管本车']);
         assert.equal(d.run('stored().task.handoff'),'holding');
+        await d.cmd('returned',{autoReonline:6,waitingOneDragon:'不应启动'});
+        assert.equal(d.run('stored().plan'),undefined);
         const again=await jarDesktop({host:true,storage,restore:true});
         if(timeout) {
             again.run('isLoggedIn=socket.connected=false');

@@ -28,6 +28,18 @@
     "default": "1"
   },
   {
+    "name": "autoReonline",
+    "type": "input-text",
+    "label": "联机盗罐 · 自动重新上线的每日有效车目标（0～6）\n默认 6，填 0 关闭重排。北京时间 04:00 换日，达到目标即停，无需当过地主。",
+    "default": "6"
+  },
+  {
+    "name": "waitingOneDragon",
+    "type": "input-text",
+    "label": "联机等待一条龙名称\n联机盗罐回到单人后启动，达标或关闭重排也会启动。留空不启动。地主接管成功时只执行下方指定任务。",
+    "default": ""
+  },
+  {
     "name": "energySavingKey",
     "type": "select",
     "label": "不当队员时的节能界面",

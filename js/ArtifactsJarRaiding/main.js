@@ -301,6 +301,16 @@ async function runJar() {
         new Set(roster.map(m => m.uid)).size !== 4 || roster[Number(match.myPosition)-1]?.uid !== uid)
         throw Error('本车名单或席位不匹配');
     const command = (command, extra) => post('command.json', { 'mojiang-command':true, command, params:{ ...ctx, ...extra } });
+    // 回到单人后只交一次收尾。当前车可能仍在补报，实际次数由桌面等结算后向服务端核对。
+    const returned = () => {
+        const target = String(settings.autoReonline ?? '6').trim() || '6';
+        const valid = /^[0-6]$/.test(target);
+        if (!valid) log.warn('每日有效车目标应为 0 至 6，本次不自动重新上线');
+        return command('jar-returned', {
+            autoReonline: valid ? Number(target) : 0,
+            waitingOneDragon: String(settings.waitingOneDragon || '').trim()
+        });
+    };
     await command('jar-declare', {dragonName});
     const initial = await call(ctx, 'poll');
     if (initial.jar.phase !== 'entering') throw Error('已过接人阶段，不重复执行');
@@ -334,7 +344,7 @@ async function runJar() {
     }
     if (jar.phase !== 'running' || (!joined && !host)) {
         await leaveTeam(host);
-        await command('jar-returned', {});
+        await returned();
         return;
     }
     const state = { member:!host, detector:true, scan:detector(), stage:0 };
@@ -373,7 +383,7 @@ async function runJar() {
         // 离队后只补发已在联机世界确认的证据，不再采样单人世界。
         await finishWithProof(ctx, state, 'left', {player:0});
     }
-    await command('jar-returned', {});
+    await returned();
 }
 
 // 复用团购同款的名单识别、进场和退队操作，保持两个脚本可以独立安装。

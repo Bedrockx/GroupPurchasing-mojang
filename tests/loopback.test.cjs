@@ -1938,7 +1938,7 @@ for (const busy of [false,true]) test('盗罐回环：四个桌面与实际盗�
         });
         const run=expr=>vm.runInContext(expr,ctx);
         run(renderer);
-        run("addLog=noop; socket={connected:true,emit}; isLoggedIn=fileWatcherState.isRunning=true;accountId=owner;"+
+        run("addLog=updateOnlineList=noop; socket={connected:true,emit}; isLoggedIn=fileWatcherState.isRunning=true;accountId=owner;"+
             "getBgiFolderPath=()=> '模拟';schedules=[{trigger:{type:'trigger-ride',config:{uid,username:owner,roomType:'jar'}},"+
             "action:{type:'start-online-dragon',config:{jsFolder:folder,configName:'盗罐'}}}];jarClient.restore()");
         pc.client.on('ride-precheck',(request,reply)=>run('checkBeforeOnline')(request,reply));
@@ -1954,7 +1954,8 @@ for (const busy of [false,true]) test('盗罐回环：四个桌面与实际盗�
         }
         let sign=0,picking=false,stage=0, frames=0, observed;
         const js=vm.createContext({
-            settings:{},file:{ReadImageMatSync:x=>x,WriteTextSync:write,ReadTextSync:name=>
+            settings:{autoReonline:['0','1','4',undefined][i],waitingOneDragon:'联机等待'},
+            file:{ReadImageMatSync:x=>x,WriteTextSync:write,ReadTextSync:name=>
                 busy && name==='jar-proof.json' ? '{"old":true}' : name.startsWith('assets/') ? fs.readFileSync(path.join(scripts,name),'utf8'):files.get(name)?.content||'{}'},
             log:{info:noop,warn:noop,error:msg=>assert.fail(msg)},RecognitionObject:{TemplateMatch:x=>x,ocr:noop},
             genshin:{returnMainUi:noop,uid:()=>uid,clearPartyCache:noop}, setGameMetrics:noop,
@@ -2058,5 +2059,24 @@ for (const busy of [false,true]) test('盗罐回环：四个桌面与实际盗�
         assert.equal(detail.jar.sockets,undefined);
         assert.equal(detail.pointEntries,undefined);
         assert.deepEqual(detail.myPointChanges,data.myPointChanges);
+    }
+    // 只推进桌面保护计时。第 1 次已生效，0 和 1 不再排，4 和默认值带原车标识请求重排。
+    for (const [i,pc] of pcs.entries()) {
+        pc.run('const after=Date.now()+121000;Date.now=()=>after;dragonTimer=timerType=null;resetPreparedRide()');
+        await pc.step();
+        await pc.step();
+        await pc.step();
+        assert.deepEqual(pc.actions.slice(-2),['单人','联机等待']);
+        assert.equal(pc.run("JSON.parse(localStorage.getItem('mojang-jar-v1')).plan"),undefined);
+        if (i>=2) {
+            const cooldown=await team[i].next('online-cooldown');
+            assert.equal(cooldown.data.rideIdentifier,rideId);
+            assert.equal(cooldown.data.uid,team[i].uid);
+            assert.equal(cooldown.data.roomType,'jar');
+        } else {
+            team[i].send({type:'get-current-user-info'});
+            await team[i].next('user-info');
+            assert.equal(team[i].inbox.some(m=>m.type==='online-cooldown'),false);
+        }
     }
 });
